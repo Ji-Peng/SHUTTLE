@@ -136,6 +136,9 @@
 #    define cdt_scan96 SHUTTLE_NAMESPACE(cdt_scan96)
 #    define sampler_sigma2 SHUTTLE_NAMESPACE(sampler_sigma2)
 #    define noise_magnitude_batch SHUTTLE_NAMESPACE(noise_magnitude_batch)
+#    define gauss_pool_load SHUTTLE_NAMESPACE(gauss_pool_load)
+#    define gauss_resolve_u SHUTTLE_NAMESPACE(gauss_resolve_u)
+#    define gauss_finalize_batch SHUTTLE_NAMESPACE(gauss_finalize_batch)
 /* ---- sampler-wiring group (polyvec.c + sampler.c) ---- */
 #    define expand_seeds SHUTTLE_NAMESPACE(expand_seeds)
 #    define expand_signing_seeds SHUTTLE_NAMESPACE(expand_signing_seeds)

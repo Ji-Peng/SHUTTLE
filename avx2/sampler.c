@@ -86,6 +86,8 @@
  */
 #include "sampler.h"
 
+#include "zeroize.h"
+
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* (static const) */
 
 #if defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
@@ -361,6 +363,12 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
                         _mm256_xor_si256(v1[g + 1], kflip),
                         _mm256_xor_si256(f[g + 1], kflip),
                         (const uint32_t(*)[3])Zf, RCDT_Z_ENTRIES);
+    /* The fresh high limbs, the selected pool limbs and the pool indices
+     * are secret: do not leave them in this frame. */
+    shuttle_zeroize(idx, sizeof(idx));
+    shuttle_zeroize(f, sizeof(f));
+    shuttle_zeroize(v0, sizeof(v0));
+    shuttle_zeroize(v1, sizeof(v1));
 }
 
 void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
@@ -403,6 +411,9 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
             _mm256_or_si256(_mm256_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
                             sel));
     }
+    /* broadcast pool words and pool indices are secret */
+    shuttle_zeroize(tw, sizeof(tw));
+    shuttle_zeroize(idx, sizeof(idx));
 }
 #else
 /* #{i : v <_u Z[i]} for one 96-bit word (the scalar oracle). */

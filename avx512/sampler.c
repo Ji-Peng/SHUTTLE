@@ -345,6 +345,10 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
                           (const uint32_t(*)[3])SHUTTLE_RCDT_Z,
                           RCDT_Z_ENTRIES);
     }
+    /* The fresh high limbs and the pool indices are secret: do not leave
+     * them in this frame. */
+    shuttle_zeroize(idx, sizeof(idx));
+    shuttle_zeroize(f, sizeof(f));
 }
 
 void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
@@ -386,6 +390,7 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
                             sel));
     }
     shuttle_zeroize(tpad, sizeof(tpad));
+    shuttle_zeroize(idx, sizeof(idx));
 }
 #else
 /* #{i : v <_u Z[i]} for one 96-bit word (the scalar oracle). */
