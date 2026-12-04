@@ -109,6 +109,27 @@ void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
 void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
               const uint8_t seedA[SEEDBYTES]);
 
+/* Per-lane squeeze block size for ExpandA (single source of truth across
+ * ref/avx2/avx512; derived and verified by tools/gen_draw_sizes.py).
+ * Exact mean lane byte need is UNIFORM_LANE_COEFFS * BQ * 2^DQ_BITS / Q;
+ * we take 1.2x (6/5) of that mean and round up to
+ * XOF_SQUEEZE_GRANULARITY_BYTES:
+ *   NGCC (gran=128): 512 / 768 / 1408 bytes (modes 128 / 256 / 512)
+ *   SHA3 (gran=168): 504 / 672 / 1512 bytes (modes 128 / 256 / 512)
+ * Guarded by #ifndef so unit tests can override to force continuation
+ * shortfalls. */
+#define UNIFORM_LANE_COEFFS ((size_t)EM * N * (1u + ELL) / XOF_STREAMS)
+#define UNIFORM_DRAW_RAW                                                \
+    ((6u * UNIFORM_LANE_COEFFS * (size_t)BQ * (size_t)(1u << DQ_BITS) + \
+      5u * (size_t)Q - 1u) /                                            \
+     (5u * (size_t)Q))
+#ifndef UNIFORM_DRAW
+#    define UNIFORM_DRAW                                                    \
+        (((UNIFORM_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
+          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
+         (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
+#endif
+
 /* ===================================================================== *
  *  ExpandS (xof256, tag 0x03, 16 lanes; BaseSampler + zero-fold + sign) *
  * ===================================================================== */
@@ -123,6 +144,21 @@ void expand_s(poly s1s2[ELL + EM],
  * ===================================================================== */
 /* Binary challenge c in {0,1}^n, Hamming weight TAU, all set bits +1. */
 void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
+
+/* Per-squeeze block size for SampleC (single source of truth across
+ * ref/avx2/avx512; derived and verified by tools/gen_draw_sizes.py).
+ * ceil(1.25 * TAU * BN) rounded up to XOF_SQUEEZE_GRANULARITY_BYTES:
+ *   NGCC (gran=128): 128 / 256 / 384 bytes (modes 128 / 256 / 512)
+ *   SHA3 (gran=168): 168 / 168 / 336 bytes (modes 128 / 256 / 512)
+ * Guarded by #ifndef so unit tests can override to force continuation
+ * shortfalls. */
+#define SAMPLEC_DRAW_RAW (((size_t)TAU * (size_t)BN * 5u + 3u) / 4u)
+#ifndef SAMPLEC_DRAW
+#    define SAMPLEC_DRAW                                                    \
+        (((SAMPLEC_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
+          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
+         (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
+#endif
 
 /* ===================================================================== *
  *  SampleY / SampleDGauss (xof256, tag 0x08, 16 lanes; D_{Z,r=825})     *

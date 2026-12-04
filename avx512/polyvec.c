@@ -241,29 +241,16 @@ void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
  * * ref and this N-way fork byte-exact.  Only the unused tail is never *
  *  squeezed. */
 
-/* Right-sized slice: ceil-to-granularity of ~2x the mean per-lane byte
- * need (per-lane coeffs * BQ * 2, mean acceptance ~q/2^DQ).  Covers the
- * largest mode in one slice with margin; lazy continuation almost never
- * runs.  It is the FIXED per-squeeze block size ref and this fork agree
- * on. */
-#define UNIFORM_LANE_COEFFS ((size_t)EM * N * (1u + ELL) / XOF_STREAMS)
-#define UNIFORM_DRAW_RAW (UNIFORM_LANE_COEFFS * (size_t)BQ * 2u)
-#define UNIFORM_DRAW                                                    \
-    (((UNIFORM_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
-      (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
-     (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
-
-/* Right-sized first/continuation slice for SampleC's partial Fisher-Yates.
- * The mean candidate need is sum_{i=n-tau}^{n-1} 2^DN/(i+1) BN-byte draws
- * (well under 256 B for every mode); TAU*BN*2 ceil-to-granularity gives a
- * comfortable margin so the first slice covers the whole challenge in
- * essentially every call.  SampleC opens ONE ctx and is advanced by
- * repeated fixed-size SAMPLEC_DRAW squeezes off it. */
-#define SAMPLEC_DRAW_RAW ((size_t)TAU * (size_t)BN * 2u)
-#define SAMPLEC_DRAW                                                    \
-    (((SAMPLEC_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
-      (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
-     (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
+/* UNIFORM_DRAW and SAMPLEC_DRAW are defined in polyvec.h (shared across
+ * ref/avx2/avx512 and verified by tools/gen_draw_sizes.py).  Assert that
+ * each slice holds at least one whole candidate and is candidate-aligned.
+ */
+_Static_assert(UNIFORM_DRAW >= (size_t)BQ &&
+                   (UNIFORM_DRAW % (size_t)BQ) == 0,
+               "UNIFORM_DRAW must be a positive multiple of BQ");
+_Static_assert(SAMPLEC_DRAW >= (size_t)BN &&
+                   (SAMPLEC_DRAW % (size_t)BN) == 0,
+               "SAMPLEC_DRAW must be a positive multiple of BN");
 
 typedef struct {
     uint8_t nonce[1 + SEEDBYTES + 2]; /* tag||seed||LE16(lane) */

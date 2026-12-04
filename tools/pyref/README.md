@@ -69,10 +69,10 @@ differed) from that commit until the realignment below.
 
 | stream | tag | nonce | per-squeeze unit |
 |---|---|---|---|
-| ExpandA (`UniformStream`) | `0x02` | `tag‖seedA‖LE16(lane)` | `UNIFORM_DRAW` = `ceil(2·(EM·n·(1+ELL)/16)·BQ → granularity)` |
+| ExpandA (`UniformStream`) | `0x02` | `tag‖seedA‖LE16(lane)` | `UNIFORM_DRAW` = `ceil(1.2·(EM·n·(1+ELL)/16)·BQ·(2^DQ/Q) → granularity)` |
 | ExpandS (`GaussStream`) | `0x03` | `tag‖seedsk‖LE16(lane)` | `GAUSS_BLOCK_S` = `NOISE_MINIBATCH_RAND_BYTES` |
 | SampleY (`GaussStream`) | `0x08` | `tag‖seedY‖LE16(lane)` | first squeeze: sign bytes + 124-byte pool + SAMPLE_Y_FIRST_BATCHES (4/7/14) mini-batches of 256 bytes; later squeezes: one 256-byte mini-batch (32 LE64 candidate words) |
-| SampleC (inline) | `0x07` | `tag‖seedC‖LE16(0)` | `SAMPLEC_DRAW` = `ceil(TAU·BN·2 → granularity)` |
+| SampleC (inline) | `0x07` | `tag‖seedC‖LE16(0)` | `SAMPLEC_DRAW` = `ceil(1.25·TAU·BN → granularity)` |
 
 `granularity` is `XOF_SQUEEZE_GRANULARITY_BYTES` (SHAKE128 rate 168 under
 `SHA3_MODE`, the 32-word SM3 block 128 under `NGCC_MODE`). No refill counter
