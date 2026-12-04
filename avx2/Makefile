@@ -41,7 +41,7 @@ MODES ?= 128 256 512
 # scalar==avx2 byte-exactness with the per-config smod/uint16 readback, and
 # passes all 3 modes.  (test_ntt PASSES on the unsigned modes 256/512 but FAILS
 # mode 128 purely on the readback convention -- so it is dropped here, not run.)
-TESTS ?= t_params test_xof t_reduce test_ntt_avx test_pack test_sampler \
+TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt_avx test_pack test_sampler \
          test_approx test_samplers test_irs test_rounding test_rans test_sign test_kat
 CC    ?= gcc
 
@@ -87,12 +87,9 @@ KAT_XOF  = symmetric.c fips202.c ../ref/drng.c ../ref/auxfunc.c
 # 4-way Keccak.  (Scalar fips202.c already in XOF_SRCS for the constants.)
 NWAY_XOF = symmetric_avx2.c fips202x4.c f1600x4.S
 else
-XOF_SRCS = symmetric.c ../ref/drng.c ../ref/auxfunc.c
-KAT_XOF  = $(XOF_SRCS)
-# N-way (8-way SM3) XOF kernels for the later-step batched refills.  symmetric_avx2.c
-# = the xof*_avx2_* wrappers; drng_avx2.c = the 8-way SM3 Hash-DRBG;
-# auxfunc_avx2.c = the 8-way SM3 core it calls.  (Scalar drng.c/auxfunc.c
-# already in XOF_SRCS for the seeding DRBG.)
+XOF_SRCS = symmetric.c sm3xof.c
+KAT_XOF  = $(XOF_SRCS) ../ref/drng.c ../ref/auxfunc.c
+# N-way (8-way SM3) XOF kernels for the batched refills.
 NWAY_XOF = symmetric_avx2.c drng_avx2.c auxfunc_avx2.c
 endif
 
@@ -117,6 +114,7 @@ endif
 SH_SRCS = \
 't_params=' \
 "test_xof=$(XOF_SRCS)" \
+'test_sm3xof=sm3xof.c ../ref/drng.c' \
 't_reduce=reduce.c' \
 'test_ntt=reduce.c poly_ntt.c' \
 'test_ntt_avx=poly_ntt.c reduce.c' \
@@ -262,11 +260,11 @@ check-consts:
 SM3_AVX2 := -mavx2 -mbmi2
 sm3-test:
 	@mkdir -p $(BINDIR)
-	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I../ref \
+	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I. -I../ref \
 	   test_avx2.c auxfunc_avx2.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx2 2>/dev/null \
 	   && $(BINDIR)/sm3_test_avx2 || echo "sm3-test: build deferred (SM3 sources)"
-	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I../ref \
-	   test_drng_avx2.c drng_avx2.c auxfunc_avx2.c ../ref/drng.c -o $(BINDIR)/sm3_test_drng_avx2 2>/dev/null \
+	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I. -I../ref \
+	   test_drng_avx2.c drng_avx2.c auxfunc_avx2.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx2 2>/dev/null \
 	   && $(BINDIR)/sm3_test_drng_avx2 || echo "sm3-test(drng): build deferred (SM3 sources)"
 
 # ===================================================================== #

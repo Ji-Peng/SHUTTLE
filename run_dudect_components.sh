@@ -33,7 +33,7 @@ build_components() {
     cc=${CC:-gcc}
     cflags=$(audit_cflags "$backend" "$mode" "$XOF")
     srcs="sampler.c reduce.c approx_exp.c approx_log.c sampler_u.c symmetric.c"
-    if [ "$XOF" = sha3 ]; then srcs="$srcs fips202.c drng.c auxfunc.c"; else srcs="$srcs drng.c auxfunc.c"; fi
+    if [ "$XOF" = sha3 ]; then srcs="$srcs fips202.c"; else srcs="$srcs sm3xof.c"; fi
     ( cd "$backend" && mkdir -p out && \
       # shellcheck disable=SC2086
       $cc $cflags -DDUDECT_COMPONENT_N="$DUDECT_COMPONENT_N" \

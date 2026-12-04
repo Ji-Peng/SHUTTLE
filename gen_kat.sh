@@ -77,7 +77,7 @@ if [ "$XOF_MODE" = "SHA3" ]; then
     XOF_SRCS="symmetric.c fips202.c drng.c auxfunc.c"
 else
     MODEFLAG=""
-    XOF_SRCS="symmetric.c drng.c auxfunc.c"
+    XOF_SRCS="symmetric.c sm3xof.c drng.c auxfunc.c"
 fi
 
 # Scheme + NGCC-infra source list (mirrors ref/Makefile's test_kat list, but

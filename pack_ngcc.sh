@@ -77,13 +77,13 @@ auxfunc.c auxfunc.h drng.c drng.h README.txt"
 # Scheme scalar C sources.  fips202.c is carried so a SHA3-mode rebuild also
 # links; it is not on the default (NGCC SM3) link line.
 SCHEME_C="sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c \
-poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c symmetric.c fips202.c"
+poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c symmetric.c sm3xof.c fips202.c"
 
 # Every scheme/config header (copy the whole set -- small, and guarantees the
 # #include closure is complete under either XOF mode).
 SCHEME_H="api.h config.h namespace.h params.h poly.h poly_ntt.h polyvec.h \
 reduce.h rounding.h packing.h rans.h sampler.h sampler_u.h sign.h irs.h \
-approx_exp.h approx_log.h symmetric.h xof.h fips202.h"
+approx_exp.h approx_log.h symmetric.h xof.h sm3xof.h fips202.h"
 
 # Generated constant headers normally found via -I../tools; vendored to root.
 TOOLS_H="approx_exp_poly.h approx_log_poly.h rcdt_tables.h rounding_consts.h"
@@ -152,7 +152,7 @@ CPPFLAGS = ${inc_self} -DSHUTTLE_MODE=\$(MODE)
 SCHEME_SRCS = \\
   SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c \\
   rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c \\
-  approx_log.c symmetric.c drng.c auxfunc.c \\
+  approx_log.c symmetric.c sm3xof.c drng.c auxfunc.c \\
   ntt/\$(QSET)/ntt_ref.c
 EOF
         if [ -n "$simd_c" ]; then
@@ -293,7 +293,7 @@ Per-folder file inventory:
   README.txt                ICCS instructions for the infrastructure files.
   sign.c, polyvec.c, sampler.c, sampler_u.c, irs.c, rounding.c, packing.c,
   poly.c, poly_ntt.c, reduce.c, rans.c, approx_exp.c, approx_log.c,
-  symmetric.c, fips202.c    SHUTTLE scheme sources.
+  symmetric.c, sm3xof.c, fips202.c  SHUTTLE scheme sources.
   *.h                       SHUTTLE scheme + generated-constant headers
                             (approx_exp_poly.h, approx_log_poly.h,
                             rcdt_tables.h, rounding_consts.h are reproducible

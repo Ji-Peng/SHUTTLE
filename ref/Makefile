@@ -22,7 +22,7 @@
 MODES ?= 128 256 512
 # Test suite: t_params + test_xof (XOF build-verify), t_reduce + test_ntt
 # (reduce/NTT), test_pack (poly arith + all (de)serialization), and the rest.
-TESTS ?= t_params test_xof t_reduce test_ntt test_pack test_sampler test_approx test_samplers \
+TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt test_pack test_sampler test_approx test_samplers \
          test_irs test_rounding test_rans test_sign test_kat
 CC    ?= gcc
 
@@ -56,13 +56,14 @@ XOF_SRCS = symmetric.c fips202.c
 # drng.c+auxfunc.c (seeding) IN ADDITION to the SHAKE xof backend.
 KAT_XOF = symmetric.c fips202.c drng.c auxfunc.c
 else
-XOF_SRCS = symmetric.c drng.c auxfunc.c
-KAT_XOF = $(XOF_SRCS)
+XOF_SRCS = symmetric.c sm3xof.c
+KAT_XOF = $(XOF_SRCS) drng.c auxfunc.c
 endif
 
 SH_SRCS = \
 't_params=' \
 "test_xof=$(XOF_SRCS)" \
+'test_sm3xof=sm3xof.c drng.c' \
 't_reduce=reduce.c' \
 'test_ntt=reduce.c poly_ntt.c' \
 'test_pack=packing.c poly.c reduce.c rans.c' \
