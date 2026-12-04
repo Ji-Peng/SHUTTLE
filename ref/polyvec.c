@@ -34,10 +34,10 @@
  * (RCDT_NOISE_E).* SampleC            : nonce 0x07 || seedC || LE16(0);
  * single init     * per draw REPEAT{ BN bytes; j = LE & (2^DN-1) }     *
  *                      UNTIL j <= i. * SampleY (per lane) : nonce 0x08 ||
- * seedY || LE16(t); single init    * per poly: output-indexed sign bits,
- *                      8-byte padding, then 676-byte candidate batches;
- *                      the final 4 bytes of each batch carry independent
- *                      candidate-indexed fold bits. *
+ * seedY || LE16(t); single init; first squeeze: output-indexed sign bits,
+ *                      the lane's 124-byte pool and the first mini-batches;
+ *                      later squeezes: one 256-byte mini-batch of 32 LE64
+ *                      candidate words (fold | u_h | y | f, sampler.h). *
  */
 #include "polyvec.h"
 
@@ -494,45 +494,47 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
  * ===================================================================== */
 /* gauss_stream_chunk: produce a flat run of `count` wide-Gaussian samples
  * (the lane chunk KVEC*n/16).
- *   1. up-front OUTPUT-indexed sign stream: (count+7)/8 bytes -- ONE
- *      bit per output, indexed by the running accept counter.
- *   2. mini-batches of GAUSS_BATCH candidates until `count` accepted:
- *        - cdt_scan96(x[32], buf+pos) over RCDT_Z (advance 384)
- *        - y[32] = buf[pos..pos+32]   (advance 32; Y_BITS=8 byte copy)
+ *   1. first block: OUTPUT-indexed sign stream ((count+7)/8 bytes, one bit
+ *      per output, indexed by the running accept counter), then the lane's
+ *      pool (SAMPLE_Y_POOL_BYTES), then the first mini-batches.
+ *   2. mini-batches of GAUSS_BATCH candidate words until `count` accepted:
+ *        - x[32] = sampler_sigma2 (fresh high limb + CDT pool words)
+ *        - y[32] = byte 3 of each candidate word
  *        - p_hat[32] via approx_exp_accept_q64_x4 (8 groups of 4)
- *        - per-candidate gauss_finalize, tail at buf+pos+8*j (advance 256)
- *      The whole SAMPLE_Y_RAND_BYTES is consumed up front. */
-void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
+ *        - u[32] = gauss_resolve_u (fresh u_h + Bernoulli pool words)
+ *        - per-candidate gauss_finalize with the word's fold bit
+ *      The whole SAMPLE_Y_BATCH_BYTES is consumed and every candidate is
+ *      evaluated (the pool counters run over whole mini-batches).
+ * Returns the lane's pool-exhaustion flag. */
+int gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
 {
     uint8_t signs[SIGN_BYTES_PER_CHUNK + SIGN_PAD_AVX512];
     size_t signbytes = (count + 7) / 8;
     size_t coefcnt = 0;
     const uint32_t dummy = (uint32_t)(count - (count != 0));
+    gauss_pool pool;
+    int exhausted;
 
-    /* Initial SampleY block: output-indexed signs, fixed padding, then the
-     * first candidate batch.  The padding keeps the 64-bit candidate reads
-     * aligned with the NGCC algorithm's explicit beta_Y layout. */
     memset(signs, 0, sizeof(signs));
     gs_ensure(gs, GAUSS_BLOCK_Y);
     memcpy(signs, gs->buf + gs->pos, signbytes);
-    gs->pos += signbytes + SAMPLE_Y_PADDING_BYTES;
+    gs->pos += signbytes;
+    gauss_pool_load(&pool, gs->buf + gs->pos);
+    gs->pos += SAMPLE_Y_POOL_BYTES;
 
     while (coefcnt < count) {
         int32_t x[GAUSS_BATCH];
         int32_t yv[GAUSS_BATCH];
         uint64_t phat[GAUSS_BATCH];
-        const uint8_t *yp;
-        const uint8_t *tailp;
-        const uint8_t *foldp;
+        uint64_t u[GAUSS_BATCH];
+        const uint8_t *batch;
         int j;
 
-        gs_ensure(gs, SAMPLE_Y_RAND_BYTES);
-        sampler_sigma2(x, gs->buf + gs->pos);
-        yp = gs->buf + gs->pos + SIGMA_S_RAND_BYTES;
+        gs_ensure(gs, SAMPLE_Y_BATCH_BYTES);
+        batch = gs->buf + gs->pos;
+        sampler_sigma2(x, batch, &pool);
         for (j = 0; j < GAUSS_BATCH; j++)
-            yv[j] = (int32_t)yp[j];
-        tailp = gs->buf + gs->pos + SIGMA_S_RAND_BYTES + Y_RAND_BYTES;
-        foldp = gs->buf + gs->pos + MINIBATCH_RAND_BYTES;
+            yv[j] = (int32_t)batch[SAMPLE_Y_CAND_BYTES * j + 3];
         for (j = 0; j < GAUSS_BATCH; j += 4) {
             int xi[4], yi[4];
             uint64_t po[4];
@@ -545,31 +547,35 @@ void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
             for (g = 0; g < 4; g++)
                 phat[j + g] = po[g];
         }
-        /* Always consume and evaluate the complete fixed mini-batch.  Once
-         * the output is full, d selects the last real sign bit as a dummy;
-         * no secret-dependent or out-of-range sign read is performed. */
+        gauss_resolve_u(u, batch, phat, &pool);
+        /* Always evaluate the complete fixed mini-batch.  Once the output
+         * is full, d selects the last real sign bit as a dummy; no
+         * secret-dependent or out-of-range sign read is performed. */
         for (j = 0; j < GAUSS_BATCH; j++) {
             int32_t r;
             uint32_t done = ct_is_zero_u32((uint32_t)(count - coefcnt));
             uint32_t d = (uint32_t)ct_sel_i32(done, (int32_t)dummy,
                                               (int32_t)coefcnt);
             uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
-            uint32_t fold = (uint32_t)(foldp[j >> 3] >> (j & 7)) & 1u;
-            int keep = gauss_finalize(&r, x[j], yv[j], phat[j],
-                                      tailp + (size_t)j * GAUSS_RAND_BYTES,
-                                      sgn, fold);
+            uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
+            int keep = gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn,
+                                      fold);
             if (keep && coefcnt < count)
                 dst[coefcnt++] = r;
         }
-        gs->pos += SAMPLE_Y_RAND_BYTES;
+        gs->pos += SAMPLE_Y_BATCH_BYTES;
         shuttle_zeroize(x, sizeof(x));
         shuttle_zeroize(yv, sizeof(yv));
         shuttle_zeroize(phat, sizeof(phat));
+        shuttle_zeroize(u, sizeof(u));
     }
+    exhausted = (int)(pool.exhausted & 1u);
     shuttle_zeroize(signs, sizeof(signs));
+    shuttle_zeroize(&pool, sizeof(pool));
+    return exhausted;
 }
 
-void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
+int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
 {
     /* y flattened to ybar[0..KVEC*n-1]; chunk width w_y = KVEC*n/16.  Lane
      * t fills the FLAT chunk ybar[t*w_y .. (t+1)*w_y).  The flattening is
@@ -581,6 +587,7 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
     const size_t ntot = (size_t)KVEC * N;
     const size_t wy = ntot / XOF_STREAMS; /* lane chunk width (coeffs) */
     unsigned t;
+    int exhausted = 0;
 
     _Static_assert(((KVEC * N) % XOF_STREAMS) == 0,
                    "KVEC*n must split into 16 lanes");
@@ -592,10 +599,11 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
         shuttle_jk_begin();
 #endif
         gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, t);
-        gauss_stream_chunk(&gs, ybar + (size_t)t * wy, wy);
+        exhausted |= gauss_stream_chunk(&gs, ybar + (size_t)t * wy, wy);
 #ifdef MEASURE_JK
         shuttle_jk_end();
 #endif
         shuttle_zeroize(&gs, sizeof(gs));
     }
+    return exhausted;
 }

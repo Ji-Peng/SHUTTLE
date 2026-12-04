@@ -170,6 +170,25 @@
  * consume (byte-exact), so a scalar mini-batch is byte-identical to the
  * SIMD over the same buffer.
  */
+/* #{i < entries : v <_u Z[i]} for the 96-bit word v = v0 + 2^32 v1 + 2^64
+ * v2 (borrow-FOLD compare, exact under INV-NOMAX).  The volatile
+ * accumulator is the gather barrier (CT-1; see the gather-defense block at
+ * the top of this file). */
+static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
+                           const uint32_t Z[][3], int entries)
+{
+    volatile int32_t z = 0;
+    int i;
+    for (i = 0; i < entries; i++) {
+        /* borrow-FOLD: b folds into the THRESHOLD; exact under INV-NOMAX. */
+        uint32_t b = ct_lt_u32(v0, Z[i][0]); /* b0 = [v0 <_u Z0]     */
+        b = ct_lt_u32(v1, Z[i][1] + b);      /* b1 = [v1 <_u Z1+b0]  */
+        b = ct_lt_u32(v2, Z[i][2] + b);      /* b2 = [v2 <_u Z2+b1]  */
+        z = z + (int32_t)b;                  /* unconditional += b   */
+    }
+    return z;
+}
+
 void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
                 int entries, int batch)
 {
@@ -180,31 +199,70 @@ void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
         int base = group * 96 + lane * 4;
         /* full 32-bit limb loads -- NO 31-bit mask (the 96-bit upgrade).
          */
-        uint32_t v0 = load_le32(rand + base + 0);
-        uint32_t v1 = load_le32(rand + base + 32);
-        uint32_t v2 = load_le32(rand + base + 64);
-        /* volatile accumulator = gather barrier (CT-1; see the
-         * gather-defense block at the top of this file). */
-        volatile int32_t z = 0;
-        int i;
-        for (i = 0; i < entries; i++) {
-            /* borrow-FOLD: b folds into the THRESHOLD; exact under
-             * INV-NOMAX. */
-            uint32_t b = ct_lt_u32(v0, Z[i][0]); /* b0 = [v0 <_u Z0]     */
-            b = ct_lt_u32(v1, Z[i][1] + b);      /* b1 = [v1 <_u Z1+b0]  */
-            b = ct_lt_u32(v2, Z[i][2] + b);      /* b2 = [v2 <_u Z2+b1]  */
-            z = z + (int32_t)b;                  /* unconditional += b   */
-        }
-        out[s] = z;
+        out[s] = cdt_count96(load_le32(rand + base + 0),
+                             load_le32(rand + base + 32),
+                             load_le32(rand + base + 64), Z, entries);
     }
 }
 
-/* Wide masking / BLISS base sampler (RCDT_Z, sigma_s = 825/256),
- * GAUSS_BATCH samples.  The uniform-y / ApproxExp accept / sign live in
- * the wide-sampler caller. */
-void sampler_sigma2(int32_t *z_out, const uint8_t *rand)
+/* ===================================================================== *
+ *  SampleY pool format (sampler.h): pool load, CDT and Bernoulli words   *
+ * ===================================================================== */
+void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
-    cdt_scan96(z_out, rand, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, GAUSS_BATCH);
+    const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    const uint64_t tmask = ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
+    int k;
+    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
+        p->s_lo[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k);
+        p->s_hi[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k + 4);
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
+        const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
+        p->t[k] = ((uint64_t)load_le32(w) |
+                   ((uint64_t)w[4] << 32) | ((uint64_t)w[5] << 40)) &
+                  tmask;
+    }
+    p->cnt_s = p->cnt_t = p->exhausted = 0;
+}
+
+/* Wide base sampler (RCDT_Z, sigma_s = 825/256) over one mini-batch: the
+ * high limb is the fresh f of the candidate word, the two low limbs are
+ * the CDT pool word the candidate takes (only read by the compare when f
+ * ties with a row's high limb, i.e. when the candidate is ambiguous). */
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
+        uint32_t amb = cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_S_WORDS);
+        uint32_t v0 =
+            pool_select_u32(pool->s_lo, SAMPLE_Y_POOL_S_WORDS, idx);
+        uint32_t v1 =
+            pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx);
+        x_out[j] = cdt_count96(v0, v1, f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+    }
+}
+
+/* Bernoulli words: U = u_h * 2^41 + low, low = the Bernoulli pool word the
+ * candidate takes; it decides U < p_hat only when u_h == p_hat >> 41. */
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool)
+{
+    const uint32_t hmask = ((uint32_t)1 << SAMPLE_Y_EXP_FRESH_BITS) - 1u;
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t uh =
+            (load_le32(batch + SAMPLE_Y_CAND_BYTES * j) >> 1) & hmask;
+        uint32_t amb = ct_is_zero_u32(
+            uh ^ (uint32_t)(p_hat[j] >> SAMPLE_Y_EXP_POOL_BITS));
+        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_T_WORDS);
+        u_out[j] = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
+                   pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
+    }
 }
 
 /* Keygen secret-noise magnitude scan (RCDT_NOISE_S / RCDT_NOISE_E),
@@ -233,7 +291,7 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
  * See the contract in sampler.h.  Constant-time decomposition:
  *
  *   cand   = WIDE_K*x + y               (= 256x + y, the candidate |z|)
- *   u      = LE64(tail)                 (full 64-bit Bernoulli draw)
+ *   u      = resolved 64-bit Bernoulli word (gauss_resolve_u)
  *   accept = ct_lt_u64(u, p_hat)        (spec step 6: keep iff u < p_hat)
  *   z0     = ct_is_zero(cand)           (the z==0 fold branch)
  *
@@ -260,24 +318,13 @@ static uint64_t ct_lt_u64(uint64_t a, uint64_t b)
     return (t >> 63) & 1u;
 }
 
-static uint64_t load_le64(const uint8_t *p)
-{
-    uint64_t x = 0;
-    int i;
-    for (i = 0; i < 8; i++)
-        x |= (uint64_t)p[i] << (8 * i);
-    return x;
-}
-
 int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
-                   const uint8_t tail[8], uint32_t sign_bit,
-                   uint32_t fold_bit)
+                   uint64_t u, uint32_t sign_bit, uint32_t fold_bit)
 {
     int32_t cand = WIDE_K * x + y; /* 256x + y */
-    uint64_t u = load_le64(tail);  /* full 64-bit Bernoulli draw */
     uint32_t accept = (uint32_t)ct_lt_u64(u, p_hat); /* u < p_hat */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);    /* cand == 0 */
-    /* zero-fold uses the independent candidate-indexed fold bit. */
+    /* zero-fold uses the independent candidate fold bit. */
     uint32_t keep = accept & (1u ^ (z0 & (fold_bit & 1u)));
     *out = ct_sel_i32(sign_bit & 1u, -cand, cand);
     return (int)keep;

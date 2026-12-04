@@ -422,9 +422,10 @@ static int test_distribution(void)
 }
 
 /* ============================================================ *
- * (6) batch-equiv: sampler_sigma2 / noise_magnitude_batch over *
- *     a 32-sample grouped mini-batch == 32 single cdt_scan96   *
- *     calls == ref_count (bit-identical; the scalar oracle).   *
+ * (6) batch-equiv: pool-format sampler_sigma2 == ref_count of  *
+ *     the full word; noise_magnitude_batch over a 32-sample    *
+ *     grouped mini-batch == 32 single cdt_scan96 calls ==      *
+ *     ref_count (bit-identical; the scalar oracle).            *
  * ============================================================ */
 static int test_batch_equiv(void)
 {
@@ -433,24 +434,68 @@ static int test_batch_equiv(void)
     v96 v[32];
     int s, fail = 0;
 
-    /* ---- RCDT_Z via sampler_sigma2 (GAUSS_BATCH = 32) ---- */
-    memset(buf, 0, sizeof(buf));
-    for (s = 0; s < 32; s++) {
-        v[s] = draw_v96();
-        put_grouped(buf, s, v[s]);
-    }
-    sampler_sigma2(batch_out, buf);
-    for (s = 0; s < 32; s++) {
-        uint8_t one[96];
-        memset(one, 0, sizeof(one));
-        put_grouped(one, 0, v[s]);
-        cdt_scan96(&single_out[s], one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
-        if (batch_out[s] != single_out[s] ||
-            batch_out[s] != ref_count(v[s].v0, v[s].v1, v[s].v2,
+    /* ---- RCDT_Z via the pool-format sampler_sigma2 (GAUSS_BATCH = 32):
+     * candidate words carry only the high limb f; the k-th candidate whose
+     * f ties with a row's high limb takes CDT pool word k as its low limbs.
+     * Several candidates are forced ambiguous (including f == 0); the pool
+     * word of the k-th one is set to that candidate's own low limbs, so the
+     * expected count is ref_count of the full word.  A non-ambiguous
+     * candidate is handed another pool word, and its count must not depend
+     * on it.  A second round forces 9 ambiguous candidates (one more than
+     * the pool holds) and expects `exhausted`. */
+    {
+        int round;
+        for (round = 0; round < 2 * 64; round++) {
+            uint8_t batch[SAMPLE_Y_BATCH_BYTES];
+            uint8_t poolb[SAMPLE_Y_POOL_BYTES];
+            int32_t x[GAUSS_BATCH];
+            gauss_pool pool;
+            int want_amb = (round & 1) ? SAMPLE_Y_POOL_S_WORDS + 1
+                                       : 1 + (int)(rng_u32() % 8u);
+            int namb = 0, k;
+            int check[GAUSS_BATCH]; /* 0: the candidate found no word */
+            for (k = 0; k < (int)sizeof(poolb); k++)
+                poolb[k] = (uint8_t)rng_u32();
+            for (s = 0; s < GAUSS_BATCH; s++) {
+                uint64_t q;
+                v[s] = draw_v96();
+                check[s] = 1;
+                if (s % 3 == 0 && namb < want_amb) {
+                    int i = (int)(rng_u32() % (unsigned)RCDT_Z_ENTRIES);
+                    v[s].v2 = SHUTTLE_RCDT_Z[i][2]; /* 0 for the tail rows */
+                }
+                if (cdt_top_ambiguous(v[s].v2, SHUTTLE_RCDT_Z,
+                                      RCDT_Z_ENTRIES)) {
+                    if (namb < SAMPLE_Y_POOL_S_WORDS) {
+                        uint8_t *w = poolb + 8 * namb;
+                        int b;
+                        for (b = 0; b < 4; b++) {
+                            w[b] = (uint8_t)(v[s].v0 >> (8 * b));
+                            w[4 + b] = (uint8_t)(v[s].v1 >> (8 * b));
+                        }
+                    }
+                    else
+                        check[s] = 0;
+                    namb++;
+                }
+                q = ((uint64_t)v[s].v2 << 32) | rng_u32();
+                for (k = 0; k < 8; k++)
+                    batch[8 * s + k] = (uint8_t)(q >> (8 * k));
+            }
+            gauss_pool_load(&pool, poolb);
+            sampler_sigma2(x, batch, &pool);
+            for (s = 0; s < GAUSS_BATCH; s++)
+                if (check[s] &&
+                    x[s] != ref_count(v[s].v0, v[s].v1, v[s].v2,
                                       SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES))
-            fail = 1;
+                    fail = 1;
+            if (pool.cnt_s != (uint32_t)namb ||
+                pool.exhausted != (uint32_t)(namb > SAMPLE_Y_POOL_S_WORDS))
+                fail = 1;
+        }
     }
-    printf("    sampler_sigma2 batch == 32 singles == ref_count: %s\n",
+    printf("    pool-format sampler_sigma2 == ref_count of the full word "
+           "(forced ambiguity, exhaustion flag): %s\n",
            fail ? "MISMATCH" : "ok");
 
     /* ---- noise tables via noise_magnitude_batch (NOISE_BATCH = 32) ----

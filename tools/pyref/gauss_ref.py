@@ -6,7 +6,7 @@ Byte/value-exact to:
   - ref/approx_exp.h / tools/approx_exp_poly.h  (shuttle_exp_accept_poly_q64)
   - ref/sampler.c                               (gauss_finalize, the zero-fold)
   - ref/polyvec.c  gauss_stream_chunk / noise_minibatch  (the mini-batch byte
-    schedule with the up-front sign/padding block and appended fold bits, K6/K8/K9)
+    schedule: up-front sign bits and pool, LE64 candidate words, K6/K8/K9)
 
 The ApproxExp coefficients are parsed from the committed
 tools/approx_exp_poly.h (no re-derivation -> no new magic numbers).  The
@@ -129,53 +129,110 @@ def noise_minibatch(gs, dst, want, Z, entries):
 # ============================================================ #
 #  SampleY wide-Gaussian mini-batch (ref/polyvec.c chunk)      #
 # ============================================================ #
+# Pool format (ref/sampler.h).  Candidate j of a 256-byte mini-batch is the
+# LE64 word Q: bit 0 fold, bits 1..23 u_h (top 23 bits of the 64-bit
+# Bernoulli word U), bits 24..31 y, bits 32..63 f (top 32 bits of the 96-bit
+# CDT word V).  The low 64 bits of V / low 41 bits of U of an ambiguous
+# candidate (f equal to the top limb of an RCDT row; u_h == p_hat >> 41) are
+# the next unused word of the lane's CDT / Bernoulli pool.
 GAUSS_BATCH = 32
-SIGMA_S_RAND_BYTES = 384
-Y_RAND_BYTES = 32
-GAUSS_RAND_BYTES = 8
-MINIBATCH_RAND_BYTES = SIGMA_S_RAND_BYTES + Y_RAND_BYTES + GAUSS_BATCH * GAUSS_RAND_BYTES  # 672
-SAMPLE_Y_FOLD_BYTES = GAUSS_BATCH // 8
-SAMPLE_Y_RAND_BYTES = MINIBATCH_RAND_BYTES + SAMPLE_Y_FOLD_BYTES  # 676
-SAMPLE_Y_PADDING_BYTES = 8
+SAMPLE_Y_CAND_BYTES = 8
+SAMPLE_Y_BATCH_BYTES = GAUSS_BATCH * SAMPLE_Y_CAND_BYTES          # 256
+EXP_FRESH_BITS = 23
+EXP_POOL_BITS = 64 - EXP_FRESH_BITS                               # 41
+POOL_S_WORDS = 8
+POOL_T_WORDS = 10
+POOL_S_BYTES = 8 * POOL_S_WORDS                                   # 64
+SAMPLE_Y_POOL_BYTES = POOL_S_BYTES + 6 * POOL_T_WORDS             # 124
+SAMPLE_Y_FIRST_BATCHES = {128: 4, 256: 7, 512: 14}
+
+
+class GaussPool:
+    """One lane's pool (ref/sampler.h gauss_pool): words are handed out in
+    ambiguous-candidate order; `exhausted` records an ambiguous candidate
+    that finds no word left (it then gets 0, as the C select does)."""
+
+    def __init__(self, raw):
+        self.s = [int.from_bytes(raw[8 * k:8 * k + 8], "little")
+                  for k in range(POOL_S_WORDS)]
+        self.t = [int.from_bytes(raw[POOL_S_BYTES + 6 * k:POOL_S_BYTES + 6 * k + 6],
+                                 "little") & ((1 << EXP_POOL_BITS) - 1)
+                  for k in range(POOL_T_WORDS)]
+        self.cnt_s = 0
+        self.cnt_t = 0
+        self.exhausted = 0
+
+    def take_s(self, amb):
+        w = self.s[self.cnt_s] if self.cnt_s < POOL_S_WORDS else 0
+        if amb:
+            if self.cnt_s >= POOL_S_WORDS:
+                self.exhausted = 1
+            self.cnt_s += 1
+        return w
+
+    def take_t(self, amb):
+        w = self.t[self.cnt_t] if self.cnt_t < POOL_T_WORDS else 0
+        if amb:
+            if self.cnt_t >= POOL_T_WORDS:
+                self.exhausted = 1
+            self.cnt_t += 1
+        return w
+
+
+def rcdt_values(Z):
+    """96-bit RCDT thresholds as integers."""
+    return [r[0] | (r[1] << 32) | (r[2] << 64) for r in Z]
+
+
+def gauss_batch(batch, pool, Zv):
+    """Decode one mini-batch: returns per-candidate (x, y, p_hat, u, fold).
+    x = #{i : V < Z_i} with V = f * 2^64 + low (plain integer compare)."""
+    tops = {z >> 64 for z in Zv}
+    out = []
+    xs = []
+    for j in range(GAUSS_BATCH):
+        q = int.from_bytes(batch[8 * j:8 * j + 8], "little")
+        f = q >> 32
+        low = pool.take_s(f in tops)
+        V = (f << 64) | low
+        xs.append(sum(1 for z in Zv if V < z))
+    for j in range(GAUSS_BATCH):
+        q = int.from_bytes(batch[8 * j:8 * j + 8], "little")
+        fold = q & 1
+        uh = (q >> 1) & ((1 << EXP_FRESH_BITS) - 1)
+        y = (q >> 24) & 0xFF
+        ph = approx_exp_accept_q64(xs[j], y)
+        lo = pool.take_t(uh == (ph >> EXP_POOL_BITS))
+        u = (uh << EXP_POOL_BITS) | lo
+        out.append((xs[j], y, ph, u, fold))
+    return out
 
 
 def gauss_chunk(gs, count, Z):
     """Mirror ref/polyvec.c gauss_stream_chunk over a GaussStream `gs`.
-    Returns the list of `count` accepted wide-Gaussian coeffs.  Z = RCDT_Z."""
+    Returns (list of `count` accepted wide-Gaussian coeffs, exhausted)."""
     dst = []
-    # (1) up-front sign bits: (count+7)//8 bytes, ONE bit per OUTPUT.  The C
-    # `signs` buffer is SIGN_PAD_AVX512-padded with zeros, and the per-
-    # candidate loop reads signs[coefcnt>>3] even after coefcnt reaches count
-    # (the remaining j's of the last mini-batch), so pad here to mirror it.
     signbytes = (count + 7) // 8
-    # First block also includes fixed padding before the first candidate batch.
-    gs.ensure(signbytes + SAMPLE_Y_PADDING_BYTES)
+    gs.ensure(gs.block)
     signs = bytes(gs.buf[gs.pos:gs.pos + signbytes]) + bytes(8)
-    gs.pos += signbytes + SAMPLE_Y_PADDING_BYTES
+    gs.pos += signbytes
+    pool = GaussPool(bytes(gs.buf[gs.pos:gs.pos + SAMPLE_Y_POOL_BYTES]))
+    gs.pos += SAMPLE_Y_POOL_BYTES
+    Zv = rcdt_values(Z)
     coefcnt = 0
     dummy = count - (1 if count != 0 else 0)
     while coefcnt < count:
-        gs.ensure(SAMPLE_Y_RAND_BYTES)
-        pos = gs.pos
-        buf = gs.buf
-        x = cdt_scan96(bytes(buf[pos:pos + SIGMA_S_RAND_BYTES]), Z, 36, GAUSS_BATCH)
-        yp = pos + SIGMA_S_RAND_BYTES
-        yv = [buf[yp + j] for j in range(GAUSS_BATCH)]        # Y_BITS=8 byte copy
-        phat = [approx_exp_accept_q64(x[j], yv[j]) for j in range(GAUSS_BATCH)]
-        tailp = pos + SIGMA_S_RAND_BYTES + Y_RAND_BYTES
-        foldp = pos + MINIBATCH_RAND_BYTES
-        for j in range(GAUSS_BATCH):
+        gs.ensure(SAMPLE_Y_BATCH_BYTES)
+        batch = bytes(gs.buf[gs.pos:gs.pos + SAMPLE_Y_BATCH_BYTES])
+        for (x, y, ph, u, fold) in gauss_batch(batch, pool, Zv):
             idx = dummy if coefcnt == count else coefcnt       # safe sign index
             sgn = (signs[idx >> 3] >> (idx & 7)) & 1
-            t0 = tailp + j * GAUSS_RAND_BYTES
-            fold = (buf[foldp + (j >> 3)] >> (j & 7)) & 1
-            keep, r = gauss_finalize(x[j], yv[j], phat[j], buf[t0:t0 + 8], sgn, fold)
-            if keep:
-                if coefcnt < count:
-                    dst.append(r)
-                    coefcnt += 1
-        gs.pos += SAMPLE_Y_RAND_BYTES
-    return dst
+            keep, r = gauss_finalize(x, y, ph, u.to_bytes(8, "little"), sgn, fold)
+            if keep and coefcnt < count:
+                dst.append(r)
+                coefcnt += 1
+        gs.pos += SAMPLE_Y_BATCH_BYTES
+    return dst, pool.exhausted
 
 
 def _selftest():

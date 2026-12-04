@@ -113,7 +113,8 @@ if [ "$CHECK" = 1 ]; then
             set -- $pair; tag=$1; s=$2
             want=$(eval echo \$K_${mode}_${s})
             have=$(awk -v m="$mode" '
-                $0 ~ "SHUTTLE_MODE == " m {inblk=1}
+                $0 ~ "SHUTTLE_MODE == " m {inblk=1; next}
+                /SHUTTLE_MODE ==|#endif/ {inblk=0}
                 inblk && $2 == "define" && $3 == "BULK_K_'"$tag"'" {print $4; exit}
             ' "$REF/polyvec.h")
             if [ "$want" != "$have" ]; then
