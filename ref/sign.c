@@ -457,6 +457,20 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     poly z2[EM];
     xof_ctx irs_ctx;
     uint8_t irs_seed[1 + SECRETSEEDBYTES];
+    /* Per-attempt working state.  It lives at function scope so that the
+     * values of a rejected attempt (challenge, response, hint, commitment
+     * pieces) are wiped on every exit path and never stay on the stack. */
+    poly comY_h[EM];
+    poly comY_0[EM];
+    uint8_t seedC[CHALLENGESEEDBYTES];
+    poly c;
+    poly z1[Z1LEN];
+    poly z2p[EM];
+    poly hint[EM];
+    poly wh_chk[EM];
+    uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
+    poly comY0p_sig[EM];
+    poly comY_tilde_sig[EM];
 
     uint32_t kappa;
     int iter, j;
@@ -471,8 +485,12 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_SETUP);
     {
         PROF_START(t_su);
-        if (unpack_sk(seedA, b, masterK, tr, s, ep, sk) != 0)
-            return -2;
+        if (unpack_sk(seedA, b, masterK, tr, s, ep, sk) != 0) {
+            /* The decoded fields hold key material even when a range
+             * check failed: wipe them like every other exit. */
+            ret = -2;
+            goto cleanup;
+        }
 
         /* Pre-loop step 2: sk_full = [1, s, e']^T. */
         poly_set_one(&sk_full[0]);
@@ -522,16 +540,6 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
     kappa = 0; /* Step 6 */
     for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
-        poly comY_h[EM];
-        poly comY_0[EM];
-        uint8_t seedC[CHALLENGESEEDBYTES];
-        poly c;
-        poly z1[Z1LEN];
-        poly z2p[EM];
-        poly hint[EM];
-        poly wh_chk[EM];
-        uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
-
         /* Step a: seed_y = ExpandSigningSeeds(K||rnd||mu||I2B(kappa,4))
          * (0x01).  Uses the CURRENT kappa. */
         PROF_CTX(PC_GAUSS);
@@ -638,8 +646,6 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * byte-identical to the verifier's mat_mul_z1_2q result, at a
          * fraction of the cost. */
         {
-            poly comY0p_sig[EM];
-            poly comY_tilde_sig[EM];
             int ok;
             unsigned kk;
             PROF_START(t_nc);
@@ -710,6 +716,17 @@ cleanup:
     shuttle_zeroize(z2, sizeof z2);
     shuttle_zeroize(&irs_ctx, sizeof irs_ctx);
     shuttle_zeroize(irs_seed, sizeof irs_seed);
+    shuttle_zeroize(comY_h, sizeof comY_h);
+    shuttle_zeroize(comY_0, sizeof comY_0);
+    shuttle_zeroize(seedC, sizeof seedC);
+    shuttle_zeroize(&c, sizeof c);
+    shuttle_zeroize(z1, sizeof z1);
+    shuttle_zeroize(z2p, sizeof z2p);
+    shuttle_zeroize(hint, sizeof hint);
+    shuttle_zeroize(wh_chk, sizeof wh_chk);
+    shuttle_zeroize(encbuf, sizeof encbuf);
+    shuttle_zeroize(comY0p_sig, sizeof comY0p_sig);
+    shuttle_zeroize(comY_tilde_sig, sizeof comY_tilde_sig);
     return ret;
 }
 
