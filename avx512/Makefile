@@ -29,7 +29,7 @@ MODES ?= 128 256 512
 # the note in avx2/Makefile (test_ntt's naive readback is wrong for the SIGNED
 # mode-128 lazy lane; test_ntt_avx512 uses the per-config smod readback).
 TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt_avx512 test_pack test_sampler \
-         test_approx test_samplers test_irs test_rounding test_rans test_sign test_kat
+         test_approx test_samplers test_irs test_rounding test_rans test_sign test_api_bounds test_kat
 CC    ?= gcc
 
 # avx2 perf flags MINUS -mno-avx512f, PLUS the AVX-512 subsets (F/BW/DQ/VL +
@@ -103,6 +103,7 @@ SH_SRCS = \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
 "test_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_api_bounds=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)" \
 "test_kat=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)"
 
 # Per-set NTT vendoring: a case $$m picks $qs; when a test's srcs contain

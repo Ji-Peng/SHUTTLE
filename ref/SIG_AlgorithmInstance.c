@@ -108,6 +108,9 @@ int sig_keygen(unsigned char *pk, unsigned long long *pk_len_bytes,
 {
     unsigned char xi[SEEDBYTES];
     int rc;
+    if (pk == NULL || pk_len_bytes == NULL || sk == NULL ||
+        sk_len_bytes == NULL)
+        return -2;
     /* Draw xi (lambda bits = SEEDBYTES bytes) from the seeded DRBG. */
     if (get_random_number(&drng_algorithm, xi,
                           (unsigned long long)SEEDBYTES * 8) != 0)
@@ -127,8 +130,12 @@ int sig_sign(unsigned char *sk, unsigned long long sk_len_bytes,
     unsigned char rnd[RNDBYTES];
     size_t siglen = 0;
     int rc;
-    (void)
-        sk_len_bytes; /* fixed by CRYPTO_SECRETKEYBYTES; not re-checked */
+    if (sk == NULL || sn == NULL || sn_len_bytes == NULL ||
+        (m_len_bytes != 0 && m == NULL) ||
+        sk_len_bytes != (unsigned long long)CRYPTO_SECRETKEYBYTES)
+        return -2;
+    if (m_len_bytes > (unsigned long long)((size_t)-1))
+        return -4;
     /* Hedged signing: draw rnd (RNDBYTES) from the DRBG.  For a purely
      * deterministic KAT one would zero rnd instead; the byte schedule
      * (xi for KeyGen, then rnd for each Sign) is pinned per MODE.
@@ -149,8 +156,12 @@ int sig_verify(unsigned char *pk, unsigned long long pk_len_bytes,
                unsigned char *m, unsigned long long m_len_bytes)
 {
     int rc;
-    (void)
-        pk_len_bytes; /* fixed by CRYPTO_PUBLICKEYBYTES; not re-checked */
+    if (pk == NULL || sn == NULL || (m_len_bytes != 0 && m == NULL) ||
+        pk_len_bytes != (unsigned long long)CRYPTO_PUBLICKEYBYTES)
+        return -1;
+    if (sn_len_bytes != SHUTTLE_SIG_LEN ||
+        m_len_bytes > (unsigned long long)((size_t)-1))
+        return -2;
     rc = crypto_sign_verify(sn, (size_t)sn_len_bytes, m,
                             (size_t)m_len_bytes, pk);
     /* Contract: 0 valid, -1 invalid, -2..-99 other error.

@@ -335,6 +335,8 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SEEDBYTES])
 {
+    if (pk == NULL || sk == NULL || xi == NULL)
+        return -2;
     return keygen_from_xi(pk, sk, xi);
 }
 
@@ -345,6 +347,8 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
      * harness owns the DRNG; the standalone NIST entry is used by tests
      * that drive xi explicitly via crypto_sign_keypair_xi.) */
     uint8_t xi[SEEDBYTES];
+    if (pk == NULL || sk == NULL)
+        return -2;
     memset(xi, 0, sizeof xi);
     return keygen_from_xi(pk, sk, xi);
 }
@@ -381,6 +385,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     uint32_t kappa;
     int iter, j;
     unsigned k;
+
+    if (sig == NULL || siglen == NULL || sk == NULL || rnd == NULL ||
+        (mlen != 0 && m == NULL))
+        return -2;
 
     /* Pre-loop step 1: skDecode.  -2 on a malformed sk (usage error). */
     PROF_CTX(PC_SETUP);
@@ -419,7 +427,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             return -4;
         mustage[0] = DS_HASH_MSG;
         memcpy(mustage + 1, tr, CHALLENGESEEDBYTES);
-        memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
+        if (mlen > 0)
+            memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
         xof256_init(&hctx, mustage, 1 + CHALLENGESEEDBYTES + mlen);
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
@@ -543,12 +552,11 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         }
 
         /* Step o: z2' via the VERIFIER reconstruction (per the spec's Sign
-         * norm-check: the signer reconstructs z2' the UseHint-equivalent way
-         * before the B_v check).  We mirror Verify
-         * EXACTLY -- reconstruct comY_0' = LSB(z0-c)*j and comY_tilde,
-         * then use_hint.  This makes the gated z2' byte-identical to the
-         * one the verifier will compute, so the B_v gate predicts
-         * verify-accept.
+         * norm-check: the signer reconstructs z2' the UseHint-equivalent
+         * way before the B_v check).  We mirror Verify EXACTLY --
+         * reconstruct comY_0' = LSB(z0-c)*j and comY_tilde, then use_hint.
+         * This makes the gated z2' byte-identical to the one the verifier
+         * will compute, so the B_v gate predicts verify-accept.
          *
          * The verifier obtains comY_tilde from z1+c via mat_mul_z1_2q (the
          * NARROW Z1LEN matrix product).  The signer does NOT need that
@@ -664,6 +672,8 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
 #else
     const size_t expected_siglen = SIG_PACKED_BYTES;
 #endif
+    if (sig == NULL || pk == NULL || (mlen != 0 && m == NULL))
+        return -2;
     if (siglen != expected_siglen)
         return -2; /* length mismatch: usage error, not invalid-sig */
 
@@ -710,7 +720,8 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
             }
             mustage[0] = DS_HASH_MSG;
             memcpy(mustage + 1, tr, CHALLENGESEEDBYTES);
-            memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
+            if (mlen > 0)
+                memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
             xof256_init(&hctx2, mustage, 1 + CHALLENGESEEDBYTES + mlen);
             xof256_squeeze(&hctx2, mu, CHALLENGESEEDBYTES);
         }
