@@ -23,7 +23,7 @@ MODES ?= 128 256 512
 # Test suite: t_params + test_xof (XOF build-verify), t_reduce + test_ntt
 # (reduce/NTT), test_pack (poly arith + all (de)serialization), and the rest.
 TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt test_pack test_sampler test_approx test_samplers \
-         test_irs test_rounding test_rans test_sign test_msg_len test_api_bounds test_kat
+         test_shortfall test_irs test_rounding test_rans test_sign test_msg_len test_api_bounds test_kat
 CC    ?= gcc
 
 # Exact NGCC Reference flags: pure ISO C99, NO asm/intrinsics,
@@ -70,6 +70,7 @@ SH_SRCS = \
 'test_sampler=sampler.c reduce.c' \
 'test_approx=approx_exp.c approx_log.c' \
 "test_samplers=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_shortfall=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_irs=irs.c sampler_u.c approx_exp.c approx_log.c reduce.c $(XOF_SRCS)" \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
@@ -114,7 +115,7 @@ all:
 	        *poly_ntt.c*|*polyvec.c*) extra="ntt/$$qs/ntt_ref.c"; inc="-Intt/$$qs";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
+	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
@@ -231,7 +232,7 @@ check-warn:
 	        *poly_ntt.c*|*polyvec.c*) extra="ntt/$$qs/ntt_ref.c"; inc="-Intt/$$qs";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
+	      case "$$t" in test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc -Werror $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m}_warn || { echo "  FAIL: $$t mode=$$m has warnings"; exit 1; }; \
 	    done; \
@@ -243,7 +244,7 @@ check-warn:
 # do not link the harness-supplied drng.c) with UBSan in trap-on-first-report
 # mode.  Any undefined operation on the KeyGen/Sign/Verify, sampler, IRS,
 # rounding or rANS paths fails the run.
-UBSAN_TESTS ?= test_irs test_samplers test_rounding test_pack test_rans test_sign test_msg_len
+UBSAN_TESTS ?= test_irs test_samplers test_shortfall test_rounding test_pack test_rans test_sign test_msg_len
 UBSAN_FLAGS ?= -fsanitize=undefined -fno-sanitize-recover=undefined
 check-ubsan:
 	@mkdir -p $(BINDIR)

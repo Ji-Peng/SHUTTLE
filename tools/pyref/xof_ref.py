@@ -99,16 +99,19 @@ def _ceil_to(bytecount, granularity):
 
 
 def uniform_draw(mode_sha3, p):
-    """UNIFORM_DRAW (ref/polyvec.c): ceil-to-granularity of
-    2 * (EM*n*(1+ELL)/16) * BQ, the right-sized ExpandA continuation slice."""
+    """UNIFORM_DRAW (ref/polyvec.h): ceil-to-granularity of 1.2x the exact
+    mean per-lane byte need (EM*n*(1+ELL)/16) * BQ * (2^DQ_BITS / Q),
+    the right-sized ExpandA continuation slice."""
     lane_coeffs = p["EM"] * p["N"] * (1 + p["ELL"]) // 16
-    return _ceil_to(lane_coeffs * p["BQ"] * 2, squeeze_granularity(mode_sha3))
+    raw = (6 * lane_coeffs * p["BQ"] * (1 << p["DQ_BITS"]) + 5 * p["Q"] - 1) // (5 * p["Q"])
+    return _ceil_to(raw, squeeze_granularity(mode_sha3))
 
 
 def samplec_draw(mode_sha3, p):
-    """SAMPLEC_DRAW (ref/polyvec.c): ceil-to-granularity of TAU*BN*2, the
-    right-sized SampleC continuation slice."""
-    return _ceil_to(p["TAU"] * p["BN"] * 2, squeeze_granularity(mode_sha3))
+    """SAMPLEC_DRAW (ref/polyvec.h): ceil-to-granularity of 1.25 * TAU * BN,
+    the right-sized SampleC continuation slice."""
+    raw = (5 * p["TAU"] * p["BN"] + 3) // 4
+    return _ceil_to(raw, squeeze_granularity(mode_sha3))
 
 
 # ===================================================================== #

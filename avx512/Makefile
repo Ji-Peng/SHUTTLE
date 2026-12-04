@@ -29,7 +29,7 @@ MODES ?= 128 256 512
 # the note in avx2/Makefile (test_ntt's naive readback is wrong for the SIGNED
 # mode-128 lazy lane; test_ntt_avx512 uses the per-config smod readback).
 TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt_avx512 test_pack test_sampler \
-         test_approx test_samplers test_irs test_rounding test_rans test_sign test_api_bounds test_kat
+         test_approx test_samplers test_shortfall test_irs test_rounding test_rans test_sign test_api_bounds test_kat
 CC    ?= gcc
 
 # avx2 perf flags MINUS -mno-avx512f, PLUS the AVX-512 subsets (F/BW/DQ/VL +
@@ -99,6 +99,7 @@ SH_SRCS = \
 'test_sampler=sampler.c reduce.c' \
 'test_approx=approx_exp.c approx_log.c' \
 "test_samplers=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_shortfall=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_irs=irs.c sampler_u.c approx_exp.c approx_log.c reduce.c $(XOF_SRCS) $(IRS_NWAY_SRC)" \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
@@ -147,7 +148,7 @@ all:
 	        *polyvec.c*) extra="$$extra $(NWAY_XOF)";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
+	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
