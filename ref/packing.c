@@ -68,10 +68,11 @@ uint64_t bytes_to_integer(const uint8_t *in, unsigned len)
  * words (bits [0,64) and [64,8d)); coefficient j of a group sits at bit
  * p = j*d.  The byte schedule depends only on (j, d), never on the
  * coefficient values.  (Shift counts are reduced mod 64 only so that the
- * branches not taken for a given p stay well-defined.)  The hot widths are
- * dispatched with a constant d so the group code compiles to straight-line
- * shifts; other widths (and
- * d > 16) use the generic bit accumulator. */
+ * branches not taken for a given p stay well-defined.)  The hot widths
+ * (1, DH_BITS, DB_BITS, RANS_B0, RANS_BS) are dispatched with a constant d
+ * so the group code compiles to straight-line shifts; other widths up to
+ * 16 run the same group code with a variable d, and wider fields use the
+ * generic bit accumulator. */
 #define PACK_GROUP_STEP(j, D)                            \
     do {                                                 \
         const unsigned p_ = (unsigned)(j) * (D);         \
@@ -166,6 +167,8 @@ void poly_to_bytes(uint8_t *out, const poly *w, unsigned d)
     PACK_GROUPS_IF(1u)
     PACK_GROUPS_IF(DH_BITS)
     PACK_GROUPS_IF(DB_BITS)
+    PACK_GROUPS_IF(RANS_B0)
+    PACK_GROUPS_IF(RANS_BS)
     if (d >= 1u && d <= 16u) {
         for (i = 0; i < N; i += 8u)
             pack_group8(out + (i / 8u) * d, &w->coeffs[i], d);
@@ -198,6 +201,8 @@ void bytes_to_poly(poly *w, const uint8_t *in, unsigned d)
     UNPACK_GROUPS_IF(1u)
     UNPACK_GROUPS_IF(DH_BITS)
     UNPACK_GROUPS_IF(DB_BITS)
+    UNPACK_GROUPS_IF(RANS_B0)
+    UNPACK_GROUPS_IF(RANS_BS)
     if (d >= 1u && d <= 16u) {
         for (i = 0; i < N; i += 8u)
             unpack_group8(&w->coeffs[i], in + (i / 8u) * d, d);
@@ -481,50 +486,23 @@ static inline int32_t sig_join_z(int32_t head, int32_t low, int b)
 
 /* pack_sig_zlow / unpack_sig_zlow: the raw low-bit body R, LSB-first per
  * the PolyToBytes convention.  Each poly's N coeffs contribute b low
- * bits. A 64-bit accumulator handles b up to 7 with margin (b0=2, b_s<=7).
- */
+ * bits, packed by the d-bit packer above with d = b. */
 static void pack_sig_zlow(uint8_t *out, const poly *z1i, int b)
 {
-    const uint32_t mask = (1u << b) - 1u;
-    uint64_t acc = 0;
-    int accbits = 0;
-    size_t outpos = 0;
+    poly lo;
     for (int k = 0; k < N; k++) {
         int32_t head, low;
         sig_split_z(z1i->coeffs[k], b, &head, &low);
-        acc |= (uint64_t)((uint32_t)low & mask) << accbits;
-        accbits += b;
-        while (accbits >= 8) {
-            out[outpos++] = (uint8_t)acc;
-            acc >>= 8;
-            accbits -= 8;
-        }
+        lo.coeffs[k] = low;
     }
-    if (accbits > 0)
-        out[outpos] = (uint8_t)acc;
+    poly_to_bytes(out, &lo, (unsigned)b);
 }
-
-/* Reconstruct z1i->coeffs from the already-decoded heads (in z1i) + the b
- * low bits.  The head was placed in z1i by the rANS decode; this
- * multiplies it back in.  Low part is in [0,2^b) by construction (an
- * unsigned b-bit field), so NO modular reduction is needed (decode
- * condition 2). */
 static void unpack_sig_zlow(poly *z1i, const uint8_t *in, int b)
 {
-    const uint32_t mask = (1u << b) - 1u;
-    uint64_t acc = 0;
-    int accbits = 0;
-    size_t inpos = 0;
-    for (int k = 0; k < N; k++) {
-        while (accbits < b) {
-            acc |= (uint64_t)in[inpos++] << accbits;
-            accbits += 8;
-        }
-        int32_t low = (int32_t)((uint32_t)acc & mask);
-        acc >>= b;
-        accbits -= b;
-        z1i->coeffs[k] = sig_join_z(z1i->coeffs[k], low, b);
-    }
+    poly lo;
+    bytes_to_poly(&lo, in, (unsigned)b);
+    for (int k = 0; k < N; k++)
+        z1i->coeffs[k] = sig_join_z(z1i->coeffs[k], lo.coeffs[k], b);
 }
 
 static void sig_clear_outputs(poly z1[Z1LEN], poly h[EM])
@@ -736,12 +714,15 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
      * and verify exact match with rp[0..consumed) (padding bytes
      * [consumed, RANS_RESERVED_BYTES) were already verified zero in
      * shuttle_rans_decode, and any mismatch here rejects). */
+    /* The symbols pack_sig would gather from (z1, h) are exactly the
+     * decoded (q0, qs, hh): z1 = 2^b*head + low with 0 <= low < 2^b, so
+     * the arithmetic shift z1 >> b returns head, and h is hh verbatim.
+     * Re-encoding the decoded arrays therefore re-encodes pack_sig's
+     * symbol sequence without the gather pass. */
     {
-        int32_t r0[SIG_NQ0], rs[SIG_NQS], rh[SIG_NH];
         size_t relen;
-        sig_gather_symbols(z1, h, r0, rs, rh);
-        if (shuttle_rans_encode(recom, &relen, RANS_RESERVED_BYTES, r0, rs,
-                                rh, SIG_NQ0, SIG_NQS, SIG_NH) != 0 ||
+        if (shuttle_rans_encode(recom, &relen, RANS_RESERVED_BYTES, q0, qs,
+                                hh, SIG_NQ0, SIG_NQS, SIG_NH) != 0 ||
             relen != consumed || memcmp(recom, rp, consumed) != 0) {
             sig_clear_outputs(z1, h);
             return -1;
