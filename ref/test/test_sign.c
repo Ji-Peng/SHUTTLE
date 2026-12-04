@@ -34,7 +34,7 @@
 
 /* The xi/rnd-driven internal entry points (sign.c). */
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
-                           const uint8_t xi[SEEDBYTES]);
+                           const uint8_t xi[SECRETSEEDBYTES]);
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
@@ -94,7 +94,7 @@ int main(void)
     uint8_t *sk2 = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(SIG_BYTES);
     uint8_t *sig2 = malloc(SIG_BYTES);
-    uint8_t xi[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES];
     uint8_t rnd[SEEDBYTES]; /* RNDBYTES == SEEDBYTES */
     uint8_t msg[128];
 
@@ -361,7 +361,7 @@ int main(void)
     /* ---- (i) Standalone crypto_sign_keypair draws fresh randomness ----
      */
     {
-        uint8_t zero_xi[SEEDBYTES];
+        uint8_t zero_xi[SECRETSEEDBYTES];
         uint8_t *pk_zero = (uint8_t *)malloc(CRYPTO_PUBLICKEYBYTES);
         uint8_t *sk_zero = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
         size_t sl = 0;

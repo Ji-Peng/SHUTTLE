@@ -35,7 +35,7 @@
 #define ITERS_PER_THREAD 8
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
-                           const uint8_t xi[SEEDBYTES]);
+                           const uint8_t xi[SECRETSEEDBYTES]);
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
@@ -84,7 +84,7 @@ static void *worker_fn(void *vp)
     uint8_t *sig = (uint8_t *)malloc(SIG_PACKED_BYTES);
     uint8_t *sig_det = (uint8_t *)malloc(SIG_PACKED_BYTES);
     uint8_t *bad_sig = (uint8_t *)malloc(SIG_PACKED_BYTES);
-    uint8_t xi[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES];
     uint8_t rnd[SEEDBYTES];
     uint8_t msg[96];
     int it;
@@ -96,7 +96,7 @@ static void *worker_fn(void *vp)
         goto done;
     }
 
-    for (i = 0; i < SEEDBYTES; i++)
+    for (i = 0; i < sizeof(xi); i++)
         xi[i] = (uint8_t)(0x31u * (unsigned)(arg->tid + 1) + (unsigned)i);
 
     /* Synchronize so all 4 threads enter scheme code simultaneously. */
