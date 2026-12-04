@@ -1,20 +1,21 @@
 /*
  * m4_dump.c -- empirical rANS-validation harness for SHUTTLE (P12, M4).
  *
- * Signs N messages with the real C ref (rANS packing), and for EACH signature
- * dumps:
+ * Signs N messages with the real C ref (rANS packing), and for EACH
+ * signature dumps:
  *   - "RLEN <n>"            : the realized rANS com length (the uint16 LE
  *                            field at offset CHALLENGESEEDBYTES).
  *   - "SYMS <q0..> | <qs..> | <h..>" : the gathered Q0/Qs/h symbols (the
  *                            block-adaptive heads z0>>b0, zs>>bs, and the
- *                            hint), so Python builds empirical histograms and
- *                            compares to the model PMFs (rans_model.py).
+ *                            hint), so Python builds empirical histograms
+ * and compares to the model PMFs (rans_model.py).
  *
  * This is the M4 evidence: over N real signatures, does the rANS reserve
- * (RANS_RESERVED_BYTES) hold (max RLEN <= reserve)?  Do the empirical Q0/Qs/h
- * laws match the theoretical PMFs the rANS generators assumed?
+ * (RANS_RESERVED_BYTES) hold (max RLEN <= reserve)?  Do the empirical
+ * Q0/Qs/h laws match the theoretical PMFs the rANS generators assumed?
  *
- * Build (per mode, DISABLE_NAMESPACE, NO -DSIG_RAW so the rANS path is live):
+ * Build (per mode, DISABLE_NAMESPACE, NO -DSIG_RAW so the rANS path is
+ * live):
  *   gcc -O2 -std=c99 -I../../ref -I../../ref/test -I../../tools \
  *       -I../../ref/ntt/<qset> -DDISABLE_NAMESPACE=1 -DSHUTTLE_MODE=<m> \
  *       m4_dump.c ../../ref/<full sign source list> -o m4_dump_<m>
@@ -27,20 +28,20 @@
 #include <string.h>
 
 #include "api.h"
-#include "params.h"
 #include "packing.h"
+#include "params.h"
 #include "poly.h"
 #include "rans.h"
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                              size_t mlen, const uint8_t *sk,
-                              const uint8_t rnd[]);
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk, const uint8_t rnd[]);
 
 /* unpack_sig is in packing.c (rANS sigDecode); gives z1[Z1LEN], h[EM]. */
-int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN], poly h[EM],
-               const uint8_t *sig);
+int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
+               poly h[EM], const uint8_t *sig);
 
 static uint64_t XS = 0x9E3779B97F4A7C15ULL;
 static uint64_t xs(void)
@@ -83,12 +84,19 @@ int main(int argc, char **argv)
         size_t slen = 0;
         fill(rnd, sizeof rnd);
         fill(msg, sizeof msg);
-        if (crypto_sign_signature_rnd(sig, &slen, msg, sizeof msg, sk, rnd)
-            != 0)
+        if (crypto_sign_signature_rnd(sig, &slen, msg, sizeof msg, sk,
+                                      rnd) != 0)
             continue;
-        /* rlen field at offset CHALLENGESEEDBYTES (uint16 LE). */
-        size_t off = CHALLENGESEEDBYTES;
-        size_t rlen = (size_t)sig[off] | ((size_t)sig[off + 1] << 8);
+        /* Recover realized rANS com length from the self-delimiting
+         * container (no 2-byte rlen prefix). */
+        static int32_t dq0[N], dqs[ELL * N], dhh[EM * N];
+        size_t rlen = 0;
+        if (shuttle_rans_decode(dq0, dqs, dhh, N, (size_t)ELL * N,
+                                (size_t)EM * N, sig + CHALLENGESEEDBYTES,
+                                RANS_RESERVED_BYTES, &rlen) != 0) {
+            printf("UNPACK_FAIL\n");
+            continue;
+        }
         printf("RLEN %zu\n", rlen);
 
         /* recover the symbols by decoding the signature. */

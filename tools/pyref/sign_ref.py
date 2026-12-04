@@ -408,7 +408,7 @@ class Shuttle:
         b0, bs, reserved = self._rans_consts()
         z0lo = (p["N"] * b0 + 7) // 8
         zslo = (p["ELL"] * p["N"] * bs + 7) // 8
-        return p["CHALLENGESEEDBYTES"] + (2 + reserved) + z0lo + zslo
+        return p["CHALLENGESEEDBYTES"] + reserved + z0lo + zslo
 
     @staticmethod
     def _split_z(z, b):
@@ -438,8 +438,6 @@ class Shuttle:
         if rlen > reserved:
             return None
         out = bytearray(seedC)
-        out.append(rlen & 0xFF)
-        out.append((rlen >> 8) & 0xFF)
         out += com
         out += bytes(reserved - rlen)
         # raw low-bit body R.
@@ -455,16 +453,10 @@ class Shuttle:
         cur = 0
         seedC = bytes(sig[cur:cur + p["CHALLENGESEEDBYTES"]])
         cur += p["CHALLENGESEEDBYTES"]
-        rlen = sig[cur] | (sig[cur + 1] << 8)
-        cur += 2
         com_region = sig[cur:cur + reserved]
-        if rlen > reserved:
-            return None
-        if any(com_region[pad] != 0 for pad in range(rlen, reserved)):
-            return None
         try:
-            q0, qs, hh = rans_ref.decode(self.set_id, bytes(com_region[:rlen]),
-                                         n, ELL * n, EM * n)
+            q0, qs, hh, _consumed = rans_ref.decode_padded(
+                self.set_id, bytes(com_region), n, ELL * n, EM * n)
         except ValueError:
             return None
         cur += reserved

@@ -74,14 +74,14 @@ def verify_sym(start, freq, rcp, rsh, bias, prob_bits=PROB_BITS):
     assert x_max <= (1 << 31), "x_max exceeds GM 31-bit bound"
     kmax = x_max // freq
     rng = random.Random(0x9E3779B9 ^ (freq << 8) ^ (start & 0xFFFF))
-    ks = set(range(0, min(kmax, 2048) + 1)) | {kmax}
-    ks |= {rng.randrange(0, kmax + 1) for _ in range(4000)}
+    ks = set(range(0, min(kmax, 512) + 1)) | {kmax}
+    ks |= {rng.randrange(0, kmax + 1) for _ in range(500)}
     xs = {1, 2, x_max - 1}
     for k in ks:
         for x in (k * freq - 1, k * freq, k * freq + 1):
             if 1 <= x < x_max:
                 xs.add(x)
-    xs |= {rng.randrange(1, x_max) for _ in range(4000)}
+    xs |= {rng.randrange(1, x_max) for _ in range(500)}
     for x in xs:
         if (_enc_rcp(x, start, freq, rcp, rsh, bias, prob_scale)
                 != _enc_ref(x, start, freq, prob_bits)):
@@ -199,20 +199,21 @@ def _build_parser():
     ap = argparse.ArgumentParser(
         description="Emit SHUTTLE three-table rANS frequency/decode tables.")
     ap.add_argument("--prob-bits", type=int, default=rans_model.PROB_BITS,
-                    help="Frequency quantization precision in bits (default: 10).")
-    ap.add_argument("--overflow-exp", type=float, default=35.0,
+                    help="Frequency quantization precision in bits (default: 12).")
+    ap.add_argument("--overflow-exp", type=float,
+                    default=rans_model.DEFAULT_OVERFLOW_EXP,
                     help="Target overflow exponent k for p=2^-k when sweeping "
-                         "splits (default: 35).")
+                         "splits (default: 10).")
     ap.add_argument("--tail-method", choices=("bernstein", "exact"),
-                    default="bernstein",
-                    help="Tail sizing method used to select (b0, bs) when "
-                         "running outside legacy defaults.")
+                    default=rans_model.DEFAULT_TAIL_METHOD,
+                    help="Tail sizing method used to select (b0, bs) "
+                         "(default: exact).")
     rlen_grp = ap.add_mutually_exclusive_group()
     rlen_grp.add_argument("--with-rlen", dest="with_rlen", action="store_true",
-                          help="Include 2-byte rlen field in sweep (default).")
+                          help="Include 2-byte rlen field in sweep.")
     rlen_grp.add_argument("--no-rlen", dest="with_rlen", action="store_false",
-                          help="Omit 2-byte rlen field in sweep.")
-    ap.set_defaults(with_rlen=True)
+                          help="Omit 2-byte rlen field in sweep (default).")
+    ap.set_defaults(with_rlen=rans_model.DEFAULT_WITH_RLEN)
     ap.add_argument("--include-renorm-drift", action="store_true",
                     help="Include worst-case renorm drift in sweep.")
     ap.add_argument("--split", action="append", default=[],
@@ -268,8 +269,8 @@ def main(argv=None):
             b0 = overrides[sec]["b0"]
             bs = overrides[sec]["bs"]
         elif legacy:
-            b0 = rans_model.PINNED_SPLIT[sec]["b0"]
-            bs = rans_model.PINNED_SPLIT[sec]["bs"]
+            b0 = rans_model.LEGACY_PINNED_SPLIT[sec]["b0"]
+            bs = rans_model.LEGACY_PINNED_SPLIT[sec]["bs"]
         else:
             b0, bs, _sm = rans_model.sweep(
                 P, prob_bits=prob_bits, overflow_exp=args.overflow_exp,

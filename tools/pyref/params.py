@@ -20,7 +20,7 @@ _P = {
         QINV=15359, MONT=4092, NINV_TOMONT=3004,
         NTT_LEVELS=8,
         # params.h size pins
-        PK_SIZE=1264, SK_SIZE=2288, CRYPTO_BYTES=1216,
+        PK_SIZE=1264, SK_SIZE=2288, CRYPTO_BYTES=1141,
     ),
     256: dict(
         LAMBDA=256, N=512, Q=61441, ELL=3, EM=2, TAU=58,
@@ -31,7 +31,7 @@ _P = {
         BK_SQ=87728, BK_LOW_SQ=84100, BV_SQ=107859233,
         QINV=61439, MONT=4095, NINV_TOMONT=32632,
         NTT_LEVELS=9,
-        PK_SIZE=1952, SK_SIZE=3680, CRYPTO_BYTES=2432,
+        PK_SIZE=1952, SK_SIZE=3680, CRYPTO_BYTES=2350,
     ),
     512: dict(
         LAMBDA=512, N=1024, Q=59393, ELL=3, EM=2, TAU=115,
@@ -42,7 +42,7 @@ _P = {
         BK_SQ=85708, BK_LOW_SQ=84100, BV_SQ=634782986,
         QINV=59391, MONT=6143, NINV_TOMONT=36794,
         NTT_LEVELS=10,
-        PK_SIZE=3648, SK_SIZE=7104, CRYPTO_BYTES=5056,
+        PK_SIZE=3648, SK_SIZE=7104, CRYPTO_BYTES=4915,
     ),
 }
 # EM for 128 is 3 (the dict expr above was a placeholder)

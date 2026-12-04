@@ -41,6 +41,15 @@ def decode(set_id, com, nq0, nqs, nh):
     return out[0], out[1], out[2]
 
 
+def decode_padded(set_id, buf, nq0, nqs, nh):
+    """Self-delimiting canonical decode on a fixed-size zero-padded container
+    (no 2-byte rlen prefix).  Returns (q0, qs, h, consumed)."""
+    t = tables(set_id)
+    out, bp = _rans.decode_padded(
+        buf, [(t["q0"], nq0), (t["qs"], nqs), (t["hint"], nh)])
+    return out[0], out[1], out[2], bp
+
+
 def _selftest():
     import random
     for s in (128, 256, 512):

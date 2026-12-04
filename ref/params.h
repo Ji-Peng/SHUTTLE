@@ -346,29 +346,23 @@
 #    define SK_SIZE_EXPECT 7104
 #endif
 
-/* CRYPTO_BYTES: the rANS signature length returned by
- * sig_get_sn_len_bytes().  RANS_RESERVED_BYTES (the 2^-35 per-stream
- * overflow reserve) is pinned, so the realized compact signature is the
- * FIXED length SIG_PACKED_BYTES = CHALLENGESEEDBYTES + 2 +
- * RANS_RESERVED_BYTES
+/* CRYPTO_BYTES: the exact fixed rANS signature length returned by
+ * sig_get_sn_len_bytes().  RANS_RESERVED_BYTES is sized for a 2^-10
+ * per-attempt overflow via exact Fourier-domain convolution of the
+ * per-coefficient 12-bit code-length distributions (tools/SigSize.py),
+ * and the rANS block is self-delimiting (no 2-byte length prefix):
+ *   SIG_PACKED_BYTES = CHALLENGESEEDBYTES + RANS_RESERVED_BYTES
  *                      + POLYZ_LO_PACKEDBYTES
- *                    = 1183 / 2417 / 5001  (computed by tools/SigSize.py).
- * These MATCH the current spec table (tab:suf-parameters now lists
- * 1183/2417/5001).  The older targets 1005/2155/4552 lay below the
- * source-law entropy of (Q0,Qs,h) plus the raw low bits (even the Shannon
- * floor is ~1115/2316/4866 B) and were dropped from the spec. CRYPTO_BYTES
- * is the EXACT realized length: it equals SIG_PACKED_BYTES with no
- * head-room padding.  params.h precedes rans.h in the include order, so
- * the literal is mirrored here and packing.c static-asserts
- * SIG_PACKED_BYTES == CRYPTO_BYTES as the drift gate.  Realized sig length
- * == SIG_PACKED_BYTES
- * == CRYPTO_BYTES. */
+ *                    = 1141 / 2350 / 4915.
+ * params.h precedes rans.h in the include order, so the literal is
+ * mirrored here and packing.c static-asserts SIG_PACKED_BYTES ==
+ * CRYPTO_BYTES as the drift gate. */
 #if SHUTTLE_MODE == 128
-#    define CRYPTO_BYTES 1183 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 1141 /* == SIG_PACKED_BYTES */
 #elif SHUTTLE_MODE == 256
-#    define CRYPTO_BYTES 2417 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 2350 /* == SIG_PACKED_BYTES */
 #elif SHUTTLE_MODE == 512
-#    define CRYPTO_BYTES 5001 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 4915 /* == SIG_PACKED_BYTES */
 #endif
 
 /* ============================================================= *

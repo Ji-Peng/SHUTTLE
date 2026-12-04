@@ -136,7 +136,8 @@ static int test_roundtrip(void)
             fail = 1;
             break;
         }
-        if (shuttle_rans_decode(d0, ds, dh, n0, ns, nh, buf, clen) != 0) {
+        if (shuttle_rans_decode(d0, ds, dh, n0, ns, nh, buf, clen, NULL) !=
+            0) {
             fail = 1;
             break;
         }
@@ -197,15 +198,23 @@ static void make_valid_sig(poly z1[Z1LEN], poly h[EM])
             int32_t low = z & ((1 << RANS_BS) - 1);
             z1[i + 1].coeffs[k] = head * (1 << RANS_BS) + low;
         }
-    /* hint: concentrate near 0 (the bimodal law's dominant mass), in
-     * [0,H_h). ~80% at 0, ~17% at 1, rest at 2 -- matches the entropy ~1
-     * bit/coef. */
+    /* Hint: sample from the actual bucket-crossing law
+     *   h = (floor(w / ALPHA_H) - floor((w - 2*z2) / ALPHA_H)) mod HH
+     * with w uniform in [0, ALPHA_H) and z2 ~ round(y / ALPHA_E), matching
+     * the bimodal distribution near 0 and HH - 1. */
+    const double sz2 = (double)RY / (double)ALPHA_E;
     for (int i = 0; i < EM; i++)
         for (int k = 0; k < N; k++) {
-            uint32_t r = rng_u32() % 100u;
-            int32_t v = (r < 80u) ? 0 : (r < 97u) ? 1 : 2;
-            if (v >= (int32_t)HH)
-                v = 0;
+            int32_t z2 = draw_gauss(sz2);
+            int32_t w = (int32_t)(rng_u32() % (uint32_t)ALPHA_H);
+            int32_t diff = w - 2 * z2;
+            int32_t q_lo =
+                (diff >= 0)
+                    ? (diff / (int32_t)ALPHA_H)
+                    : -((-diff + (int32_t)ALPHA_H - 1) / (int32_t)ALPHA_H);
+            int32_t v = (-q_lo) % (int32_t)HH;
+            if (v < 0)
+                v += (int32_t)HH;
             h[i].coeffs[k] = v;
         }
 }
@@ -227,10 +236,20 @@ static int test_pack_sig_positive(void)
     uint8_t seedC[CHALLENGESEEDBYTES], seedCb[CHALLENGESEEDBYTES];
     int fail = 0;
     for (int trial = 0; trial < 50; trial++) {
+        int packed = 0;
         for (unsigned i = 0; i < CHALLENGESEEDBYTES; i++)
             seedC[i] = (uint8_t)rng_u32();
-        make_valid_sig(z1, h);
-        if (pack_sig(sig, seedC, z1, h) != 0) {
+        /* At 2^-10 per-attempt overflow, a synthetic draw can occasionally
+         * overflow the reserve and return -2 (Sign restarts); redraw up to
+         * 16 times. */
+        for (int attempt = 0; attempt < 16; attempt++) {
+            make_valid_sig(z1, h);
+            if (pack_sig(sig, seedC, z1, h) == 0) {
+                packed = 1;
+                break;
+            }
+        }
+        if (!packed) {
             fail = 1;
             break;
         }
@@ -252,21 +271,31 @@ static int test_pack_sig_negatives(void)
 {
     static uint8_t sig[CRYPTO_BYTES], bad[CRYPTO_BYTES];
     static poly z1[Z1LEN], h[EM], z1b[Z1LEN], hb[EM];
+    static int32_t q0[T_NQ0], qs[T_NQS], hh[T_NH];
     uint8_t seedC[CHALLENGESEEDBYTES], seedCb[CHALLENGESEEDBYTES];
     int rejected = 0, total = 0;
 
     for (unsigned i = 0; i < CHALLENGESEEDBYTES; i++)
         seedC[i] = (uint8_t)rng_u32();
-    make_valid_sig(z1, h);
-    if (pack_sig(sig, seedC, z1, h) != 0)
+    int packed = 0;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        make_valid_sig(z1, h);
+        if (pack_sig(sig, seedC, z1, h) == 0) {
+            packed = 1;
+            break;
+        }
+    }
+    if (!packed)
         return 1;
     /* sanity: the clean sig decodes */
     if (unpack_sig(seedCb, z1b, hb, sig) != 0)
         return 1;
 
-    size_t rlen_off = CHALLENGESEEDBYTES;
-    size_t com_off = CHALLENGESEEDBYTES + 2;
-    size_t rlen = (size_t)sig[rlen_off] | ((size_t)sig[rlen_off + 1] << 8);
+    size_t com_off = CHALLENGESEEDBYTES;
+    size_t rlen = 0;
+    if (shuttle_rans_decode(q0, qs, hh, T_NQ0, T_NQS, T_NH, sig + com_off,
+                            RANS_RESERVED_BYTES, &rlen) != 0)
+        return 1;
 
 #define MUT(label, code)                                      \
     do {                                                      \
@@ -279,45 +308,38 @@ static int test_pack_sig_negatives(void)
             printf("    NEGATIVE NOT REJECTED: %s\n", label); \
     } while (0)
 
-    /* 1. flip a padding byte in [rlen, RESERVED) */
+    /* 1. flip the first padding byte in [rlen, RESERVED) */
     if (rlen < RANS_RESERVED_BYTES)
-        MUT("flip-padding-byte", bad[com_off + rlen] ^= 0x01);
+        MUT("flip-first-padding-byte", bad[com_off + rlen] ^= 0x01);
     else
-        rejected++, total++; /* full reserve (rare): count as covered */
-    /* 2. truncate the rANS stream (shrink rlen by 1) -> renorm/terminal
-     * fail */
-    MUT("shrink-rlen", {
-        size_t r2 = rlen - 1;
-        bad[rlen_off] = (uint8_t)(r2 & 0xff);
-        bad[rlen_off + 1] = (uint8_t)((r2 >> 8) & 0xff);
-    });
-    /* 3. enlarge the rlen field (claims more bytes than present) ->
-     * padding that was zero is now "in" the stream; terminal/consume fails
-     */
-    MUT("enlarge-rlen", {
-        size_t r2 = rlen + 1;
-        bad[rlen_off] = (uint8_t)(r2 & 0xff);
-        bad[rlen_off + 1] = (uint8_t)((r2 >> 8) & 0xff);
-    });
-    /* 4. rlen > RESERVED (outer-container check) */
-    MUT("rlen-over-reserved", {
-        size_t r2 = RANS_RESERVED_BYTES + 1;
-        bad[rlen_off] = (uint8_t)(r2 & 0xff);
-        bad[rlen_off + 1] = (uint8_t)((r2 >> 8) & 0xff);
-    });
-    /* 5. out-of-range initial state: zero the first 4 com bytes (state N-1
-     *    front) so x < L -> initial-state range check fails */
+        rejected++, total++;
+    /* 2. flip the final padding byte at RESERVED - 1 */
+    if (rlen < RANS_RESERVED_BYTES)
+        MUT("flip-last-padding-byte",
+            bad[com_off + RANS_RESERVED_BYTES - 1] ^= 0x80);
+    else
+        rejected++, total++;
+    /* 3. flip an initial-state byte (first 4*RN bytes of com) */
+    MUT("flip-init-state-byte", bad[com_off + 0] ^= 0x01);
+    /* 4. out-of-range initial state: zero the first 4 com bytes (state N-1
+     *    front) so x < RANS_L -> initial-state range check fails */
     MUT("out-of-range-init-state", {
         bad[com_off + 0] = 0;
         bad[com_off + 1] = 0;
         bad[com_off + 2] = 0;
         bad[com_off + 3] = 0;
     });
-    /* 6. flip the last real com byte -> re-encode mismatch / terminal fail
-     */
+    /* 5. out-of-range second state (state 0): set top bit so x >= 256*L */
+    MUT("out-of-range-init-state-hi", {
+        bad[com_off + 4] = 0x80;
+        bad[com_off + 5] = 0x00;
+        bad[com_off + 6] = 0x00;
+        bad[com_off + 7] = 0x00;
+    });
+    /* 6. flip the last real com byte -> terminal state / re-encode fail */
     MUT("flip-last-com-byte", bad[com_off + rlen - 1] ^= 0x80);
-    /* 7. flip a mid-stream com byte -> decode diverges, re-encode mismatch
-     */
+    /* 7. flip a mid-stream com byte -> decode diverges, terminal/re-encode
+     *    mismatch */
     if (rlen > 12)
         MUT("flip-mid-com-byte", bad[com_off + rlen / 2] ^= 0x55);
     else
@@ -439,9 +461,11 @@ static void report_sizes(void)
 {
     static uint8_t sig[CRYPTO_BYTES];
     static poly z1[Z1LEN], h[EM];
+    static int32_t q0[T_NQ0], qs[T_NQS], hh[T_NH];
     uint8_t seedC[CHALLENGESEEDBYTES];
     long total = 0;
     int reps = 64;
+    int ok_reps = 0;
     size_t maxr = 0;
     int overflow = 0;
     for (int t = 0; t < reps; t++) {
@@ -449,21 +473,25 @@ static void report_sizes(void)
             seedC[i] = (uint8_t)rng_u32();
         make_valid_sig(z1, h);
         if (pack_sig(sig, seedC, z1, h) != 0) {
-            overflow++; /* reserve overflow (expected <= 2^-35; should be
-                           0) */
+            /* Reserve overflow (expected <= 2^-10 per attempt; Sign
+             * restarts). */
+            overflow++;
             continue;
         }
-        /* realized length is fixed (com region is reserved-sized). */
-        size_t rlen = (size_t)sig[CHALLENGESEEDBYTES] |
-                      ((size_t)sig[CHALLENGESEEDBYTES + 1] << 8);
+        size_t rlen = 0;
+        if (shuttle_rans_decode(q0, qs, hh, T_NQ0, T_NQS, T_NH,
+                                sig + CHALLENGESEEDBYTES,
+                                RANS_RESERVED_BYTES, &rlen) != 0)
+            continue;
         total += (long)rlen;
+        ok_reps++;
         if (rlen > maxr)
             maxr = rlen;
     }
     if (overflow)
         printf(
-            "  WARNING: %d/%d model-draw signatures overflowed the "
-            "reserve\n",
+            "  note: %d/%d model-draw signatures overflowed the reserve "
+            "(2^-10 target)\n",
             overflow, reps);
     printf(
         "  size report: SIG_PACKED_BYTES=%u (fixed), CRYPTO_BYTES=%u, "
@@ -472,9 +500,9 @@ static void report_sizes(void)
         (unsigned)RANS_RESERVED_BYTES);
     printf(
         "    mean rANS-com len ~%ld B (reserve headroom ~%u B), "
-        "max seen %zu B over %d random sigs\n",
-        total / reps, (unsigned)RANS_RESERVED_BYTES - (unsigned)maxr, maxr,
-        reps);
+        "max seen %zu B over %d packed sigs\n",
+        ok_reps ? total / ok_reps : 0L,
+        (unsigned)RANS_RESERVED_BYTES - (unsigned)maxr, maxr, ok_reps);
 }
 
 int main(void)

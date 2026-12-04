@@ -183,9 +183,12 @@ def _build_parser():
     ap.add_argument("--tail-method", choices=("bernstein", "exact"),
                     default="exact",
                     help="Tail method for sweep when --prob-bits is set.")
-    ap.add_argument("--no-rlen", action="store_true",
+    ap.add_argument("--no-rlen", dest="no_rlen", action="store_true",
                     help="Also exercise self-delimiting padded-container "
-                         "negatives (no 2-byte rlen field).")
+                         "negatives (no 2-byte rlen field, default).")
+    ap.add_argument("--with-rlen", dest="no_rlen", action="store_false",
+                    help="Disable padded-container negatives.")
+    ap.set_defaults(no_rlen=True)
     ap.add_argument("--split", action="append", default=[],
                     help="Override split as MODE:b0,bs (repeatable).")
     ap.add_argument("--tie-break", choices=("exp", "first"), default="exp")
@@ -204,9 +207,23 @@ def main(argv=None):
         mode = int(mode_s)
         reserved = None
         if args.prob_bits is None:
+            import re
             tabs = rans.load_tables(mode, RANS_H)
             b0 = rans_model.PINNED_SPLIT[mode_s]["b0"]
             bs = rans_model.PINNED_SPLIT[mode_s]["bs"]
+            txt = open(RANS_H).read()
+            mm = re.search(
+                r"@@AUTOGEN:rans_meta@@ BEGIN.*?@@AUTOGEN:rans_meta@@ END",
+                txt, re.S)
+            if mm:
+                bm = re.search(
+                    r"#if SHUTTLE_MODE == %d\b(.*?)#endif" % mode,
+                    mm.group(0), re.S)
+                if bm:
+                    rm = re.search(r"#\s*define\s+RANS_RESERVED_BYTES\s+(\d+)",
+                                   bm.group(1))
+                    if rm:
+                        reserved = int(rm.group(1))
         else:
             sb0, sbs, ssm = rans_model.sweep(
                 P, prob_bits=args.prob_bits, overflow_exp=args.overflow_exp,

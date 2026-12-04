@@ -159,25 +159,31 @@ int unpack_com(poly *comY_h, poly *comY_0,
  *     BEFORE the rANS tables are finalized.  Fixed-length
  * SIG_RAW_PACKED_BYTES.
  *
- *   - Production path: seedC || rlen(2B LE) || rANS-com (zero-padded
- * to RANS_RESERVED_BYTES) || R (z-low body).  The normative byte order:
- *     seedC moved to the FRONT as the fixed-length prefix (the
- *     verifier reads it verbatim first), then the rlen+reserve container,
- * then the low-bit body R.  This is a documented deviation from the spec's
- *     literal com||R||seedC.  Fixed-length
- *     SIG_PACKED_BYTES.
+ *   - Production path: seedC || rANS-com (zero-padded to
+ *     RANS_RESERVED_BYTES, self-delimiting with no 2-byte length prefix)
+ *     || R (z-low body).  Fixed-length SIG_PACKED_BYTES == CRYPTO_BYTES.
  *
- *  The canonical decode enforces, after zeroing outputs on any
- * reject: (1) rlen <= RANS_RESERVED_BYTES and every padding byte in [rlen,
- * RANS_RESERVED_BYTES) is zero; (2) the rANS stream is canonical
- * (initial-state range / full consumption / terminal state == L --
- * shuttle_rans_decode); (3) every retained quotient is in its block
- * support, every low part in [0,2^b); z = 2^b Q + R with NO modular
- * reduction; (4) every decoded hint is ALREADY in [0,H_h) (range-CHECK
- * then reject, NEVER mod H_h); (5) re-encoding the recovered
- * (z1,hint) reproduces the com bytes byte-for-byte (the SHUTTLE
- * injectivity addition). Together: sigDecode o sigEncode = id and
- * sigDecode injective on the accepted set => SUF-CMA encoding injectivity.
+ *  Canonical decoding and strong unforgeability (sUF-CMA):
+ *  unpack_sig must be strictly injective on accepted byte strings so no
+ *  two distinct signatures decode to the same (seedC, z1, hint).  After
+ *  zeroing outputs on any reject, unpack_sig enforces:
+ *   (1) self-delimiting rANS decode over the fixed N*(1+ELL+EM) symbols:
+ *       initial states in [RANS_L, 256*RANS_L), terminal states == RANS_L,
+ *       and every trailing padding byte in [consumed, RANS_RESERVED_BYTES)
+ *       is 0x00 (shuttle_rans_decode);
+ *   (2) every decoded quotient is in its table support and every low part
+ *       is an exact byte-aligned b-bit field (N*b % 8 == 0, no spare
+ * bits), reconstructed as z = 2^b * Q + R with NO modular reduction and
+ *       table span N_sym * 2^b < Q;
+ *   (3) every decoded hint is in [0, H_h) (range-CHECK then reject, NEVER
+ *       reduced mod H_h);
+ *   (4) byte-for-byte re-encode check: re-encoding the recovered (z1, h)
+ *       must reproduce the exact consumed length and exact bytes
+ *       rp[0..consumed).
+ *  Together with the trailing-zero check on
+ * rp[consumed..RANS_RESERVED_BYTES) and bit-bijective seedC and z-low
+ * blocks, any accepted byte string is guaranteed byte-for-byte equal to
+ * pack_sig(seedC, z1, hint).
  */
 
 /* RAW (un-rANS'd) packers.  pack_sig_raw never fails. */

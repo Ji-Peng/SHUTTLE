@@ -98,19 +98,21 @@ def _build_parser():
     ap = argparse.ArgumentParser(
         description="SHUTTLE rANS overflow reserve and CRYPTO_BYTES model.")
     ap.add_argument("--prob-bits", type=int, default=rans_model.PROB_BITS,
-                    help="Frequency quantization precision in bits (default: 10).")
-    ap.add_argument("--overflow-exp", type=float, default=35.0,
-                    help="Target overflow exponent k for p=2^-k (default: 35).")
+                    help="Frequency quantization precision in bits (default: 12).")
+    ap.add_argument("--overflow-exp", type=float,
+                    default=rans_model.DEFAULT_OVERFLOW_EXP,
+                    help="Target overflow exponent k for p=2^-k (default: 10).")
     ap.add_argument("--tail-method", choices=("bernstein", "exact"),
-                    default="bernstein",
-                    help="Tail sizing method: 'bernstein' (legacy) or 'exact' "
-                         "(Fourier convolution, Gil-Pelaez).")
+                    default=rans_model.DEFAULT_TAIL_METHOD,
+                    help="Tail sizing method: 'exact' (Fourier convolution, "
+                         "default) or 'bernstein'.")
     rlen_grp = ap.add_mutually_exclusive_group()
     rlen_grp.add_argument("--with-rlen", dest="with_rlen", action="store_true",
-                          help="Include 2-byte rlen field (default).")
+                          help="Include 2-byte rlen field.")
     rlen_grp.add_argument("--no-rlen", dest="with_rlen", action="store_false",
-                          help="Omit 2-byte rlen field (self-delimiting rANS).")
-    ap.set_defaults(with_rlen=True)
+                          help="Omit 2-byte rlen field (self-delimiting rANS, "
+                               "default).")
+    ap.set_defaults(with_rlen=rans_model.DEFAULT_WITH_RLEN)
     ap.add_argument("--include-renorm-drift", action="store_true",
                     help="Add worst-case deterministic renorm drift "
                          "T*log2(1+M/L) bits when sizing R.")
@@ -184,14 +186,24 @@ def main(argv=None):
             b0 = overrides[sec]["b0"]
             bs = overrides[sec]["bs"]
         elif legacy:
-            b0 = rans_model.PINNED_SPLIT[sec]["b0"]
-            bs = rans_model.PINNED_SPLIT[sec]["bs"]
+            b0 = rans_model.LEGACY_PINNED_SPLIT[sec]["b0"]
+            bs = rans_model.LEGACY_PINNED_SPLIT[sec]["bs"]
             assert (sb0, sbs) == (b0, bs), (
-                "SHUTTLE-%s sweep optimum (b0=%d,bs=%d) != PINNED_SPLIT "
-                "(b0=%d,bs=%d); regenerate tables for the new optimum" %
-                (sec, sb0, sbs, b0, bs))
+                "SHUTTLE-%s sweep optimum (b0=%d,bs=%d) != LEGACY_PINNED_SPLIT "
+                "(b0=%d,bs=%d)" % (sec, sb0, sbs, b0, bs))
         else:
             b0, bs = sb0, sbs
+            if (args.prob_bits == rans_model.PROB_BITS
+                    and abs(args.overflow_exp - rans_model.DEFAULT_OVERFLOW_EXP) < 1e-12
+                    and args.tail_method == rans_model.DEFAULT_TAIL_METHOD
+                    and args.with_rlen == rans_model.DEFAULT_WITH_RLEN
+                    and not args.include_renorm_drift
+                    and args.tie_break == "exp"):
+                assert (b0, bs) == (rans_model.PINNED_SPLIT[sec]["b0"],
+                                    rans_model.PINNED_SPLIT[sec]["bs"]), (
+                    "SHUTTLE-%s sweep (%d,%d) != PINNED_SPLIT (%d,%d)" %
+                    (sec, b0, bs, rans_model.PINNED_SPLIT[sec]["b0"],
+                     rans_model.PINNED_SPLIT[sec]["bs"]))
 
         m = model_for(P, b0, bs, prob_bits=args.prob_bits)
         assert m is not None, "invalid split (%d,%d) for SHUTTLE-%s" % (

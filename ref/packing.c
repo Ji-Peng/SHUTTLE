@@ -363,13 +363,14 @@ static inline void sig_split_z(int32_t z, int b, int32_t *head,
 
 static inline int32_t sig_join_z(int32_t head, int32_t low, int b)
 {
-    /* = 2^b*head + low, no modular reduction.  Done in UNSIGNED arithmetic:
-     * `head` is a signed quotient whose low slot is negative (RANS_Q0_LO is
-     * -26/-17/-16, RANS_QS_LO is -15/-24), and C99 6.5.7 makes left-shifting
-     * a negative value undefined behaviour even though every compiler we use
-     * emits an arithmetic shift.  The bit pattern (hence the reconstructed
-     * coefficient) is identical to `(head << b) | low`; verified exhaustively
-     * over the reachable (head, low, b) ranges. */
+    /* = 2^b*head + low, no modular reduction.  Done in UNSIGNED
+     * arithmetic: `head` is a signed quotient whose low slot is negative
+     * (RANS_Q0_LO is -26/-17/-16, RANS_QS_LO is -15/-24), and C99 6.5.7
+     * makes left-shifting a negative value undefined behaviour even though
+     * every compiler we use emits an arithmetic shift.  The bit pattern
+     * (hence the reconstructed coefficient) is identical to `(head << b) |
+     * low`; verified exhaustively over the reachable (head, low, b)
+     * ranges. */
     return (int32_t)(((uint32_t)head << b) | (uint32_t)low);
 }
 
@@ -517,24 +518,23 @@ int pack_sig(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
     memcpy(p, seedC, CHALLENGESEEDBYTES);
     p += CHALLENGESEEDBYTES;
 
-    /* (2) rlen field + reserved com region. */
-    uint8_t *lenp = p;
-    p += 2;
+    /* (2) Self-delimiting rANS com region (fixed RANS_RESERVED_BYTES, no
+     * 2-byte length prefix).  The encoder depends solely on the public
+     * (z1, h) values; out-of-support or reserve overflow returns -2 so
+     * Sign restarts with kappa advanced. */
     uint8_t *rp = p;
 
     sig_gather_symbols(z1, h, q0, qs, hh);
     size_t rlen;
     if (shuttle_rans_encode(rp, &rlen, RANS_RESERVED_BYTES, q0, qs, hh,
                             SIG_NQ0, SIG_NQS, SIG_NH) != 0)
-        return -2; /* out-of-support / overflow: signer retries. */
-    /* Zero the padding tail [rlen, RESERVED) so every signature byte is
-     * authenticated (the verifier requires it zero -> no malleability). */
+        return -2;
+    /* Zero the trailing padding [rlen, RANS_RESERVED_BYTES) so every byte
+     * of the fixed container is uniquely pinned (no malleability). */
     memset(rp + rlen, 0, RANS_RESERVED_BYTES - rlen);
-    lenp[0] = (uint8_t)(rlen & 0xff);
-    lenp[1] = (uint8_t)((rlen >> 8) & 0xff);
     p += RANS_RESERVED_BYTES;
 
-    /* (3) raw low-bit body R: z0 block (b0), then z_s block (b_s). */
+    /* (3) Raw low-bit body R: z0 block (b0), then z_s block (b_s). */
     pack_sig_zlow(p, &z1[0], RANS_B0);
     p += RANS_Z0_LO_PACKEDBYTES;
     for (i = 0; i < ELL; i++) {
@@ -543,11 +543,13 @@ int pack_sig(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
     }
 
     _Static_assert(SIG_PACKED_BYTES == CRYPTO_BYTES,
-                   "compact signature length must equal CRYPTO_BYTES "
-                   "(CRYPTO_BYTES is the exact realized size, no padding)");
+                   "compact signature length must equal CRYPTO_BYTES");
+    _Static_assert((N * RANS_B0) % 8 == 0,
+                   "z0 low-bit body must have no spare padding bits");
+    _Static_assert((N * RANS_BS) % 8 == 0,
+                   "z_s low-bit body must have no spare padding bits");
     _Static_assert(RANS_ZS_LO_PACKEDBYTES % ELL == 0,
-                   "z_s low-bit body must split evenly across ELL polys "
-                   "(N*b_s multiple of 8)");
+                   "z_s low-bit body must split evenly across ELL polys");
     return 0;
 }
 
@@ -564,34 +566,43 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
     memcpy(seedC, p, CHALLENGESEEDBYTES);
     p += CHALLENGESEEDBYTES;
 
-    /* (2) rlen + reserved com region.  Outer-container checks: rlen <=
-     * RESERVED, and every padding byte zero. */
-    size_t rlen = (size_t)p[0] | ((size_t)p[1] << 8);
-    p += 2;
+    /* (2) Self-delimiting canonical rANS decode over the fixed
+     * RANS_RESERVED_BYTES container (no 2-byte length prefix).
+     *
+     * Canonicity argument (required for strong unforgeability):
+     * Each signature has fixed byte length SIG_PACKED_BYTES partitioned
+     * into (seedC, rp[0..RANS_RESERVED_BYTES), R_low).
+     *   - seedC is verbatim.
+     *   - R_low has exact byte widths N*RANS_B0/8 and ELL*N*RANS_BS/8
+     *     with zero spare padding bits (asserted in pack_sig), so each
+     *     z1 low-bit block is in 1-to-1 correspondence with its bytes.
+     *   - For the fixed symbol count SIG_NQ0 + SIG_NQS + SIG_NH,
+     *     shuttle_rans_decode checks initial states in [RANS_L,
+     * 256*RANS_L), decodes exactly that many symbols stopping at byte
+     * cursor `consumed <= RANS_RESERVED_BYTES`, checks terminal states ==
+     *     RANS_L, and verifies every padding byte rp[consumed..RESERVED)
+     *     is 0x00.  Because each rANS decode step is the exact inverse of
+     *     enc_put on [RANS_L, 256*RANS_L), `consumed` is uniquely pinned
+     *     even if the final encoded byte of com is 0x00.
+     *   - Step (5) re-encodes the recovered (z1, h) and requires
+     *     relen == consumed and memcmp(recom, rp, consumed) == 0.
+     * Combined with the zero-padding check on [consumed, RESERVED),
+     * unpack_sig accepts `sig` ONLY if `sig` is byte-for-byte identical
+     * to pack_sig(seedC, z1, h); hence unpack_sig is injective on all
+     * accepted signatures. */
     const uint8_t *rp = p;
-    if (rlen > RANS_RESERVED_BYTES) {
-        sig_clear_outputs(z1, h);
-        return -1;
-    }
-    for (size_t pad = rlen; pad < (size_t)RANS_RESERVED_BYTES; pad++)
-        if (rp[pad] != 0) {
-            sig_clear_outputs(z1, h);
-            return -1;
-        }
-
-    /* (2b) canonical rANS decode (initial-state range / full consume /
-     * terminal state == L). */
+    size_t consumed = 0;
     if (shuttle_rans_decode(q0, qs, hh, SIG_NQ0, SIG_NQS, SIG_NH, rp,
-                            rlen) != 0) {
+                            RANS_RESERVED_BYTES, &consumed) != 0) {
         sig_clear_outputs(z1, h);
         return -1;
     }
     p += RANS_RESERVED_BYTES;
 
-    /* (3) place decoded heads into z1, hint into h.  Per-block SUPPORT is
-     * already guaranteed by the SLOT lookup (decoded quotient lands in
-     * [LO, LO+N)); we additionally RANGE-CHECK the hint into [0,H_h)
-     * (range-CHECK then reject, NEVER mod H_h). */
+    /* (3) Place decoded heads into z1, hint into h.  Per-block support is
+     * guaranteed by the decode table (decoded quotient lands in
+     * [LO, LO+N)); we additionally range-check the hint into [0, H_h)
+     * (check then reject, NEVER reduce mod H_h). */
     for (int k = 0; k < N; k++)
         z1[0].coeffs[k] = q0[k];
     for (i = 0; i < ELL; i++)
@@ -608,7 +619,7 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
         return -1;
     }
 
-    /* (4) raw low-bit body R: reconstruct z = 2^b*head + low. */
+    /* (4) Raw low-bit body R: reconstruct z = 2^b*head + low. */
     unpack_sig_zlow(&z1[0], p, RANS_B0);
     p += RANS_Z0_LO_PACKEDBYTES;
     for (i = 0; i < ELL; i++) {
@@ -616,20 +627,17 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
         p += (RANS_ZS_LO_PACKEDBYTES / ELL);
     }
 
-    /* (5) byte-for-byte RE-ENCODE check (the SHUTTLE injectivity
-     * addition): re-encode the recovered (z1,hint) and require the com
-     * bytes to match the input exactly.  A decoded triple that re-encodes
-     * to a different byte string would be a malleable alias.  Together
-     * with the padding-zero + terminal-state checks this makes sigDecode
-     * injective.
-     */
+    /* (5) Byte-for-byte re-encode injectivity check: re-encode (z1, h)
+     * and verify exact match with rp[0..consumed) (padding bytes
+     * [consumed, RANS_RESERVED_BYTES) were already verified zero in
+     * shuttle_rans_decode, and any mismatch here rejects). */
     {
         int32_t r0[SIG_NQ0], rs[SIG_NQS], rh[SIG_NH];
         size_t relen;
         sig_gather_symbols(z1, h, r0, rs, rh);
         if (shuttle_rans_encode(recom, &relen, RANS_RESERVED_BYTES, r0, rs,
                                 rh, SIG_NQ0, SIG_NQS, SIG_NH) != 0 ||
-            relen != rlen || memcmp(recom, rp, rlen) != 0) {
+            relen != consumed || memcmp(recom, rp, consumed) != 0) {
             sig_clear_outputs(z1, h);
             return -1;
         }

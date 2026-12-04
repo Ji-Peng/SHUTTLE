@@ -64,17 +64,16 @@ except ImportError:
     _np = None
 
 # ---- engine-wide constants (pinned; see rans.h) --------------------------
-PROB_BITS = 10                 # M = 2^PROB_BITS = 1024 (legacy default)
+PROB_BITS = 12                 # M = 2^PROB_BITS = 4096 (denominator)
 PROB_SCALE = 1 << PROB_BITS
 RANS_L = 1 << 23               # encoder state lower bound (matches rans.h)
 RANS_N = 2                     # interleaved streams (latency hiding)
 RANS_FLUSH_BYTES = 4 * RANS_N  # 4 bytes per state flushed at encode end = 8
 
-# Candidate 12-bit / exact-tail 2^-10 / no-rlen configuration (b3 target).
-B3_PROB_BITS = 12
-B3_OVERFLOW_EXP = 10.0
-B3_TAIL_METHOD = "exact"
-B3_WITH_RLEN = False
+# Default sizing configuration (12-bit / exact-tail 2^-10 / no-rlen).
+DEFAULT_OVERFLOW_EXP = 10.0
+DEFAULT_TAIL_METHOD = "exact"
+DEFAULT_WITH_RLEN = False
 
 # Tail-cut sigma multiple.  ~11 sigma: the per-coordinate truncation failure
 # probability is erfc(11/sqrt2) ~ 2^-87.5, far below the 2^-35 overflow
@@ -589,19 +588,19 @@ def parse_split_overrides(split_args):
 
 
 # ---- pinned split widths (size-optimization sweep result) ----------------
-# Legacy 10-bit / 2^-35 Bernstein / +rlen sweep optimum (matches current C).
+# 12-bit / 2^-10 exact-tail / no-rlen sweep optimum (tie-break by smaller
+# expected size / lower overflow rate; on 128, (1,5) ties at 1141B).
 PINNED_SPLIT = {
-    "128": dict(b0=2, bs=6),
-    "256": dict(b0=2, bs=7),
-    "512": dict(b0=2, bs=7),
-}
-
-# Candidate b3 12-bit / 2^-10 exact-tail / no-rlen sweep optimum (tie-break
-# by smaller expected size / lower overflow rate; on 128, (1,5) ties at 1141B).
-B3_PINNED_SPLIT = {
     "128": dict(b0=2, bs=5),
     "256": dict(b0=1, bs=6),
     "512": dict(b0=1, bs=7),
+}
+
+# Legacy 10-bit / 2^-35 Bernstein / +rlen sweep optimum (historical anchor).
+LEGACY_PINNED_SPLIT = {
+    "128": dict(b0=2, bs=6),
+    "256": dict(b0=2, bs=7),
+    "512": dict(b0=2, bs=7),
 }
 
 

@@ -18,7 +18,7 @@ contiguous alphabet [sym_lo, sym_lo+n-1]; cdf has n+1 prefix sums
 Run:  python3 rans.py     # self-test (10-bit + 12-bit + self-delimiting)
 """
 RANS_L = 1 << 23
-PROB_BITS = 10
+PROB_BITS = 12
 PROB_SCALE = 1 << PROB_BITS
 RANS_N = 2
 

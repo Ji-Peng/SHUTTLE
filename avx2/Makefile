@@ -146,12 +146,12 @@ NTTGEN   = ../tools/ntt
 # of the byte-exactness milestone).  These are the SAME values the ref Makefile
 # records (see ref/Makefile KAT_<m>_<MODE>); byte-exactness is the gate.
 # Re-record in lock-step with ref on any output-changing diff.
-KAT_128_NGCC = 470918791032917783
-KAT_256_NGCC = 4058233586457029232
-KAT_512_NGCC = 6822407756250903784
-KAT_128_SHA3 = 6592620073796724407
-KAT_256_SHA3 = 10866171397783256901
-KAT_512_SHA3 = 3402277119089187971
+KAT_128_NGCC = 17984380744098568483
+KAT_256_NGCC = 12983574692872071337
+KAT_512_NGCC = 9575835198094288901
+KAT_128_SHA3 = 14920533905319822259
+KAT_256_SHA3 = 12633886135405776852
+KAT_512_SHA3 = 9999635194028989248
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 
 .PHONY: all check check-kat check-no-avx512 check-refill check-consts sm3-test \

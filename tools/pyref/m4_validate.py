@@ -5,7 +5,7 @@ Signs N real messages with the C ref (rANS path), and for each parses the
 realized rANS com length (rlen) and the gathered Q0/Qs/h symbols.  Then:
 
   1. RESERVE check: max rlen over N signatures vs RANS_RESERVED_BYTES (does
-     the 2^-35 reserve hold empirically?).  Also reports the mean/quantiles.
+     the 2^-10 reserve hold empirically?).  Also reports the mean/quantiles.
   2. MODEL check: builds empirical Q0/Qs/h histograms, compares to the
      theoretical PMFs the rANS tables assumed (rans_model.py q0/qs/hint_pmf),
      and reports the per-block empirical vs model entropy and the empirical
