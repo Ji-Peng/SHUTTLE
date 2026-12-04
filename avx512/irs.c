@@ -127,10 +127,13 @@ _Static_assert(IRS_BLOCK_BYTES == 18, "SamplerU block is 18 bytes");
  */
 static void irs_inc_bn(unsigned char *bn, size_t len)
 {
+    /* The carry runs over every byte: an early exit would make the run
+     * time depend on the secret counter value. */
+    unsigned int carry = 1;
     for (; len != 0; len--) {
-        bn[len - 1] += 1;
-        if (bn[len - 1])
-            break;
+        unsigned int t = (unsigned int)bn[len - 1] + carry;
+        bn[len - 1] = (unsigned char)t;
+        carry = t >> 8;
     }
 }
 

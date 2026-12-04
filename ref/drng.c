@@ -176,11 +176,13 @@ static void u32_to_u8_big_endian(unsigned int u32, unsigned char u8[4])
 
 static void inc_Big_Number(unsigned char *BN, unsigned long long BN_len_bytes)
 {
-    for (; BN_len_bytes != 0; BN_len_bytes--)
-    {
-        BN[BN_len_bytes - 1] += 1;
-        if (BN[BN_len_bytes - 1])
-            break;
+    /* The carry runs over every byte: an early exit would make the run
+     * time depend on the secret counter value. */
+    unsigned int carry = 1;
+    for (; BN_len_bytes != 0; BN_len_bytes--) {
+        unsigned int t = (unsigned int)BN[BN_len_bytes - 1] + carry;
+        BN[BN_len_bytes - 1] = (unsigned char)t;
+        carry = t >> 8;
     }
 }
 
