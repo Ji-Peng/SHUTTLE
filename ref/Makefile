@@ -245,14 +245,15 @@ check-warn:
 UBSAN_TESTS ?= test_irs test_samplers test_rounding test_pack test_rans test_sign
 UBSAN_FLAGS ?= -fsanitize=undefined -fno-sanitize-recover=undefined
 check-ubsan:
+	@mkdir -p $(BINDIR)
 	@$(MAKE) --no-print-directory check TESTS="$(UBSAN_TESTS)" MODE=$(MODE) \
 	  MODES="$(MODES)" BINDIR=$(BINDIR)/ubsan \
-	  CFLAGS="$(CFLAGS) -g $(UBSAN_FLAGS)" > $(BINDIR).ubsan.log 2>&1 \
-	  || { tail -n 20 $(BINDIR).ubsan.log; echo "  FAIL: check-ubsan"; exit 1; }
-	@if grep -q "runtime error" $(BINDIR).ubsan.log; then \
-	  grep "runtime error" $(BINDIR).ubsan.log | sort -u | head; \
+	  CFLAGS="$(CFLAGS) -g $(UBSAN_FLAGS)" > $(BINDIR)/ubsan.log 2>&1 \
+	  || { tail -n 20 $(BINDIR)/ubsan.log; echo "  FAIL: check-ubsan"; exit 1; }
+	@if grep -q "runtime error" $(BINDIR)/ubsan.log; then \
+	  grep "runtime error" $(BINDIR)/ubsan.log | sort -u | head; \
 	  echo "  FAIL: check-ubsan"; exit 1; fi
-	@rm -f $(BINDIR).ubsan.log
+	@rm -f $(BINDIR)/ubsan.log
 	@echo "check-ubsan: [$(UBSAN_TESTS)] x [$(MODES)] run clean under UBSan ($(MODELABEL))"
 
 # KAT regression lock.  test_kat replays the KAT_SIG.c byte protocol,
