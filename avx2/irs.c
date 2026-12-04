@@ -43,6 +43,7 @@
 #include "poly.h"
 #include "sampler_u.h"
 #include "symmetric.h"
+#include "zeroize.h"
 
 /* The four full-poly passes are vectorized in the avx2/avx512 forks (same
  * guard the rest of the SIMD scheme code uses).  The SIMD path is a
@@ -207,6 +208,10 @@ static void irs_bulk_fill_nway(xof_ctx *ctx, uint8_t *buf, size_t L)
     memcpy(H + (SM3XOF_SEEDLEN - IRS_SM3_OUTLEN), dgst[0], IRS_SM3_OUTLEN);
     irs_plus_bn(sx->V, H, sx->C, sx->ctr, SM3XOF_SEEDLEN);
     irs_inc_bn(sx->ctr, SM3XOF_SEEDLEN);
+    shuttle_zeroize(data, sizeof(data));
+    shuttle_zeroize(dgst, sizeof(dgst));
+    shuttle_zeroize(padded_V, sizeof(padded_V));
+    shuttle_zeroize(H, sizeof(H));
 }
 #endif /* IRS_NWAY_BULK */
 
@@ -621,6 +626,9 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
             R_transition(z, v, V, ell);
         }
     }
+    shuttle_zeroize(v, sizeof(v));
+    shuttle_zeroize(buf, sizeof(buf));
+    shuttle_zeroize(ctx, sizeof(*ctx));
 }
 
 #if defined(__GNUC__) || defined(__clang__)

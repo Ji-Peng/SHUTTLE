@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "auxfunc_avx2.h"
+#include "zeroize.h"
 
 #define NW SM3XOF_WAY_AVX2
 #define SM3XOF_AVX_MAX_SEED 512u
@@ -74,6 +75,8 @@ static void df_8way_bounded(uint8_t out[NW][SM3XOF_SEEDLEN],
     for (k = 0; k < NW; k++) {
         memcpy(out[k], temp[k], SM3XOF_SEEDLEN);
     }
+    shuttle_zeroize(buf, sizeof(buf));
+    shuttle_zeroize(temp, sizeof(temp));
 }
 
 void sm3xof_avx2_init(sm3xof_ctx_avx2 *ctx, const uint8_t *const seed[NW],
@@ -90,6 +93,7 @@ void sm3xof_avx2_init(sm3xof_ctx_avx2 *ctx, const uint8_t *const seed[NW],
             memcpy(ctx->V[k], lane.V, SM3XOF_SEEDLEN);
             memcpy(ctx->C[k], lane.C, SM3XOF_SEEDLEN);
             memcpy(ctx->ctr[k], lane.ctr, SM3XOF_SEEDLEN);
+            shuttle_zeroize(&lane, sizeof(lane));
         }
         return;
     }
@@ -103,6 +107,7 @@ void sm3xof_avx2_init(sm3xof_ctx_avx2 *ctx, const uint8_t *const seed[NW],
         pp[k] = padded_v[k];
     }
     df_8way_bounded(ctx->C, pp, 1u + SM3XOF_SEEDLEN);
+    shuttle_zeroize(padded_v, sizeof(padded_v));
 
     for (k = 0; k < NW; k++) {
         ctx->ctr[k][SM3XOF_SEEDLEN - 1] = 0x01u;
@@ -154,5 +159,9 @@ void sm3xof_avx2_squeeze(sm3xof_ctx_avx2 *ctx, uint8_t *const out[NW],
         memcpy(h + (SM3XOF_SEEDLEN - SM3XOF_OUTLEN), w[k], SM3XOF_OUTLEN);
         plus_bn(ctx->V[k], h, ctx->C[k], ctx->ctr[k], SM3XOF_SEEDLEN);
         inc_bn(ctx->ctr[k], SM3XOF_SEEDLEN);
+        shuttle_zeroize(h, sizeof(h));
     }
+    shuttle_zeroize(data, sizeof(data));
+    shuttle_zeroize(w, sizeof(w));
+    shuttle_zeroize(padded_v, sizeof(padded_v));
 }

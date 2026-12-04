@@ -10,6 +10,8 @@
 
 #include <string.h>
 
+#include "zeroize.h"
+
 typedef struct {
     uint32_t dgst[8];
     uint64_t nbytes;
@@ -175,6 +177,7 @@ static void sm3_oneshot(uint8_t out[SM3XOF_OUTLEN], const uint8_t *in,
         sm3_update(&st, in, len);
     }
     sm3_final(&st, out);
+    shuttle_zeroize(&st, sizeof(st));
 }
 
 /* Constant-time big-endian increment modulo 2^(8*len). */
@@ -223,6 +226,8 @@ static void sm3xof_df(uint8_t out[SM3XOF_SEEDLEN], const uint8_t *in,
         sm3_final(&st, temp + (size_t)(ctr - 1u) * SM3XOF_OUTLEN);
     }
     memcpy(out, temp, SM3XOF_SEEDLEN);
+    shuttle_zeroize(temp, sizeof(temp));
+    shuttle_zeroize(&st, sizeof(st));
 }
 
 void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
@@ -235,6 +240,7 @@ void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
     padded_v[0] = 0x00u;
     memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
     sm3xof_df(ctx->C, padded_v, sizeof(padded_v));
+    shuttle_zeroize(padded_v, sizeof(padded_v));
 
     ctx->ctr[SM3XOF_SEEDLEN - 1] = 0x01u;
 }
@@ -265,4 +271,8 @@ void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
                 sizeof(padded_v));
     sm3xof_plus_bn(ctx->V, h, ctx->C, ctx->ctr, SM3XOF_SEEDLEN);
     sm3xof_inc_bn(ctx->ctr, SM3XOF_SEEDLEN);
+    shuttle_zeroize(data, sizeof(data));
+    shuttle_zeroize(w, sizeof(w));
+    shuttle_zeroize(padded_v, sizeof(padded_v));
+    shuttle_zeroize(h, sizeof(h));
 }

@@ -45,6 +45,7 @@
 #include "approx_exp.h" /* approx_exp_accept_q64_x4, approx_exp_accept_q64 */
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* */
 #include "test/prof.h" /* PT_G_SHAKE/BASESAMP/APPROXEXP/FINAL -- ((void)0) unless PROF_TIME */
+#include "zeroize.h"
 
 #if defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
 #    include <immintrin.h>
@@ -145,6 +146,7 @@ static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
         } else {
             xof256_avx2_init(&ctx, seedp, nonce_len);
             xof256_avx2_squeeze(&ctx, outp, block_len);
+            shuttle_zeroize(&ctx, sizeof(ctx));
         }
     }
 }
@@ -190,6 +192,8 @@ void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
     put_le32(in + 1 + SEEDBYTES + 2, kappa);
     xof256_init(&ctx, in, sizeof(in));
     xof256_squeeze(&ctx, T, EXPAND_SEEDS_BYTES);
+    shuttle_zeroize(in, sizeof(in));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *
@@ -216,6 +220,8 @@ void expand_signing_seeds(uint8_t seedY[SEEDBYTES],
     off += 4;
     xof256_init(&ctx, in, off);
     xof256_squeeze(&ctx, seedY, SEEDBYTES);
+    shuttle_zeroize(in, sizeof(in));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *
@@ -555,6 +561,7 @@ void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
     gs->fill_count = 0;
     nlen = gs_build_nonce(gs, nonce);
     xof256_init(&gs->ctx, nonce, nlen);
+    shuttle_zeroize(nonce, sizeof(nonce));
 }
 
 /* Draw one gauss_block_bytes block into gs->buf+gs->avail.  Source order:
@@ -576,14 +583,16 @@ static void gs_fill(gauss_stream *gs)
     }
     if (gs->ff_blocks) {
         uint8_t nonce[1 + CHALLENGESEEDBYTES + 2];
+        uint8_t skip[GAUSS_STREAM_BLOCK];
         size_t nlen = gs_build_nonce(gs, nonce);
         size_t f;
         xof256_init(&gs->ctx, nonce, nlen);
+        shuttle_zeroize(nonce, sizeof(nonce));
         for (f = 0; f < gs->ff_blocks; f++) {
-            uint8_t skip[GAUSS_STREAM_BLOCK];
             size_t skip_len = gauss_block_bytes(gs->tag, f);
             xof256_squeeze(&gs->ctx, skip, skip_len);
         }
+        shuttle_zeroize(skip, sizeof(skip));
         gs->ff_blocks = 0;
     }
     xof256_squeeze(&gs->ctx, gs->buf + gs->avail, blk);
@@ -644,13 +653,14 @@ static void sm3xof_copy_lane(xof_ctx *dst, const xof_ctx_avx2 *src,
  * Returns the malloc'd bulk buffer (caller frees) or NULL on OOM. */
 static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
                                  uint8_t tag, const uint8_t *seed,
-                                 size_t K)
+                                 size_t K, size_t *bulk_bytes_out)
 {
     const size_t lanes = (size_t)XOF_LANES_AVX2;
     const size_t passes = (size_t)XOF_STREAMS / lanes;
     const size_t first = gauss_block_bytes(tag, 0);
     const size_t refill = gauss_block_bytes(tag, 1);
     const size_t lane_bytes = first + (K > 1 ? (K - 1) * refill : 0);
+    const size_t bulk_bytes = (size_t)XOF_STREAMS * lane_bytes;
     size_t seedlen = (tag == DS_SAMPLE_Y) ? SEEDBYTES : CHALLENGESEEDBYTES;
     size_t nlen = 1 + seedlen + 2;
     uint8_t nonces[XOF_STREAMS][1 + CHALLENGESEEDBYTES + 2];
@@ -658,7 +668,8 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
     uint8_t *bulk;
     size_t i, p, k, t;
 
-    bulk = (uint8_t *)malloc((size_t)XOF_STREAMS * lane_bytes);
+    *bulk_bytes_out = bulk_bytes;
+    bulk = (uint8_t *)malloc(bulk_bytes);
     if (!bulk)
         return NULL;
 
@@ -716,6 +727,8 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
         gss[t].ff_blocks = 0;
 #    endif
     }
+    shuttle_zeroize(nonces, sizeof(nonces));
+    shuttle_zeroize(nctx, sizeof(nctx));
     return bulk;
 }
 #endif /* USE_AVX2_XOF_NWAY && __AVX2__ */
@@ -754,6 +767,7 @@ static void noise_consume_minibatch(gauss_stream *gs, int32_t *dst,
             dst[(*cnt)++] = r;
     }
     gs->pos += NOISE_MINIBATCH_RAND_BYTES; /* WHOLE tail consumed */
+    shuttle_zeroize(mag, sizeof(mag));
 }
 
 /* noise_minibatch: scalar single-lane mini-batch (A) -- ensure one
@@ -797,8 +811,9 @@ void expand_s(poly s1s2[ELL + EM],
         gauss_stream *gss = (gauss_stream *)malloc((size_t)XOF_STREAMS *
                                                    sizeof(gauss_stream));
         if (gss) {
+            size_t bulk_bytes = 0;
             uint8_t *bulk = gauss_bulk_setup(gss, DS_EXPAND_S, seedsk,
-                                             BULK_K_EXPAND_S);
+                                             BULK_K_EXPAND_S, &bulk_bytes);
             if (bulk) {
                 for (t = 0; t < XOF_STREAMS; t++) {
                     size_t cnt = 0;
@@ -812,7 +827,10 @@ void expand_s(poly s1s2[ELL + EM],
                                         &cnt, we, RCDT_NOISE_E,
                                         RCDT_NOISE_E_ENTRIES);
                 }
+                shuttle_zeroize(bulk, bulk_bytes);
                 free(bulk);
+                shuttle_zeroize(
+                    gss, (size_t)XOF_STREAMS * sizeof(gauss_stream));
                 free(gss);
                 return;
             }
@@ -834,6 +852,7 @@ void expand_s(poly s1s2[ELL + EM],
         while (cnt < we)
             noise_minibatch(&gs, ebar + (size_t)t * we, &cnt, we,
                             RCDT_NOISE_E, RCDT_NOISE_E_ENTRIES);
+        shuttle_zeroize(&gs, sizeof(gs));
     }
 }
 
@@ -983,6 +1002,10 @@ static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
             if (keep && *coefcnt < count)
                 dst[(*coefcnt)++] = sgn ? negcand[j] : cand[j];
         }
+        shuttle_zeroize(cand, sizeof(cand));
+        shuttle_zeroize(negcand, sizeof(negcand));
+        shuttle_zeroize(accept, sizeof(accept));
+        shuttle_zeroize(z0, sizeof(z0));
     }
 #else
     for (j = 0; j < GAUSS_BATCH; j++) {
@@ -1000,6 +1023,9 @@ static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
     }
 #endif
     gs->pos += SAMPLE_Y_RAND_BYTES;
+    shuttle_zeroize(x, sizeof(x));
+    shuttle_zeroize(yv, sizeof(yv));
+    shuttle_zeroize(phat, sizeof(phat));
 }
 
 /* gauss_stream_chunk: scalar per-lane path (A) -- produce a flat run of
@@ -1030,6 +1056,7 @@ void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
         }
         gs_consume_minibatch(gs, dst, &coefcnt, count, signs);
     }
+    shuttle_zeroize(signs, sizeof(signs));
 }
 
 void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
@@ -1054,12 +1081,16 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
         gauss_stream *gss = (gauss_stream *)malloc((size_t)XOF_STREAMS *
                                                    sizeof(gauss_stream));
         if (gss) {
-            uint8_t *bulk =
-                gauss_bulk_setup(gss, DS_SAMPLE_Y, seedY, BULK_K_SAMPLE_Y);
+            size_t bulk_bytes = 0;
+            uint8_t *bulk = gauss_bulk_setup(gss, DS_SAMPLE_Y, seedY,
+                                             BULK_K_SAMPLE_Y, &bulk_bytes);
             if (bulk) {
                 for (t = 0; t < XOF_STREAMS; t++)
                     gauss_stream_chunk(&gss[t], ybar + (size_t)t * wy, wy);
+                shuttle_zeroize(bulk, bulk_bytes);
                 free(bulk);
+                shuttle_zeroize(
+                    gss, (size_t)XOF_STREAMS * sizeof(gauss_stream));
                 free(gss);
                 return;
             }
@@ -1073,5 +1104,6 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
         gauss_stream gs;
         gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, t);
         gauss_stream_chunk(&gs, ybar + (size_t)t * wy, wy);
+        shuttle_zeroize(&gs, sizeof(gs));
     }
 }

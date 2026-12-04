@@ -51,6 +51,7 @@ software is used for any other purposes.
 #include "params.h"  /* CRYPTO_*BYTES, SEEDBYTES, LAMBDA */
 #include "polyvec.h" /* RNDBYTES */
 #include "rans.h"    /* SIG_RAW_PACKED_BYTES / SIG_PACKED_BYTES */
+#include "zeroize.h"
 
 /* The realized signature length depends on the compiled packing path:
  *  - RAW milestone (-DSIG_RAW): fixed SIG_RAW_PACKED_BYTES (larger; the
@@ -114,11 +115,14 @@ int sig_keygen(unsigned char *pk, unsigned long long *pk_len_bytes,
         return -2;
     /* Draw xi (lambda bits = SEEDBYTES bytes) from the seeded DRBG. */
     if (get_random_number(&drng_algorithm, xi,
-                          (unsigned long long)SEEDBYTES * 8) != 0)
+                          (unsigned long long)SEEDBYTES * 8) != 0) {
+        shuttle_zeroize(xi, sizeof xi);
         return -10;
+    }
     rc = crypto_sign_keypair_xi(pk, sk, xi);
+    shuttle_zeroize(xi, sizeof xi);
     if (rc != 0)
-        return rc; /* propagate the (negative) keygen error code */
+        return rc;
     *pk_len_bytes = (unsigned long long)CRYPTO_PUBLICKEYBYTES;
     *sk_len_bytes = (unsigned long long)CRYPTO_SECRETKEYBYTES;
     return 0;
@@ -142,10 +146,13 @@ int sig_sign(unsigned char *sk, unsigned long long sk_len_bytes,
      * (xi for KeyGen, then rnd for each Sign) is pinned per MODE.
      */
     if (get_random_number(&drng_algorithm, rnd,
-                          (unsigned long long)RNDBYTES * 8) != 0)
+                          (unsigned long long)RNDBYTES * 8) != 0) {
+        shuttle_zeroize(rnd, sizeof rnd);
         return -10;
+    }
     rc = crypto_sign_signature_rnd(sn, &siglen, m, (size_t)m_len_bytes, sk,
                                    rnd);
+    shuttle_zeroize(rnd, sizeof rnd);
     if (rc != 0)
         return rc;
     *sn_len_bytes = (unsigned long long)siglen;

@@ -30,6 +30,7 @@
 #include "api.h"
 #include "params.h"
 #include "rans.h" /* SIG_RAW_PACKED_BYTES / SIG_PACKED_BYTES */
+#include "zeroize.h"
 
 /* The xi/rnd-driven internal entry points (sign.c). */
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
@@ -397,10 +398,34 @@ int main(void)
                     "OK\n");
             }
         }
+        shuttle_zeroize(sk_zero, CRYPTO_SECRETKEYBYTES);
         free(pk_zero);
         free(sk_zero);
     }
 
+    /* ---- (j) shuttle_zeroize unit check ---- */
+    {
+        uint8_t zbuf[128];
+        uint8_t zref[128];
+        memset(zbuf, 0xA5, sizeof zbuf);
+        memset(zref, 0, sizeof zref);
+        shuttle_zeroize(NULL, 64);
+        shuttle_zeroize(zbuf, 0);
+        if (zbuf[0] != 0xA5u) {
+            printf("[j] FAIL: shuttle_zeroize(len=0) touched buffer\n");
+            fails++;
+        }
+        shuttle_zeroize(zbuf, sizeof zbuf);
+        if (memcmp(zbuf, zref, sizeof zbuf) != 0) {
+            printf("[j] FAIL: shuttle_zeroize did not clear buffer\n");
+            fails++;
+        } else {
+            printf("[j] shuttle_zeroize OK\n");
+        }
+    }
+
+    shuttle_zeroize(sk, CRYPTO_SECRETKEYBYTES);
+    shuttle_zeroize(sk2, CRYPTO_SECRETKEYBYTES);
     free(pk);
     free(sk);
     free(pk2);

@@ -83,7 +83,7 @@ poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c symmetric.c sm3xof.c
 # #include closure is complete under either XOF mode).
 SCHEME_H="api.h config.h namespace.h params.h poly.h poly_ntt.h polyvec.h \
 reduce.h rounding.h packing.h rans.h sampler.h sampler_u.h sign.h irs.h \
-approx_exp.h approx_log.h symmetric.h xof.h sm3xof.h fips202.h"
+approx_exp.h approx_log.h symmetric.h xof.h sm3xof.h zeroize.h fips202.h"
 
 # Generated constant headers normally found via -I../tools; vendored to root.
 TOOLS_H="approx_exp_poly.h approx_log_poly.h rcdt_tables.h rounding_consts.h"

@@ -102,6 +102,7 @@
 #include "rounding.h"
 #include "symmetric.h" /* xof256_init/_squeeze, xof_ctx */
 #include "test/prof.h" /* PROF_* probes -- all ((void)0) unless PROF_TIME/PROF_RAND */
+#include "zeroize.h"
 
 /* Defensive cap on the retry loops.  IRS is rejection-free, so the only
  * aborts are the bounded-probability B_v restart and (rANS path)
@@ -252,6 +253,7 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
     poly stretched[KVEC];
     uint8_t tr[CHALLENGESEEDBYTES];
     int j;
+    int ret = -3;
 
     for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
         kappa += 1; /* increment BEFORE use: first attempt kappa=1 */
@@ -306,6 +308,7 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
             for (j = 0; j < EM; ++j)
                 full[1 + ELL + j] = ep[j];
             stretch_s(stretched, full);
+            shuttle_zeroize(full, sizeof full);
             PROF_STOP(PT_KG_STRETCH, t_kgs);
         }
         {
@@ -341,9 +344,16 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
 #ifdef SHUTTLE_BENCH
         shuttle_last_keygen_attempts = kappa;
 #endif
-        return 0;
+        ret = 0;
+        break;
     }
-    return -3; /* defensive: window never accepted within the cap */
+
+    shuttle_zeroize(T, sizeof T);
+    shuttle_zeroize(s1s2, sizeof s1s2);
+    shuttle_zeroize(b0, sizeof b0);
+    shuttle_zeroize(ep, sizeof ep);
+    shuttle_zeroize(stretched, sizeof stretched);
+    return ret;
 }
 
 /* Exposed xi-driven KeyGen so the NGCC adapter and the test harness can
@@ -402,11 +412,11 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
     if (pk == NULL || sk == NULL)
         return -2;
     if (shuttle_randombytes(xi, sizeof xi) != 0) {
-        memset(xi, 0, sizeof xi);
+        shuttle_zeroize(xi, sizeof xi);
         return -10;
     }
     rc = keygen_from_xi(pk, sk, xi);
-    memset(xi, 0, sizeof xi);
+    shuttle_zeroize(xi, sizeof xi);
     return rc;
 }
 
@@ -438,10 +448,20 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     poly sk_full[KVEC];
     poly sk_tilde[KVEC];
     uint8_t mu[CHALLENGESEEDBYTES];
+    uint8_t seedY[SEEDBYTES];
+    poly y[KVEC];
+    poly yp[KVEC];
+    poly comY[EM];
+    poly z_tilde[KVEC];
+    poly z[KVEC];
+    poly z2[EM];
+    xof_ctx irs_ctx;
+    uint8_t irs_seed[1 + SEEDBYTES];
 
     uint32_t kappa;
     int iter, j;
     unsigned k;
+    int ret = -5;
 
     if (sig == NULL || siglen == NULL || sk == NULL || rnd == NULL ||
         (mlen != 0 && m == NULL))
@@ -480,8 +500,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     {
         uint8_t mustage[1 + CHALLENGESEEDBYTES + MU_STAGE_CAP];
         xof_ctx hctx;
-        if (mlen > MU_STAGE_CAP)
-            return -4;
+        if (mlen > MU_STAGE_CAP) {
+            ret = -4;
+            goto cleanup;
+        }
         mustage[0] = DS_HASH_MSG;
         memcpy(mustage + 1, tr, CHALLENGESEEDBYTES);
         if (mlen > 0)
@@ -500,24 +522,15 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
     kappa = 0; /* Step 6 */
     for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
-        uint8_t seedY[SEEDBYTES];
-        poly y[KVEC];
-        poly yp[KVEC];
-        poly comY[EM];
         poly comY_h[EM];
         poly comY_0[EM];
         uint8_t seedC[CHALLENGESEEDBYTES];
         poly c;
-        poly z_tilde[KVEC];
-        poly z[KVEC];
         poly z1[Z1LEN];
-        poly z2[EM];
         poly z2p[EM];
         poly hint[EM];
         poly wh_chk[EM];
         uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
-        xof_ctx irs_ctx;
-        uint8_t irs_seed[1 + SEEDBYTES];
 
         /* Step a: seed_y = ExpandSigningSeeds(K||rnd||mu||I2B(kappa,4))
          * (0x01).  Uses the CURRENT kappa. */
@@ -661,7 +674,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #    ifdef SHUTTLE_BENCH
         shuttle_last_sign_attempts = (uint32_t)iter + 1;
 #    endif
-        return 0;
+        ret = 0;
+        break;
 #else
         {
             int rc;
@@ -673,13 +687,30 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #    ifdef SHUTTLE_BENCH
                 shuttle_last_sign_attempts = (uint32_t)iter + 1;
 #    endif
-                return 0;
+                ret = 0;
+                break;
             }
         }
-        continue; /* sigEncode = bottom; kappa already advanced */
+        continue;
 #endif
     }
-    return -5; /* defensive: loop cap hit (impossible by construction) */
+
+cleanup:
+    shuttle_zeroize(masterK, sizeof masterK);
+    shuttle_zeroize(s, sizeof s);
+    shuttle_zeroize(ep, sizeof ep);
+    shuttle_zeroize(sk_full, sizeof sk_full);
+    shuttle_zeroize(sk_tilde, sizeof sk_tilde);
+    shuttle_zeroize(seedY, sizeof seedY);
+    shuttle_zeroize(y, sizeof y);
+    shuttle_zeroize(yp, sizeof yp);
+    shuttle_zeroize(comY, sizeof comY);
+    shuttle_zeroize(z_tilde, sizeof z_tilde);
+    shuttle_zeroize(z, sizeof z);
+    shuttle_zeroize(z2, sizeof z2);
+    shuttle_zeroize(&irs_ctx, sizeof irs_ctx);
+    shuttle_zeroize(irs_seed, sizeof irs_seed);
+    return ret;
 }
 
 int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
@@ -689,8 +720,11 @@ int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
      * The NGCC adapter draws rnd from drng_algorithm (hedged) and calls
      * crypto_sign_signature_rnd directly. */
     uint8_t rnd[RNDBYTES];
+    int rc;
     memset(rnd, 0, sizeof rnd);
-    return sign_internal(sig, siglen, m, mlen, sk, rnd);
+    rc = sign_internal(sig, siglen, m, mlen, sk, rnd);
+    shuttle_zeroize(rnd, sizeof rnd);
+    return rc;
 }
 
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
