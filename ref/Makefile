@@ -75,6 +75,7 @@ SH_SRCS = \
 "test_irs=irs.c sampler_u.c approx_exp.c approx_log.c reduce.c $(XOF_SRCS)" \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
+'test_rans_canon=' \
 "test_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_msg_len=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_api_bounds=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)" \
@@ -89,7 +90,7 @@ QSET_128 = q15361n256
 QSET_256 = q61441n512
 QSET_512 = q59393n1024
 
-.PHONY: all check tables check-consts check-warn check-ubsan check-ydist check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
+.PHONY: all check tables check-consts check-warn check-ubsan check-ydist check-rans-canon check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
 
 # Negative gate: the constant-time reduce substrate runs on SECRET NTT
 # residues, so reduce.c MUST contain no division mnemonic (the Barrett path is
@@ -267,6 +268,15 @@ check-ydist:
 	@$(MAKE) --no-print-directory check TESTS=test_ydist MODE=$(MODE) \
 	  MODES="$(MODES)" BINDIR=$(BINDIR)
 	@echo "check-ydist: SampleY matches the exact emitted law ($(MODELABEL))"
+
+# rANS container canonicity gate: exhaustive check that every decode step
+# inverts the encoder step on the whole state range and that the decoder
+# accepts only encoder outputs (the injectivity that strong unforgeability
+# needs); about a minute per mode, so not part of `check`.
+check-rans-canon:
+	@$(MAKE) --no-print-directory check TESTS=test_rans_canon MODE=$(MODE) \
+	  MODES="$(MODES)" BINDIR=$(BINDIR)
+	@echo "check-rans-canon: accepted rANS containers are exactly the encoder outputs"
 
 # KAT regression lock.  test_kat replays the KAT_SIG.c byte protocol,
 # FNV-1a hashes the pk||sk||sn transcript, asserts verify-accept + tamper-reject,
