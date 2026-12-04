@@ -1,5 +1,5 @@
 === SHUTTLE bulk-preset K* derivation ===
-date_utc: 2026-06-27T15:29:14Z
+date_utc: 2026-12-04T14:45:34Z
 criterion: K* = smallest K with P(J>K) <= 1/16
 calls/cell: 20000   lanes: XOF_STREAMS=16   samples/cell: 320000
 
@@ -22,8 +22,8 @@ K* = 5   (P(J>K*) = 0.0000 <= 1/16)
   J=1  n=0
   J=2  n=0
   J=3  n=0
-  J=4  n=242547
-  J=5  n=77453
+  J=4  n=242575
+  J=5  n=77425
 
 ## sampler=expand_s mode=256
 # sampler=expand_s mode=256 calls=20000 lanes=16 samples=320000 jmax=10
@@ -42,7 +42,7 @@ K* = 9   (P(J>K*) = 0.0006 <= 1/16)
 
 ## sampler=sample_y mode=256
 # sampler=sample_y mode=256 calls=20000 lanes=16 samples=320000 jmax=8
-K* = 7   (P(J>K*) = 0.0511 <= 1/16)
+K* = 7   (P(J>K*) = 0.0521 <= 1/16)
   J=0  n=0
   J=1  n=0
   J=2  n=0
@@ -50,8 +50,8 @@ K* = 7   (P(J>K*) = 0.0511 <= 1/16)
   J=4  n=0
   J=5  n=0
   J=6  n=0
-  J=7  n=303633
-  J=8  n=16367
+  J=7  n=303323
+  J=8  n=16677
 
 ## sampler=expand_s mode=512
 # sampler=expand_s mode=512 calls=20000 lanes=16 samples=320000 jmax=18
@@ -77,8 +77,8 @@ K* = 16   (P(J>K*) = 0.0295 <= 1/16)
   J=18  n=8
 
 ## sampler=sample_y mode=512
-# sampler=sample_y mode=512 calls=20000 lanes=16 samples=320000 jmax=14
-K* = 13   (P(J>K*) = 0.0138 <= 1/16)
+# sampler=sample_y mode=512 calls=20000 lanes=16 samples=320000 jmax=15
+K* = 14   (P(J>K*) = 0.0136 <= 1/16)
   J=0  n=0
   J=1  n=0
   J=2  n=0
@@ -92,7 +92,8 @@ K* = 13   (P(J>K*) = 0.0138 <= 1/16)
   J=10  n=0
   J=11  n=0
   J=12  n=0
-  J=13  n=315588
-  J=14  n=4412
+  J=13  n=4903
+  J=14  n=310745
+  J=15  n=4352
 
 #endif

@@ -218,7 +218,7 @@ typedef struct {
 #    define BULK_K_SAMPLE_Y 7
 #elif SHUTTLE_MODE == 512
 #    define BULK_K_EXPAND_S 16
-#    define BULK_K_SAMPLE_Y 13
+#    define BULK_K_SAMPLE_Y 14
 #endif
 static inline size_t gauss_bulk_k(uint8_t tag)
 {
