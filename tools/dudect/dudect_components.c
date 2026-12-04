@@ -91,7 +91,7 @@ static void warmup(void)
  * smoke just must not raise false alarms.
  */
 
-/* ---- cdt_scan96 / sampler_sigma2 ---- */
+/* ---- cdt_scan96 (the 96-bit scan used by ExpandS and SampleY) ---- */
 static int probe_sigma2(void)
 {
     const size_t NN = DUDECT_COMPONENT_N;
@@ -120,15 +120,16 @@ static int probe_sigma2(void)
      * clock for both classes (belt-and-suspenders; pre-generation alone
      * already collapses |t| to the ref scalar level). */
     for (int w = 0; w < 4000; w++)
-        sampler_sigma2(z_out, fixed);
+        cdt_scan96(z_out, fixed, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES,
+                   GAUSS_BATCH);
     for (size_t i = 0; i < NN; i++) {
         const uint8_t *in = inbuf + i * (size_t)SIGMA2_RAND_BYTES;
         uint64_t t0 = dudect_cpucycles();
-        sampler_sigma2(z_out, in);
+        cdt_scan96(z_out, in, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, GAUSS_BATCH);
         uint64_t t1 = dudect_cpucycles();
         cyc[i] = (int64_t)(t1 - t0);
     }
-    double t = dudect_run_ttests("sampler_sigma2/cdt_scan96", cyc, cls, NN);
+    double t = dudect_run_ttests("cdt_scan96", cyc, cls, NN);
     free(cyc);
     free(cls);
     free(fixed);
@@ -245,6 +246,69 @@ static int probe_approx_log(void)
     return t >= DUDECT_T_FAIL ? 1 : 0;
 }
 
+/* ---- SampleY pool format: pool load + sampler_sigma2 + gauss_resolve_u
+ * on one mini-batch.  Class 0: every candidate is CDT- and
+ * Bernoulli-ambiguous (pool exhausted after 8 / 10 candidates); class 1:
+ * uniform words (almost never ambiguous).  The time must not depend on the
+ * number of ambiguous candidates or on exhaustion. ---- */
+#define POOL_IN_BYTES (SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES)
+static int probe_pool(void)
+{
+    const size_t NN = DUDECT_COMPONENT_N;
+    int64_t *cyc = malloc(NN * sizeof *cyc);
+    uint8_t *cls = malloc(NN);
+    uint8_t *inbuf = malloc(NN * (size_t)POOL_IN_BYTES);
+    uint64_t p_hat[GAUSS_BATCH], u[GAUSS_BATCH];
+    int32_t x[GAUSS_BATCH];
+    gauss_pool pool;
+    if (!cyc || !cls || !inbuf) {
+        puts("dudect_components: OOM");
+        return -1;
+    }
+    for (int j = 0; j < GAUSS_BATCH; j++)
+        p_hat[j] = approx_exp_accept_q64(j % 8, (17 * j) & 255);
+    for (size_t i = 0; i < NN; i++) {
+        int c = (int)(prng_next() & 1);
+        uint8_t *slot = inbuf + i * (size_t)POOL_IN_BYTES;
+        cls[i] = (uint8_t)c;
+        prng_fill(slot, POOL_IN_BYTES);
+        if (!c) {
+            uint8_t *b = slot + SAMPLE_Y_POOL_BYTES;
+            for (int j = 0; j < GAUSS_BATCH; j++) {
+                uint32_t f = SHUTTLE_RCDT_Z[j % RCDT_Z_ENTRIES][2];
+                uint32_t uh = (uint32_t)(p_hat[j] >> SAMPLE_Y_EXP_POOL_BITS);
+                uint32_t lo = (uint32_t)b[8 * j] & 1u;
+                lo |= uh << 1;
+                lo |= (uint32_t)b[8 * j + 3] << 24;
+                for (int k = 0; k < 4; k++) {
+                    b[8 * j + k] = (uint8_t)(lo >> (8 * k));
+                    b[8 * j + 4 + k] = (uint8_t)(f >> (8 * k));
+                }
+            }
+        }
+    }
+    for (int w = 0; w < 4000; w++) {
+        gauss_pool_load(&pool, inbuf);
+        sampler_sigma2(x, inbuf + SAMPLE_Y_POOL_BYTES, &pool);
+        gauss_resolve_u(u, inbuf + SAMPLE_Y_POOL_BYTES, p_hat, &pool);
+    }
+    for (size_t i = 0; i < NN; i++) {
+        const uint8_t *in = inbuf + i * (size_t)POOL_IN_BYTES;
+        uint64_t t0 = dudect_cpucycles();
+        gauss_pool_load(&pool, in);
+        sampler_sigma2(x, in + SAMPLE_Y_POOL_BYTES, &pool);
+        gauss_resolve_u(u, in + SAMPLE_Y_POOL_BYTES, p_hat, &pool);
+        uint64_t t1 = dudect_cpucycles();
+        cyc[i] = (int64_t)(t1 - t0);
+    }
+    double t = dudect_run_ttests("sampleY pool (sigma2+resolve_u)", cyc,
+                                 cls, NN);
+    free(cyc);
+    free(cls);
+    free(inbuf);
+    return t >= DUDECT_T_FAIL ? 1 : 0;
+}
+
 int main(void)
 {
     printf("== SHUTTLE-%d dudect_components (N=%d per probe) ==\n",
@@ -259,10 +323,11 @@ int main(void)
      * __int128-multiply / value-forwarding noise on a shared/WSL host, NOT a
      * control-flow or division leak (ct_scan owns that property). */
     hardfail |= probe_sigma2();
+    hardfail |= probe_pool();
     (void)probe_approx_exp();
     (void)probe_approx_log();
     if (hardfail > 0)
-        printf("WARN dudect_components: cdt_scan96/sampler_sigma2 crossed "
+        printf("WARN dudect_components: cdt_scan96 or the pool probe crossed "
                "|t|=%.0f -- rerun; smoke is non-gating on this host\n",
                DUDECT_T_FAIL);
     printf("== SHUTTLE-%d dudect_components: done ==\n", (int)LAMBDA);

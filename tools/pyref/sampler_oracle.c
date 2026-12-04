@@ -23,6 +23,7 @@
 
 #include "params.h"
 #include "sampler.h"
+#include "rcdt_tables.h"
 #include "sampler_u.h"
 #include "xof.h"
 
@@ -49,7 +50,8 @@ int main(void)
         for (int i = 0; i < 512; ++i)
             buf[i] = (uint8_t)xs();
         int32_t z[GAUSS_BATCH];
-        sampler_sigma2(z, buf); /* uses the internal SHUTTLE_RCDT_Z table */
+        /* the 96-bit scan over the internal SHUTTLE_RCDT_Z table */
+        cdt_scan96(z, buf, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, GAUSS_BATCH);
         printf("SIGMA2");
         for (int i = 0; i < GAUSS_BATCH; ++i)
             printf(" %d", (int)z[i]);

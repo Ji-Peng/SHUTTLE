@@ -129,8 +129,10 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
  * ===================================================================== */
 /* y: KVEC (= 1+ELL+EM) polys, flattened across 16 lanes; each coeff is a
  * wide discrete-Gaussian sample (scheme/coefficient domain, signed int32).
- */
-void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
+ * Returns 1 when a lane's pool ran out (sampler.h pool format; the caller
+ * restarts the signing attempt), else 0.  The return value depends only on
+ * the attempt's own randomness. */
+int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
 
 /* ===================================================================== *
  *  gauss_stream -- persistent per-lane XOF buffer for the wide sampler   *
@@ -148,30 +150,36 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
  * stream is therefore (KVEC*n/16 + 7)/8 bytes (+ AVX512 LE64 read pad). */
 #define SIGN_BYTES_PER_CHUNK (((KVEC * N / XOF_STREAMS) + 7) / 8)
 
-/* ---- Right-sized per-squeeze block (no over-squeezed tail) ------------
- * * Each gauss_stream block is one xof256 squeeze of
- * the fill-indexed gauss block bytes off the persisted per-lane ctx; consumption
- * reads contiguous regions of that one squeeze.  The block is the EXACT
- * minimum that holds one logical unit (one mini-batch, plus the sign
- * stream on the first block), with no magic slack:
+/* ---- Per-squeeze block sizes ------------------------------------------
+ * Each gauss_stream block is one xof256 squeeze (under NGCC one SM3
+ * Hash_DRBG Generate) off the persisted per-lane ctx; the sizes are pinned
+ * identically across ref/avx2/avx512.
  *
- *   SampleY (tag 0x08): one GAUSS_BATCH mini-batch is
- * SAMPLE_Y_RAND_BYTES. The FIRST block ALSO holds the up-front
- * OUTPUT-indexed sign stream (SIGN_BYTES_PER_CHUNK bytes) and the fixed
- * eight-byte padding before the first mini-batch; later blocks hold exactly
- * one 676-byte candidate batch. ExpandS (tag 0x03):
- * one noise mini-batch is NOISE_MINIBATCH_RAND_BYTES, consumed whole per
- * block -- the block is exactly that.
+ *   SampleY (tag 0x08): the FIRST block holds the OUTPUT-indexed sign
+ * stream (SIGN_BYTES_PER_CHUNK bytes), the lane's pool
+ * (SAMPLE_Y_POOL_BYTES) and SAMPLE_Y_FIRST_BATCHES mini-batches of
+ * SAMPLE_Y_BATCH_BYTES; every later block holds one mini-batch.
+ * SAMPLE_Y_FIRST_BATCHES minimizes the expected number of SM3 compressions
+ * per lane (a Generate of L bytes costs ceil(L/32) + 2): it suffices with
+ * probability 0.76 / 0.95 / 0.99, and a lane needs fewer batches with
+ * probability 0 / 0 / 0.015 (tools/certify_pool.py, log in
+ * tools/log/pool_certify.txt).
  *
- * The initial SampleY squeeze includes the sign/padding prefix; later squeezes
- * contain one 676-byte candidate batch; ExpandS keeps its fixed 392-byte unit.
- * These sizes are pinned identically across ref/avx2/avx512.  GAUSS_STREAM_BLOCK is the larger of the two
- * (the buffer/fill unit shared by ref and the N-way SIMD fill);
- * gauss_block_bytes(tag, fill_index) picks the tag- and fill-indexed size.  Buffer =
- * 2*block: one freshly drawn block plus the memmoved leftover of the
- * previous one. */
-#define GAUSS_BLOCK_Y \
-    ((size_t)SIGN_BYTES_PER_CHUNK + SAMPLE_Y_PADDING_BYTES + SAMPLE_Y_RAND_BYTES)
+ *   ExpandS (tag 0x03): one noise mini-batch, NOISE_MINIBATCH_RAND_BYTES.
+ *
+ * gauss_block_bytes(tag, fill_index) picks the tag- and fill-indexed size.
+ * The buffer holds the first block, or a later block plus the leftover of
+ * the previous one (less than one unit). */
+#if SHUTTLE_MODE == 128
+#    define SAMPLE_Y_FIRST_BATCHES 4
+#elif SHUTTLE_MODE == 256
+#    define SAMPLE_Y_FIRST_BATCHES 7
+#elif SHUTTLE_MODE == 512
+#    define SAMPLE_Y_FIRST_BATCHES 14
+#endif
+#define GAUSS_BLOCK_Y                                     \
+    ((size_t)SIGN_BYTES_PER_CHUNK + SAMPLE_Y_POOL_BYTES + \
+     (size_t)SAMPLE_Y_FIRST_BATCHES * SAMPLE_Y_BATCH_BYTES)
 #define GAUSS_BLOCK_S ((size_t)NOISE_MINIBATCH_RAND_BYTES)
 #define GAUSS_STREAM_BLOCK \
     (GAUSS_BLOCK_Y > GAUSS_BLOCK_S ? GAUSS_BLOCK_Y : GAUSS_BLOCK_S)
@@ -192,8 +200,8 @@ typedef struct {
     const uint8_t *bulk_ptr; /* next pre-filled block, or NULL          */
     size_t bulk_left;        /* pre-filled blocks remaining             */
     size_t ff_blocks;        /* SHA3 fallback: blocks to fast-forward    */
-    uint8_t
-        buf[2 * GAUSS_STREAM_BLOCK]; /* one block + memmoved leftover */
+    uint8_t buf[GAUSS_STREAM_BLOCK +
+                GAUSS_BLOCK_S]; /* one block + memmoved leftover */
 } gauss_stream;
 
 /* Cost-optimal N-way bulk preset K (blocks pre-filled per lane by the AVX
@@ -208,17 +216,18 @@ typedef struct {
  * Reproduced (and CI-checkable via --check) by tools/gen_bulk_k.sh; per
  * (sampler,mode), 320k samples/cell, with the measured per-lane overflow
  * P(J>K*): ExpandS  jmax 7 / 10 / 18,  K* = 6 / 9 / 16,  P(J>K*)
- * 2e-4/6e-4/0.030 SampleY  jmax 5 /  8 / 14,  K* = 5 / 7 / 13,  P(J>K*) 0
- * /0.051/0.014 */
+ * 2e-4/6e-4/0.030; SampleY (first block = SAMPLE_Y_FIRST_BATCHES batches,
+ * then one batch per block) jmax 2 / 2 / 2,  K* = 2 / 1 / 1,  P(J>K*)
+ * 0 / 0.051 / 0.013 */
 #if SHUTTLE_MODE == 128
 #    define BULK_K_EXPAND_S 6
-#    define BULK_K_SAMPLE_Y 5
+#    define BULK_K_SAMPLE_Y 2
 #elif SHUTTLE_MODE == 256
 #    define BULK_K_EXPAND_S 9
-#    define BULK_K_SAMPLE_Y 7
+#    define BULK_K_SAMPLE_Y 1
 #elif SHUTTLE_MODE == 512
 #    define BULK_K_EXPAND_S 16
-#    define BULK_K_SAMPLE_Y 14
+#    define BULK_K_SAMPLE_Y 1
 #endif
 static inline size_t gauss_bulk_k(uint8_t tag)
 {
@@ -226,14 +235,14 @@ static inline size_t gauss_bulk_k(uint8_t tag)
                                 : (size_t)BULK_K_EXPAND_S;
 }
 
-/* Tag- and fill-indexed per-squeeze block size.  SampleY uses the initial
- * sign/padding/candidate block once, then 676-byte refill blocks; ExpandS
+/* Tag- and fill-indexed per-squeeze block size.  SampleY uses the first
+ * sign/pool/candidate block once, then one-batch refill blocks; ExpandS
  * remains fixed at one 392-byte block per fill. */
 static inline size_t gauss_block_bytes(uint8_t tag, size_t fill_index)
 {
     if (tag == DS_SAMPLE_Y)
         return (fill_index == 0) ? (size_t)GAUSS_BLOCK_Y
-                                 : (size_t)SAMPLE_Y_RAND_BYTES;
+                                 : (size_t)SAMPLE_Y_BATCH_BYTES;
     return (size_t)GAUSS_BLOCK_S;
 }
 
@@ -245,10 +254,9 @@ void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
 void gs_ensure(gauss_stream *gs, size_t need);
 /* Produce a flat run of `count` wide-Gaussian samples into dst[0..count).
  * The OUTPUT-indexed sign stream covers exactly these `count` outputs and
- * is squeezed up front; the wide mini-batches then fill them. `count`
- * is the lane chunk width KVEC*n/16 (<= GAUSS_STREAM_BLOCK-worth of
- * signs).
- */
-void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count);
+ * the lane's pool follow it in the first block; the wide mini-batches then
+ * fill them.  `count` is the lane chunk width KVEC*n/16.  Returns the
+ * lane's pool-exhaustion flag (secret until SampleY returns). */
+int gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count);
 
 #endif /* SHUTTLE_POLYVEC_H */

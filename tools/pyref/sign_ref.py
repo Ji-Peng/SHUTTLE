@@ -17,8 +17,9 @@ from ntt_ref import NTT
 from packing_ref import Pack, poly_to_bytes, bytes_to_poly, ct_range_reject
 from rounding_ref import Rounding
 from sampler_ref import cdt_scan96, rcdt_tables
-from gauss_ref import (gauss_chunk, noise_minibatch,
-                       MINIBATCH_RAND_BYTES, NOISE_MINIBATCH_RAND_BYTES)
+from gauss_ref import (gauss_chunk, noise_minibatch, NOISE_MINIBATCH_RAND_BYTES,
+                       SAMPLE_Y_BATCH_BYTES, SAMPLE_Y_POOL_BYTES,
+                       SAMPLE_Y_FIRST_BATCHES)
 from irs_ref import IRS
 import xof_ref
 import rans_ref
@@ -49,13 +50,14 @@ class Shuttle:
         # persisted ctx (single init, no refill re-init), so the block is the
         # EXACT minimum holding one logical unit -- no granularity rounding,
         # no +64 slack.  Tag-tuned:
-        #   SampleY (tag 0x08): GAUSS_BLOCK_Y =
-        #       SIGN_BYTES_PER_CHUNK + 8-byte padding + SAMPLE_Y_RAND(676)
+        #   SampleY (tag 0x08): GAUSS_BLOCK_Y = SIGN_BYTES_PER_CHUNK + pool(124)
+        #       + SAMPLE_Y_FIRST_BATCHES * 256; refills are one 256-byte batch
         #   ExpandS (tag 0x03): GAUSS_BLOCK_S = NOISE_MINIBATCH_RAND_BYTES(392)
         kvecn_16 = self.p["KVEC"] * self.p["N"] // 16
         self.SIGN_BYTES_PER_CHUNK = (kvecn_16 + 7) // 8
-        self.GAUSS_BLOCK_Y = (self.SIGN_BYTES_PER_CHUNK + 8
-                              + MINIBATCH_RAND_BYTES + 4)
+        self.GAUSS_BLOCK_Y = (self.SIGN_BYTES_PER_CHUNK + SAMPLE_Y_POOL_BYTES
+                              + SAMPLE_Y_FIRST_BATCHES[set_id]
+                              * SAMPLE_Y_BATCH_BYTES)
         self.GAUSS_BLOCK_S = NOISE_MINIBATCH_RAND_BYTES
 
     # ---- XOF helpers ----
@@ -169,21 +171,24 @@ class Shuttle:
         return c
 
     def sample_y(self, seedY):
-        """y = SampleY: KVEC*n wide-Gaussian coeffs over 16 lanes."""
+        """(y, exhausted) = SampleY: KVEC*n wide-Gaussian coeffs over 16
+        lanes and the OR of the lanes' pool-exhaustion flags."""
         p = self.p
         n = p["N"]
         ntot = p["KVEC"] * n
         wy = ntot // 16
         ybar = [0] * ntot
         Z = self._rcdt["Z"]
+        exhausted = 0
         for t in range(16):
             gs = xof_ref.GaussStream(self.sha3, 0x08, seedY, t,
                                      self.GAUSS_BLOCK_Y,
-                                     MINIBATCH_RAND_BYTES + 4)
-            chunk = gauss_chunk(gs, wy, Z)
+                                     SAMPLE_Y_BATCH_BYTES)
+            chunk, ex = gauss_chunk(gs, wy, Z)
+            exhausted |= ex
             for i in range(wy):
                 ybar[t * wy + i] = chunk[i]
-        return [ybar[i * n:(i + 1) * n] for i in range(p["KVEC"])]
+        return [ybar[i * n:(i + 1) * n] for i in range(p["KVEC"])], exhausted
 
     # ================================================================ #
     #  Cached matrix build (sign.c build_cached_matrix)                #
@@ -266,7 +271,9 @@ class Shuttle:
         for _ in range(1000):
             seedY = self.expand_signing_seeds(masterK, rnd, mu, kappa)
             kappa += 1                                   # (K4) ++ AFTER use
-            y = self.sample_y(seedY)
+            y, exhausted = self.sample_y(seedY)
+            if exhausted:                                # pool ran out:
+                continue                                 # restart, kappa++
             yp = self.rnd.compress_y(y)
             comY = self.rnd.mat_mul_2q(yp, bhat, Ahat)
             comY_0 = [[self.rnd.lsb_coeff(comY[j][k]) for k in range(n)]

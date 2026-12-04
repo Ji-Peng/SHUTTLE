@@ -467,7 +467,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     poly comY_tilde_sig[EM];
 
     uint32_t kappa;
-    int iter, j;
+    int iter, j, exhausted;
     unsigned k;
     int ret = -5;
 
@@ -546,13 +546,17 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
              * re-enter with kappa already advanced; there is NO reset. */
             kappa += 1;
 
-            /* Step c: y = SampleY(seed_y) (0x08). */
-            sample_y(y, seedY);
+            /* Step c: y = SampleY(seed_y) (0x08).  A lane whose pool ran
+             * out restarts the attempt (kappa already advanced); the flag
+             * depends only on this attempt's discarded randomness. */
+            exhausted = sample_y(y, seedY);
 
             /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
             compress_y(yp, y);
             PROF_STOP(PT_SAMPLE_Y, t_sy);
         }
+        if (exhausted)
+            continue;
 
         /* Steps e-g: commitment via the FULL matrix.  mat_mul_2q does
          *   bar_w = iNTT(A-hat o NTT(y')) mod q, then

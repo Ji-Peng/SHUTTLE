@@ -42,6 +42,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ct.h"     /* ct_barrier_u64, ct_mask_u32 */
 #include "params.h" /* SHUTTLE_MODE, THETA, WIDE_RCDT_LEN */
 
 /* ---- batch sizes (carried over from the prior 93-bit baseline; both
@@ -80,38 +81,49 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
 #define CDT96_FLIP 0x80000000U
 
 /* ===================================================================== *
- *  Wide-Gaussian (SampleDGauss / SampleY) mini-batch sizing macros       *
- *                                                                        *
- *  These are PURE DERIVATIONS (closed-form from GAUSS_BATCH and N) -- no *
- *  magic numbers.  They live here (next to GAUSS_BATCH) rather than in   *
- *  params.h so the @@AUTOGEN@@ / check-consts regions are untouched;     *
- *  the divisibility invariants are re-asserted below and in polyvec.c.   *
- *                                                                        *
- *  The wide sampler draws candidates in GAUSS_BATCH-sized mini-batches:  *
- *    - SIGMA_S_RAND_BYTES : 12-byte rho_u per candidate (BaseSampler     *
- *      magnitude, grouped 96B/8-sample limb layout; == SIGMA2_RAND_BYTES)*
- *    - Y_RAND_BYTES       : one full byte y per candidate (k=256,        *
- *      Y_BITS=8, so a plain byte copy, unlike a 7-bit pack)              *
- *    - GAUSS_RAND_BYTES   : the 8-byte (full 64-bit) Bernoulli tail u    *
- *  The whole mini-batch tail is consumed up front so ref==avx2==avx512   *
- *  advance the cursor identically regardless of any early coefcnt==N     *
- *  break (the consumed-bytes determinism rule).                          *
- * ===================================================================== */
-#define SIGMA_S_RAND_BYTES (GAUSS_BATCH * CDT96_SAMPLE_BYTES) /* 384 */
-#define Y_RAND_BYTES (GAUSS_BATCH)                            /* 32  */
-#define GAUSS_RAND_BYTES 8                                    /* u   */
-#define MINIBATCH_RAND_BYTES             \
-    (SIGMA_S_RAND_BYTES + Y_RAND_BYTES + \
-     GAUSS_BATCH * GAUSS_RAND_BYTES) /* 672 */
-#define SAMPLE_Y_FOLD_BYTES (GAUSS_BATCH / 8)                  /* 4   */
-#define SAMPLE_Y_RAND_BYTES \
-    (MINIBATCH_RAND_BYTES + SAMPLE_Y_FOLD_BYTES)               /* 676 */
-#define SAMPLE_Y_PADDING_BYTES 8
-_Static_assert(SIGMA_S_RAND_BYTES == SIGMA2_RAND_BYTES,
-               "SIGMA_S_RAND_BYTES must equal SIGMA2_RAND_BYTES (same "
-               "12-byte rho_u limb layout as the noise sampler)");
-_Static_assert(Y_RAND_BYTES == GAUSS_BATCH,
-               "k=256 => one full byte of y per candidate (Y_BITS=8)");
+ *  Wide-Gaussian (SampleDGauss / SampleY) pool-format byte layout        *
+ * ===================================================================== *
+ * A wide candidate needs a 96-bit CDT word V (x = #{i : V < Z_i}), one
+ * byte y, a 64-bit Bernoulli word U (accept iff U < p_hat(x, y)) and a
+ * fold bit.  Almost every comparison is decided by the top bits alone, so
+ * the stream carries only those; the low bits of a candidate whose top
+ * bits tie with a threshold ("ambiguous") come from a small per-lane,
+ * per-attempt pool, one unused pool word per ambiguous candidate in
+ * candidate order.  Fresh and pool bits are independent and uniform, so
+ * an ambiguous candidate sees an exact uniform full-width word and a
+ * non-ambiguous one never depends on its low bits: as long as no pool runs
+ * out, the emitted law is exactly that of the full-width sampler.  Running
+ * out sets `exhausted` and Sign restarts the attempt (per attempt
+ * probability below 2^-172, tools/certify_pool.py).
+ *
+ * Candidate j of a GAUSS_BATCH mini-batch reads the little-endian 64-bit
+ * word Q = LE64(batch + 8j):
+ *   bit  0        fold bit (drops a z == 0 candidate with probability 1/2)
+ *   bits 1..23    u_h, the top SAMPLE_Y_EXP_FRESH_BITS bits of U
+ *   bits 24..31   y (Y_BITS = 8, k = 256)
+ *   bits 32..63   f, the top 32 bits of V (the high limb v2)
+ * The pool block holds SAMPLE_Y_POOL_S_WORDS CDT words (8 bytes each, the
+ * low limbs v0 || v1 of V) then SAMPLE_Y_POOL_T_WORDS Bernoulli words
+ * (6 bytes each, low SAMPLE_Y_EXP_POOL_BITS bits used as the low bits of
+ * U). */
+#define SAMPLE_Y_CAND_BYTES 8
+/* 256 bytes per mini-batch */
+#define SAMPLE_Y_BATCH_BYTES (GAUSS_BATCH * SAMPLE_Y_CAND_BYTES)
+#define SAMPLE_Y_EXP_FRESH_BITS 23
+#define SAMPLE_Y_EXP_POOL_BITS (64 - SAMPLE_Y_EXP_FRESH_BITS) /* 41 */
+#define SAMPLE_Y_POOL_S_WORDS 8
+#define SAMPLE_Y_POOL_T_WORDS 10
+#define SAMPLE_Y_POOL_S_WORD_BYTES 8
+#define SAMPLE_Y_POOL_T_WORD_BYTES 6
+#define SAMPLE_Y_POOL_S_BYTES \
+    (SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES) /* 64 */
+#define SAMPLE_Y_POOL_BYTES  \
+    (SAMPLE_Y_POOL_S_BYTES + \
+     SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES) /* 124 */
+_Static_assert(SAMPLE_Y_EXP_FRESH_BITS + 1 + 8 + 32 == 64,
+               "candidate word = fold bit || u_h || y || f");
+_Static_assert(SAMPLE_Y_EXP_POOL_BITS <= 8 * SAMPLE_Y_POOL_T_WORD_BYTES,
+               "Bernoulli pool word holds the low bits of U");
 
 /* One OUTPUT-indexed sign bit per emitted coefficient, squeezed up front
  * (the output-indexed sign convention).  The magnitude sign of the k-th
@@ -196,6 +208,64 @@ static inline int32_t ct_sel_i32(uint32_t bit, int32_t a, int32_t b)
     return (int32_t)((m & (uint32_t)a) | (~m & (uint32_t)b));
 }
 
+/* little-endian 64-bit load. */
+static inline uint64_t load_le64(const uint8_t *p)
+{
+    return (uint64_t)load_le32(p) | ((uint64_t)load_le32(p + 4) << 32);
+}
+
+/* ---- pool-format helpers (SampleY; all backends share them) ---- */
+
+/* 1 iff the fresh high limb f ties with the high limb of some row of the
+ * public table Z (then the low limbs decide the row compare).  The rows
+ * whose high limb is 0 make f == 0 ambiguous too. */
+static inline uint32_t cdt_top_ambiguous(uint32_t f, const uint32_t Z[][3],
+                                         int entries)
+{
+    uint32_t a = 0;
+    int i;
+    for (i = 0; i < entries; i++)
+        a |= ct_is_zero_u32(f ^ Z[i][2]); /* ct: no branch */
+    return a;
+}
+
+/* Index of the pool word for a candidate with ambiguity flag amb (0/1):
+ * the current count c, which then advances by amb; `exhausted` records an
+ * ambiguous candidate with c >= words (no word left). */
+static inline uint32_t pool_take(uint32_t *cnt, uint32_t *exhausted,
+                                 uint32_t amb, uint32_t words)
+{
+    uint32_t idx = *cnt;
+    *exhausted |= amb & (1u ^ ct_lt_u32(idx, words)); /* ct: no branch */
+    *cnt = idx + amb;
+    return idx;
+}
+
+/* Constant-time w[idx] (0 when idx >= words): masked ORs over every word,
+ * no secret-dependent address.  The barrier keeps the compiler from
+ * turning the masked OR back into a branch on the secret index. */
+static inline uint32_t pool_select_u32(const uint32_t *w, uint32_t words,
+                                       uint32_t idx)
+{
+    uint32_t r = 0, k;
+    for (k = 0; k < words; k++) {
+        uint32_t m = ct_mask_u32(ct_is_zero_u32(idx ^ k));
+        r |= w[k] & m; /* ct: no branch */
+    }
+    return r;
+}
+static inline uint64_t pool_select_u64(const uint64_t *w, uint32_t words,
+                                       uint32_t idx)
+{
+    uint64_t r = 0;
+    uint32_t k;
+    for (k = 0; k < words; k++) {
+        uint64_t m = ct_barrier_u64((uint64_t)0 - ct_is_zero_u32(idx ^ k));
+        r |= w[k] & m; /* ct: no branch */
+    }
+    return r;
+}
+
 /* ===================================================================== *
  *  Public API                                                          *
  * ===================================================================== */
@@ -210,12 +280,39 @@ static inline int32_t ct_sel_i32(uint32_t bit, int32_t a, int32_t b)
 void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
                 int entries, int batch);
 
-/* Wide masking / BLISS base sampler magnitude scan (RCDT_Z,
- * sigma_s=825/256), GAUSS_BATCH samples; reads SIGMA2_RAND_BYTES from
- * `rand`.  The uniform-y / ApproxExp accept / sign that turn this
- * magnitude into a signed y-coefficient live in the wide-sampler caller.
- */
-void sampler_sigma2(int32_t *z_out, const uint8_t *rand);
+/* ===================================================================== *
+ *  Pool of one SampleY lane (per attempt)                               *
+ * ===================================================================== *
+ * s_lo[k] / s_hi[k]: the v0 / v1 limbs of CDT pool word k; t[k]: the
+ * SAMPLE_Y_EXP_POOL_BITS-bit low part of Bernoulli pool word k.  cnt_s /
+ * cnt_t count the ambiguous candidates of each kind so far (every
+ * candidate of every processed mini-batch); candidate number c of a kind
+ * takes word c, and `exhausted` records an ambiguous candidate that finds
+ * no word left.  Every field is secret. */
+typedef struct {
+    uint32_t s_lo[SAMPLE_Y_POOL_S_WORDS];
+    uint32_t s_hi[SAMPLE_Y_POOL_S_WORDS];
+    uint64_t t[SAMPLE_Y_POOL_T_WORDS];
+    uint32_t cnt_s, cnt_t, exhausted;
+} gauss_pool;
+
+/* Load the SAMPLE_Y_POOL_BYTES pool block at `rand` and reset the
+ * counters. */
+void gauss_pool_load(gauss_pool *p, const uint8_t *rand);
+
+/* Wide base sampler (RCDT_Z, sigma_s = 825/256) over one GAUSS_BATCH
+ * mini-batch of candidate words at `batch`: x_out[j] = #{i : V_j < Z_i}
+ * for V_j = f_j * 2^64 + (CDT pool word taken by candidate j).  Advances
+ * pool->cnt_s / pool->exhausted.  The y / ApproxExp / sign steps live in
+ * the caller. */
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch,
+                    gauss_pool *pool);
+
+/* Bernoulli words of one mini-batch: u_out[j] = u_h_j * 2^41 + (Bernoulli
+ * pool word taken by candidate j); candidate j is ambiguous iff u_h_j ==
+ * p_hat[j] >> 41.  Advances pool->cnt_t / pool->exhausted. */
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool);
 
 /* Keygen secret-noise magnitude scan over a noise table (RCDT_NOISE_S /
  * RCDT_NOISE_E), NOISE_BATCH samples; reads NOISE_CDT_BYTES from `rand`.
@@ -228,24 +325,15 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
 
 /* ===================================================================== *
  *  Wide-Gaussian per-candidate finalize (SampleDGauss step 5-8)         *
- *                                                                       *
- *  Combines the BaseSampler magnitude x, the uniform low byte y, the
- *  Q64 ApproxExp accept threshold p_hat, the 8-byte (full 64-bit)
- *  Bernoulli tail u, the OUTPUT-indexed sign bit, and the independent
- *  candidate-indexed fold bit into the signed wide-Gaussian coefficient
- *  (or a rejection).  Returns the {0,1} accept flag; on accept *out holds
- *  (-1)^sign * (WIDE_K*x + y).
- *                                                                       *
- *  Byte schedule pinned: u is the FULL 64-bit little-endian             *
- *  value of the 8-byte tail; accept iff u < p_hat (spec step 5/6, scale *
- *  2^64).  The z==0 zero-fold is independent: keep iff (u < p_hat) and
- *  not (z == 0 and fold_bit == 1).  The per-candidate tail remains exactly
- *  GAUSS_RAND_BYTES = 8; the fold bits for one mini-batch are appended as
- *  SAMPLE_Y_FOLD_BYTES after the 672-byte candidate body.  The output sign
- *  remains OUTPUT-indexed and cannot influence acceptance. */
+ * ===================================================================== *
+ * Combines the base magnitude x, the uniform byte y, the Q64 ApproxExp
+ * threshold p_hat, the resolved 64-bit Bernoulli word u (gauss_resolve_u),
+ * the OUTPUT-indexed sign bit and the candidate's fold bit into the signed
+ * wide-Gaussian coefficient (or a rejection).  Returns the {0,1} keep flag
+ * = (u < p_hat) and not (256x + y == 0 and fold_bit == 1); *out =
+ * (-1)^sign * (256x + y).  The output sign cannot influence acceptance. */
 int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
-                   const uint8_t tail[8], uint32_t sign_bit,
-                   uint32_t fold_bit);
+                   uint64_t u, uint32_t sign_bit, uint32_t fold_bit);
 
 /* ===================================================================== *
  *  Vectorized SIGN-INDEPENDENT gauss finalize precompute (SIMD only)     *
@@ -256,8 +344,8 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  *  every candidate j in [0,GAUSS_BATCH),                                 *
  *                                                                        *
  *      cand[j]    = WIDE_K*x[j] + y[j]            (256x+y, int32, exact) *
- *      accept[j]  = ( LE64(tail+8j) <_u p_hat[j] )  (0/1, the 64-bit     *
- *                                                    Bernoulli compare) *
+ *      accept[j]  = ( u[j] <_u p_hat[j] )         (0/1, the 64-bit       *
+ *                                                  Bernoulli compare)   *
  *      z0[j]      = ( cand[j] == 0 )              (0/1, the zero-fold) *
  *      negcand[j] = -cand[j]                                             *
  *                                                                        *
@@ -277,7 +365,7 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
     (defined(USE_AVX512_SAMPLER) && defined(__AVX512F__))
 void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
                           int32_t *z0, const int32_t *x, const int32_t *y,
-                          const uint64_t *p_hat, const uint8_t *tail,
+                          const uint64_t *p_hat, const uint64_t *u,
                           int batch);
 #endif
 

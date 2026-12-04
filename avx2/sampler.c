@@ -159,23 +159,13 @@ static void cdt_scan96_scalar(int32_t *out, const uint8_t *rand,
  * scalar borrow chain under INV-NOMAX (see the file header and
  * demo_basesampler.c).
  */
-static void cdt_scan96_avx2(int32_t *out, const uint8_t *rand,
-                            const uint32_t (*Zf)[3], int entries)
+/* The borrow-fold core on PRE-FLIPPED limbs (v ^ CDT96_FLIP) of two 8-lane
+ * streams a/b; writes 16 counts. */
+static inline void cdt_core96_avx2(int32_t *out, __m256i v0a, __m256i v1a,
+                                   __m256i v2a, __m256i v0b, __m256i v1b,
+                                   __m256i v2b, const uint32_t (*Zf)[3],
+                                   int entries)
 {
-    const __m256i kflip = _mm256_set1_epi32((int)CDT96_FLIP);
-    /* flip v once on load (the SAME grouped bytes the scalar reads) */
-    __m256i v0a = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 0)), kflip);
-    __m256i v1a = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 32)), kflip);
-    __m256i v2a = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 64)), kflip);
-    __m256i v0b = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 96)), kflip);
-    __m256i v1b = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 128)), kflip);
-    __m256i v2b = _mm256_xor_si256(
-        _mm256_loadu_si256((const __m256i *)(rand + 160)), kflip);
     __m256i za = _mm256_setzero_si256();
     __m256i zb = _mm256_setzero_si256();
     int i;
@@ -197,6 +187,26 @@ static void cdt_scan96_avx2(int32_t *out, const uint8_t *rand,
     }
     _mm256_storeu_si256((__m256i *)(out + 0), za);
     _mm256_storeu_si256((__m256i *)(out + 8), zb);
+}
+
+static void cdt_scan96_avx2(int32_t *out, const uint8_t *rand,
+                            const uint32_t (*Zf)[3], int entries)
+{
+    const __m256i kflip = _mm256_set1_epi32((int)CDT96_FLIP);
+    /* flip v once on load (the SAME grouped bytes the scalar reads) */
+    __m256i v0a = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 0)), kflip);
+    __m256i v1a = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 32)), kflip);
+    __m256i v2a = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 64)), kflip);
+    __m256i v0b = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 96)), kflip);
+    __m256i v1b = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 128)), kflip);
+    __m256i v2b = _mm256_xor_si256(
+        _mm256_loadu_si256((const __m256i *)(rand + 160)), kflip);
+    cdt_core96_avx2(out, v0a, v1a, v2a, v0b, v1b, v2b, Zf, entries);
 }
 
 /* Max RCDT table length across the suite (RCDT_Z = 36 rows). */
@@ -254,13 +264,196 @@ void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
 #endif
 }
 
-/* Wide masking / BLISS base sampler (RCDT_Z, sigma_s = 825/256),
- * GAUSS_BATCH samples.  The uniform-y / ApproxExp accept / sign are
- * applied by the caller. */
-void sampler_sigma2(int32_t *z_out, const uint8_t *rand)
+/* ===================================================================== *
+ *  SampleY pool format (sampler.h): pool load, CDT and Bernoulli words   *
+ * ===================================================================== *
+ * Byte-exact to ref/sampler.c.  The AVX2 path extracts the fresh high
+ * limbs of 8 candidate words per register, tests them against the
+ * distinct high limbs of RCDT_Z (vpcmpeqd), turns the ambiguity bits into
+ * pool indices with the scalar pool_take recurrence (no branch), selects
+ * the CDT pool limbs with vpermd (masked to 0 for an index past the pool,
+ * as the scalar select does) and runs the borrow-fold core on the
+ * assembled limbs.  The Bernoulli words are resolved the same way on 4
+ * 64-bit lanes per register.  The secret pool indices only feed register
+ * permutes and compares, never an address or a branch. */
+void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
-    cdt_scan96(z_out, rand, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, GAUSS_BATCH);
+    const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    const uint64_t tmask = ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
+    int k;
+    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
+        p->s_lo[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k);
+        p->s_hi[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k + 4);
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
+        const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
+        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
+                   ((uint64_t)w[5] << 40)) &
+                  tmask;
+    }
+    p->cnt_s = p->cnt_t = p->exhausted = 0;
 }
+
+#if defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
+/* Pool indices of one mini-batch from its ambiguity bit mask (bit j =
+ * candidate j): the scalar pool_take recurrence, in candidate order. */
+static void pool_take_mask(uint32_t *idx, uint32_t mask, uint32_t *cnt,
+                           uint32_t *exhausted, uint32_t words)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++)
+        idx[j] = pool_take(cnt, exhausted, (mask >> j) & 1u, words);
+}
+
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
+{
+    const __m256i kflip = _mm256_set1_epi32((int)CDT96_FLIP);
+    const __m256i words = _mm256_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+    const __m256i slo = _mm256_loadu_si256((const __m256i *)pool->s_lo);
+    const __m256i shi = _mm256_loadu_si256((const __m256i *)pool->s_hi);
+    uint32_t Zf[RCDT_Z_ENTRIES][3];
+    uint32_t idx[GAUSS_BATCH];
+    __m256i f[GAUSS_BATCH / 8], v0[GAUSS_BATCH / 8], v1[GAUSS_BATCH / 8];
+    uint32_t mask = 0;
+    int g, i;
+    _Static_assert(SAMPLE_Y_POOL_S_WORDS == 8, "vpermd selects 8 words");
+    for (i = 0; i < RCDT_Z_ENTRIES; i++) {
+        Zf[i][0] = SHUTTLE_RCDT_Z[i][0] ^ CDT96_FLIP;
+        Zf[i][1] = SHUTTLE_RCDT_Z[i][1] ^ CDT96_FLIP;
+        Zf[i][2] = SHUTTLE_RCDT_Z[i][2] ^ CDT96_FLIP;
+    }
+    for (g = 0; g < GAUSS_BATCH / 8; g++) {
+        /* high dwords of candidate words 8g..8g+7, in candidate order */
+        __m256i qa = _mm256_loadu_si256((const __m256i *)(batch + 64 * g));
+        __m256i qb =
+            _mm256_loadu_si256((const __m256i *)(batch + 64 * g + 32));
+        __m256 hi = _mm256_shuffle_ps(_mm256_castsi256_ps(qa),
+                                      _mm256_castsi256_ps(qb), 0xDD);
+        __m256i e = _mm256_setzero_si256();
+        f[g] = _mm256_permute4x64_epi64(_mm256_castps_si256(hi), 0xD8);
+        /* ambiguity: f equals a row's high limb (rows are sorted, so
+         * equal high limbs are adjacent; the skip reads the public table
+         * only) */
+        for (i = 0; i < RCDT_Z_ENTRIES; i++) {
+            if (i > 0 && SHUTTLE_RCDT_Z[i][2] == SHUTTLE_RCDT_Z[i - 1][2])
+                continue;
+            e = _mm256_or_si256(
+                e,
+                _mm256_cmpeq_epi32(
+                    f[g], _mm256_set1_epi32((int)SHUTTLE_RCDT_Z[i][2])));
+        }
+        mask |= (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(e))
+                << (8 * g);
+    }
+    pool_take_mask(idx, mask, &pool->cnt_s, &pool->exhausted,
+                   SAMPLE_Y_POOL_S_WORDS);
+    for (g = 0; g < GAUSS_BATCH / 8; g++) {
+        __m256i iv = _mm256_loadu_si256((const __m256i *)(idx + 8 * g));
+        __m256i ok = _mm256_cmpgt_epi32(words, iv); /* idx < words */
+        v0[g] = _mm256_and_si256(_mm256_permutevar8x32_epi32(slo, iv), ok);
+        v1[g] = _mm256_and_si256(_mm256_permutevar8x32_epi32(shi, iv), ok);
+    }
+    for (g = 0; g < GAUSS_BATCH / 8; g += 2)
+        cdt_core96_avx2(x_out + 8 * g, _mm256_xor_si256(v0[g], kflip),
+                        _mm256_xor_si256(v1[g], kflip),
+                        _mm256_xor_si256(f[g], kflip),
+                        _mm256_xor_si256(v0[g + 1], kflip),
+                        _mm256_xor_si256(v1[g + 1], kflip),
+                        _mm256_xor_si256(f[g + 1], kflip),
+                        (const uint32_t(*)[3])Zf, RCDT_Z_ENTRIES);
+}
+
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool)
+{
+    const __m256i m23 =
+        _mm256_set1_epi64x((1LL << SAMPLE_Y_EXP_FRESH_BITS) - 1);
+    __m256i tw[SAMPLE_Y_POOL_T_WORDS];
+    uint32_t idx[GAUSS_BATCH];
+    uint32_t mask = 0;
+    int g, k;
+    for (g = 0; g < GAUSS_BATCH / 4; g++) {
+        __m256i q = _mm256_loadu_si256((const __m256i *)(batch + 32 * g));
+        __m256i uh = _mm256_and_si256(_mm256_srli_epi64(q, 1), m23);
+        __m256i pt = _mm256_srli_epi64(
+            _mm256_loadu_si256((const __m256i *)(p_hat + 4 * g)),
+            SAMPLE_Y_EXP_POOL_BITS);
+        mask |= (uint32_t)_mm256_movemask_pd(
+                    _mm256_castsi256_pd(_mm256_cmpeq_epi64(uh, pt)))
+                << (4 * g);
+    }
+    pool_take_mask(idx, mask, &pool->cnt_t, &pool->exhausted,
+                   SAMPLE_Y_POOL_T_WORDS);
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
+        tw[k] = _mm256_set1_epi64x((long long)pool->t[k]);
+    for (g = 0; g < GAUSS_BATCH / 4; g++) {
+        __m256i q = _mm256_loadu_si256((const __m256i *)(batch + 32 * g));
+        __m256i uh = _mm256_and_si256(_mm256_srli_epi64(q, 1), m23);
+        __m256i iv = _mm256_cvtepu32_epi64(
+            _mm_loadu_si128((const __m128i *)(idx + 4 * g)));
+        __m256i sel = _mm256_setzero_si256();
+        for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
+            sel = _mm256_or_si256(
+                sel,
+                _mm256_and_si256(
+                    tw[k], _mm256_cmpeq_epi64(
+                               iv, _mm256_set1_epi64x((long long)k))));
+        _mm256_storeu_si256(
+            (__m256i *)(u_out + 4 * g),
+            _mm256_or_si256(_mm256_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
+                            sel));
+    }
+}
+#else
+/* #{i : v <_u Z[i]} for one 96-bit word (the scalar oracle). */
+static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
+                           const uint32_t Z[][3], int entries)
+{
+    volatile int32_t z = 0; /* gather barrier */
+    int i;
+    for (i = 0; i < entries; i++) {
+        uint32_t b = ct_lt_u32(v0, Z[i][0]);
+        b = ct_lt_u32(v1, Z[i][1] + b);
+        b = ct_lt_u32(v2, Z[i][2] + b);
+        z = z + (int32_t)b;
+    }
+    return z;
+}
+
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
+        uint32_t amb =
+            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_S_WORDS);
+        uint32_t v0 =
+            pool_select_u32(pool->s_lo, SAMPLE_Y_POOL_S_WORDS, idx);
+        uint32_t v1 =
+            pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx);
+        x_out[j] = cdt_count96(v0, v1, f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+    }
+}
+
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool)
+{
+    const uint32_t hmask = ((uint32_t)1 << SAMPLE_Y_EXP_FRESH_BITS) - 1u;
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t uh =
+            (load_le32(batch + SAMPLE_Y_CAND_BYTES * j) >> 1) & hmask;
+        uint32_t amb = ct_is_zero_u32(
+            uh ^ (uint32_t)(p_hat[j] >> SAMPLE_Y_EXP_POOL_BITS));
+        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_T_WORDS);
+        u_out[j] = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
+                   pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
+    }
+}
+#endif /* USE_AVX2_SAMPLER && __AVX2__ */
 
 /* Keygen secret-noise magnitude scan (RCDT_NOISE_S / RCDT_NOISE_E),
  * NOISE_BATCH samples.  Returns RAW unsigned magnitudes; the caller
@@ -284,21 +477,10 @@ static uint64_t ct_lt_u64(uint64_t a, uint64_t b)
     return (t >> 63) & 1u;
 }
 
-static uint64_t load_le64(const uint8_t *p)
-{
-    uint64_t x = 0;
-    int i;
-    for (i = 0; i < 8; i++)
-        x |= (uint64_t)p[i] << (8 * i);
-    return x;
-}
-
 int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
-                   const uint8_t tail[8], uint32_t sign_bit,
-                   uint32_t fold_bit)
+                   uint64_t u, uint32_t sign_bit, uint32_t fold_bit)
 {
     int32_t cand = WIDE_K * x + y;                   /* 256x + y */
-    uint64_t u = load_le64(tail);                    /* full 64-bit draw */
     uint32_t accept = (uint32_t)ct_lt_u64(u, p_hat); /* u < p_hat */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);    /* cand == 0 */
     uint32_t keep = accept & (1u ^ (z0 & (fold_bit & 1u)));
@@ -331,11 +513,8 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  *          mask; we AND with 1 to get the {0,1} flag.  Bit-identical to
  *          the scalar ct_is_zero_u32((uint32_t)cand) (cand==0 <=> the
  *          32-bit value is 0).
- *      u = LE64(tail+8j) : the 8 tail bytes per candidate are contiguous
- *          little-endian, so a vpmovzxbd-free plain 256-bit load of 4x
- *          8-byte words IS the 4 LE64 draws u[0..3] (x86 is little-endian;
- *          a 64-bit load of 8 LE bytes == load_le64).  EXACT, byte-for-
- *          byte the scalar load_le64(tail).
+ *      u : the resolved 64-bit Bernoulli words (gauss_resolve_u), one
+ *          plain 256-bit load of 4 of them.
  *      accept = (u <_u p_hat) : the PRECISION-CRITICAL op.  AVX2 has no
  *          unsigned 64-bit compare, so we use the EXACT order-preserving
  *          sign-flip:  a <_u b  <=>  (a ^ 2^63) <_s (b ^ 2^63).  Proof:
@@ -352,7 +531,7 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  *
  *      Therefore accept[j], z0[j], cand[j], negcand[j] emitted here are
  *      BIT-IDENTICAL to what the scalar gauss_finalize computes for the
- *      same (x[j], y[j], p_hat[j], tail+8j).  The caller's downstream
+ *      same (x[j], y[j], p_hat[j], u[j]).  The caller's downstream
  *      keep = accept & ~(z0 & sign_bit) and out = sign?negcand:cand are
  *      then trivially identical -- so the emitted coefficient stream and
  *      the KAT hash are UNCHANGED.
@@ -393,7 +572,7 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  */
 void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
                           int32_t *z0, const int32_t *x, const int32_t *y,
-                          const uint64_t *p_hat, const uint8_t *tail,
+                          const uint64_t *p_hat, const uint64_t *u_in,
                           int batch)
 {
     const __m256i kflip =
@@ -413,9 +592,8 @@ void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
         _mm_storeu_si128((__m128i *)(cand + j), cv);
         _mm_storeu_si128((__m128i *)(negcand + j), ncv);
         _mm_storeu_si128((__m128i *)(z0 + j), z0v);
-        /* u = 4x LE64 Bernoulli draws (contiguous 8 bytes/candidate). */
-        __m256i u =
-            _mm256_loadu_si256((const __m256i *)(tail + (size_t)j * 8));
+        /* u = the 4 resolved 64-bit Bernoulli words. */
+        __m256i u = _mm256_loadu_si256((const __m256i *)(u_in + j));
         __m256i ph = _mm256_loadu_si256((const __m256i *)(p_hat + j));
         /* accept = (u <_u ph): sign-flip bit 63 then signed cmpgt. */
         __m256i uf = _mm256_xor_si256(u, kflip);
@@ -436,7 +614,7 @@ void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
      * GAUSS_BATCH=32). */
     for (; j < batch; j++) {
         int32_t c = WIDE_K * x[j] + y[j];
-        uint64_t u = load_le64(tail + (size_t)j * 8);
+        uint64_t u = u_in[j];
         cand[j] = c;
         negcand[j] = -c;
         accept[j] = (int32_t)ct_lt_u64(u, p_hat[j]);

@@ -74,9 +74,11 @@ ALLOW = [
     # Rejection-loop control.  The number of attempts is visible from the
     # running time, and for rejection sampling the accepted values are
     # independent of how many candidates were rejected.
-    ("BRANCH", r"sign_internal", r"sign\.c", r"if \(!ok\)|if \(unpack_sk\(", None,
-     "signing restart decision (attempt count is public) and the sk range "
-     "check (fails only on a malformed key)"),
+    ("BRANCH", r"sign_internal", r"sign\.c",
+     r"if \(!ok\)|if \(unpack_sk\(|if \(exhausted\)", None,
+     "signing restart decision (attempt count is public; a SampleY pool "
+     "exhaustion is a function of the discarded attempt's randomness only) "
+     "and the sk range check (fails only on a malformed key)"),
     ("BRANCH", r"keygen_from_xi\w*|crypto_sign_keypair_xi", r"sign\.c",
      r"if \(!ok\)", None, "keygen restart decision: attempt count is public"),
     ("BRANCH", r"\w+", r"polyvec\.c",

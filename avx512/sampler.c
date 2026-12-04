@@ -83,6 +83,7 @@
 #include "sampler.h"
 
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* (static const) */
+#include "zeroize.h"
 
 #if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__)
 #    include <immintrin.h>
@@ -159,24 +160,11 @@ static void cdt_scan96_scalar(int32_t *out, const uint8_t *rand,
  * demo_basesampler.c
  * ::avx512_count16).
  */
-static void cdt_scan96_avx512(int32_t *out, const uint8_t *rand,
-                              const uint32_t (*Z)[3], int entries)
+/* The borrow-fold core on 16 lanes of limbs v0/v1/v2; writes 16 counts. */
+static inline void cdt_core96_avx512(int32_t *out, __m512i v0, __m512i v1,
+                                     __m512i v2, const uint32_t (*Z)[3],
+                                     int entries)
 {
-    /* Load the 16 lanes of each limb: low half from group g (32 bytes),
-     * high half from group g+1 (32 bytes).  The two halves are the SAME
-     * grouped bytes the scalar reads, just packed into one ZMM. */
-    __m512i v0 = _mm512_inserti64x4(
-        _mm512_castsi256_si512(
-            _mm256_loadu_si256((const __m256i *)(rand + 0))),
-        _mm256_loadu_si256((const __m256i *)(rand + 96)), 1);
-    __m512i v1 = _mm512_inserti64x4(
-        _mm512_castsi256_si512(
-            _mm256_loadu_si256((const __m256i *)(rand + 32))),
-        _mm256_loadu_si256((const __m256i *)(rand + 128)), 1);
-    __m512i v2 = _mm512_inserti64x4(
-        _mm512_castsi256_si512(
-            _mm256_loadu_si256((const __m256i *)(rand + 64))),
-        _mm256_loadu_si256((const __m256i *)(rand + 160)), 1);
     __m512i z = _mm512_setzero_si512();
     const __m512i one = _mm512_set1_epi32(1);
     int i;
@@ -197,9 +185,30 @@ static void cdt_scan96_avx512(int32_t *out, const uint8_t *rand,
             _mm512_mask_add_epi32(Z2, m, Z2, one)); /* b2=[v2<_u Z2+b1]  */
         z = _mm512_mask_add_epi32(z, m, z, one);    /* += b2             */
     }
+    _mm512_storeu_si512((__m512i *)out, z);
+}
+
+static void cdt_scan96_avx512(int32_t *out, const uint8_t *rand,
+                              const uint32_t (*Z)[3], int entries)
+{
+    /* Load the 16 lanes of each limb: low half from group g (32 bytes),
+     * high half from group g+1 (32 bytes).  The two halves are the SAME
+     * grouped bytes the scalar reads, just packed into one ZMM. */
+    __m512i v0 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(
+            _mm256_loadu_si256((const __m256i *)(rand + 0))),
+        _mm256_loadu_si256((const __m256i *)(rand + 96)), 1);
+    __m512i v1 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(
+            _mm256_loadu_si256((const __m256i *)(rand + 32))),
+        _mm256_loadu_si256((const __m256i *)(rand + 128)), 1);
+    __m512i v2 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(
+            _mm256_loadu_si256((const __m256i *)(rand + 64))),
+        _mm256_loadu_si256((const __m256i *)(rand + 160)), 1);
     /* lanes 0..7 -> out[0..7] (group g), lanes 8..15 -> out[8..15] (g+1)
      */
-    _mm512_storeu_si512((__m512i *)out, z);
+    cdt_core96_avx512(out, v0, v1, v2, Z, entries);
 }
 
 /* Max RCDT table length across the suite (RCDT_Z = 36 rows). */
@@ -249,13 +258,185 @@ void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
 #endif
 }
 
-/* Wide masking / BLISS base sampler (RCDT_Z, sigma_s = 825/256),
- * GAUSS_BATCH samples.  The uniform-y / ApproxExp accept / sign are
- * applied by the caller. */
-void sampler_sigma2(int32_t *z_out, const uint8_t *rand)
+/* ===================================================================== *
+ *  SampleY pool format (sampler.h): pool load, CDT and Bernoulli words   *
+ * ===================================================================== *
+ * Byte-exact to ref/sampler.c.  The AVX-512 path extracts the fresh high
+ * limbs of 16 candidate words per register (vpermt2d), tests them against
+ * the distinct high limbs of RCDT_Z (vpcmpeqd into a mask), turns the
+ * ambiguity bits into pool indices with the scalar pool_take recurrence
+ * (no branch), selects the CDT pool limbs with a zero-masked vpermd (0 for
+ * an index past the pool, as the scalar select does) and runs the
+ * borrow-fold core on the assembled limbs.  The Bernoulli words are
+ * resolved on 8 64-bit lanes per register with a zero-masked vpermt2q
+ * over the 10 pool words.  The secret pool indices only feed register
+ * permutes and compares, never an address or a branch. */
+void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
-    cdt_scan96(z_out, rand, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, GAUSS_BATCH);
+    const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    const uint64_t tmask = ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
+    int k;
+    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
+        p->s_lo[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k);
+        p->s_hi[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k + 4);
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
+        const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
+        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
+                   ((uint64_t)w[5] << 40)) &
+                  tmask;
+    }
+    p->cnt_s = p->cnt_t = p->exhausted = 0;
 }
+
+#if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__)
+/* Pool indices of one mini-batch from its ambiguity bit mask (bit j =
+ * candidate j): the scalar pool_take recurrence, in candidate order. */
+static void pool_take_mask(uint32_t *idx, uint32_t mask, uint32_t *cnt,
+                           uint32_t *exhausted, uint32_t words)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++)
+        idx[j] = pool_take(cnt, exhausted, (mask >> j) & 1u, words);
+}
+
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
+{
+    const __m512i odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17,
+                                          19, 21, 23, 25, 27, 29, 31);
+    const __m512i words = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+    const __m512i slo = _mm512_castsi256_si512(
+        _mm256_loadu_si256((const __m256i *)pool->s_lo));
+    const __m512i shi = _mm512_castsi256_si512(
+        _mm256_loadu_si256((const __m256i *)pool->s_hi));
+    uint32_t idx[GAUSS_BATCH];
+    __m512i f[GAUSS_BATCH / 16];
+    uint32_t mask = 0;
+    int g, i;
+    _Static_assert(SAMPLE_Y_POOL_S_WORDS == 8, "low half of one vpermd");
+    for (g = 0; g < GAUSS_BATCH / 16; g++) {
+        /* high dwords of candidate words 16g..16g+15, in candidate order
+         */
+        __m512i qa =
+            _mm512_loadu_si512((const __m512i *)(batch + 128 * g));
+        __m512i qb =
+            _mm512_loadu_si512((const __m512i *)(batch + 128 * g + 64));
+        __mmask16 e = 0;
+        f[g] = _mm512_permutex2var_epi32(qa, odd, qb);
+        /* ambiguity: f equals a row's high limb (rows are sorted, so
+         * equal high limbs are adjacent; the skip reads the public table
+         * only) */
+        for (i = 0; i < RCDT_Z_ENTRIES; i++) {
+            if (i > 0 && SHUTTLE_RCDT_Z[i][2] == SHUTTLE_RCDT_Z[i - 1][2])
+                continue;
+            e |= _mm512_cmpeq_epi32_mask(
+                f[g], _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][2]));
+        }
+        mask |= (uint32_t)e << (16 * g);
+    }
+    pool_take_mask(idx, mask, &pool->cnt_s, &pool->exhausted,
+                   SAMPLE_Y_POOL_S_WORDS);
+    for (g = 0; g < GAUSS_BATCH / 16; g++) {
+        __m512i iv = _mm512_loadu_si512((const __m512i *)(idx + 16 * g));
+        __mmask16 ok = _mm512_cmplt_epu32_mask(iv, words);
+        __m512i v0 = _mm512_maskz_permutexvar_epi32(ok, iv, slo);
+        __m512i v1 = _mm512_maskz_permutexvar_epi32(ok, iv, shi);
+        cdt_core96_avx512(x_out + 16 * g, v0, v1, f[g],
+                          (const uint32_t(*)[3])SHUTTLE_RCDT_Z,
+                          RCDT_Z_ENTRIES);
+    }
+}
+
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool)
+{
+    const __m512i m23 =
+        _mm512_set1_epi64((1LL << SAMPLE_Y_EXP_FRESH_BITS) - 1);
+    const __m512i words = _mm512_set1_epi64(SAMPLE_Y_POOL_T_WORDS);
+    uint64_t tpad[16] = {0};
+    __m512i tlo, thi;
+    uint32_t idx[GAUSS_BATCH];
+    uint32_t mask = 0;
+    int g, k;
+    _Static_assert(SAMPLE_Y_POOL_T_WORDS <= 16, "two-table vpermt2q");
+    for (g = 0; g < GAUSS_BATCH / 8; g++) {
+        __m512i q = _mm512_loadu_si512((const __m512i *)(batch + 64 * g));
+        __m512i uh = _mm512_and_si512(_mm512_srli_epi64(q, 1), m23);
+        __m512i pt = _mm512_srli_epi64(
+            _mm512_loadu_si512((const __m512i *)(p_hat + 8 * g)),
+            SAMPLE_Y_EXP_POOL_BITS);
+        mask |= (uint32_t)_mm512_cmpeq_epi64_mask(uh, pt) << (8 * g);
+    }
+    pool_take_mask(idx, mask, &pool->cnt_t, &pool->exhausted,
+                   SAMPLE_Y_POOL_T_WORDS);
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
+        tpad[k] = pool->t[k];
+    tlo = _mm512_loadu_si512((const __m512i *)tpad);
+    thi = _mm512_loadu_si512((const __m512i *)(tpad + 8));
+    for (g = 0; g < GAUSS_BATCH / 8; g++) {
+        __m512i q = _mm512_loadu_si512((const __m512i *)(batch + 64 * g));
+        __m512i uh = _mm512_and_si512(_mm512_srli_epi64(q, 1), m23);
+        __m512i iv = _mm512_cvtepu32_epi64(
+            _mm256_loadu_si256((const __m256i *)(idx + 8 * g)));
+        __mmask8 ok = _mm512_cmplt_epu64_mask(iv, words);
+        __m512i sel = _mm512_maskz_permutex2var_epi64(ok, tlo, iv, thi);
+        _mm512_storeu_si512(
+            (__m512i *)(u_out + 8 * g),
+            _mm512_or_si512(_mm512_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
+                            sel));
+    }
+    shuttle_zeroize(tpad, sizeof(tpad));
+}
+#else
+/* #{i : v <_u Z[i]} for one 96-bit word (the scalar oracle). */
+static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
+                           const uint32_t Z[][3], int entries)
+{
+    volatile int32_t z = 0; /* gather barrier */
+    int i;
+    for (i = 0; i < entries; i++) {
+        uint32_t b = ct_lt_u32(v0, Z[i][0]);
+        b = ct_lt_u32(v1, Z[i][1] + b);
+        b = ct_lt_u32(v2, Z[i][2] + b);
+        z = z + (int32_t)b;
+    }
+    return z;
+}
+
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
+        uint32_t amb =
+            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_S_WORDS);
+        uint32_t v0 =
+            pool_select_u32(pool->s_lo, SAMPLE_Y_POOL_S_WORDS, idx);
+        uint32_t v1 =
+            pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx);
+        x_out[j] = cdt_count96(v0, v1, f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+    }
+}
+
+void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
+                     const uint64_t *p_hat, gauss_pool *pool)
+{
+    const uint32_t hmask = ((uint32_t)1 << SAMPLE_Y_EXP_FRESH_BITS) - 1u;
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t uh =
+            (load_le32(batch + SAMPLE_Y_CAND_BYTES * j) >> 1) & hmask;
+        uint32_t amb = ct_is_zero_u32(
+            uh ^ (uint32_t)(p_hat[j] >> SAMPLE_Y_EXP_POOL_BITS));
+        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_T_WORDS);
+        u_out[j] = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
+                   pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
+    }
+}
+#endif /* USE_AVX512_SAMPLER && __AVX512F__ */
 
 /* Keygen secret-noise magnitude scan (RCDT_NOISE_S / RCDT_NOISE_E),
  * NOISE_BATCH samples.  Returns RAW unsigned magnitudes; the caller
@@ -279,21 +460,10 @@ static uint64_t ct_lt_u64(uint64_t a, uint64_t b)
     return (t >> 63) & 1u;
 }
 
-static uint64_t load_le64(const uint8_t *p)
-{
-    uint64_t x = 0;
-    int i;
-    for (i = 0; i < 8; i++)
-        x |= (uint64_t)p[i] << (8 * i);
-    return x;
-}
-
 int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
-                   const uint8_t tail[8], uint32_t sign_bit,
-                   uint32_t fold_bit)
+                   uint64_t u, uint32_t sign_bit, uint32_t fold_bit)
 {
     int32_t cand = WIDE_K * x + y;                   /* 256x + y */
-    uint64_t u = load_le64(tail);                    /* full 64-bit draw */
     uint32_t accept = (uint32_t)ct_lt_u64(u, p_hat); /* u < p_hat */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);    /* cand == 0 */
     uint32_t keep = accept & (1u ^ (z0 & (fold_bit & 1u)));
@@ -321,9 +491,8 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  *      negcand = -cand : vpsubd from zero, exact two's-complement negate.
  *      z0 = (cand==0) : vpcmpeqd-mask to {0,1} via a masked set, identical
  *          to scalar ct_is_zero_u32((uint32_t)cand).
- *      u = LE64(tail+8j) : 8 contiguous 8-byte little-endian draws loaded
- *          as one 512-bit vector; on little-endian x86 a 64-bit lane load
- *          of 8 LE bytes IS load_le64.  EXACT.
+ *      u : the 8 resolved 64-bit Bernoulli words (gauss_resolve_u), one
+ *          512-bit load.
  *      accept = (u <_u p_hat) : the PRECISION-CRITICAL op.  AVX-512 has a
  *          NATIVE unsigned 64-bit compare _mm512_cmplt_epu64_mask, which
  *          is the EXACT 64-bit unsigned less-than (no flip, no rounding),
@@ -359,7 +528,7 @@ int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
  */
 void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
                           int32_t *z0, const int32_t *x, const int32_t *y,
-                          const uint64_t *p_hat, const uint8_t *tail,
+                          const uint64_t *p_hat, const uint64_t *u_in,
                           int batch)
 {
     const __m256i one32 = _mm256_set1_epi32(1);
@@ -379,9 +548,8 @@ void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
         _mm256_storeu_si256((__m256i *)(cand + j), cv);
         _mm256_storeu_si256((__m256i *)(negcand + j), ncv);
         _mm256_storeu_si256((__m256i *)(z0 + j), z0v);
-        /* u = 8x LE64 Bernoulli draws (contiguous 8 bytes/candidate). */
-        __m512i u =
-            _mm512_loadu_si512((const __m512i *)(tail + (size_t)j * 8));
+        /* u = the 8 resolved 64-bit Bernoulli words. */
+        __m512i u = _mm512_loadu_si512((const __m512i *)(u_in + j));
         __m512i ph = _mm512_loadu_si512((const __m512i *)(p_hat + j));
         /* accept = (u <_u ph): NATIVE unsigned 64-bit compare. */
         __mmask8 am = _mm512_cmplt_epu64_mask(u, ph);
@@ -393,7 +561,7 @@ void gauss_finalize_batch(int32_t *cand, int32_t *negcand, int32_t *accept,
      * GAUSS_BATCH=32). */
     for (; j < batch; j++) {
         int32_t c = WIDE_K * x[j] + y[j];
-        uint64_t u = load_le64(tail + (size_t)j * 8);
+        uint64_t u = u_in[j];
         cand[j] = c;
         negcand[j] = -c;
         accept[j] = (int32_t)ct_lt_u64(u, p_hat[j]);

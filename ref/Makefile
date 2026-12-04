@@ -5,6 +5,7 @@
 #   make tables          # regenerate all @@AUTOGEN@@ regions from ../tools
 #   make check-consts    # reproducibility/drift gate (re-run generators, cmp)
 #   make check-warn      # ref pedantic+Werror warning gate
+#   make check-ydist     # SampleY 10^8-sample distribution gate
 #   make speed speed_txt profile profile_txt   # benchmarks (sources land later)
 #   make ct-scan         # constant-time scan
 #   make clean
@@ -76,6 +77,7 @@ SH_SRCS = \
 "test_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_msg_len=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_api_bounds=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)" \
+"test_ydist=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_kat=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)"
 
 # Per-set NTT vendoring wiring: the per-mode scalar NTT lives under
@@ -86,7 +88,7 @@ QSET_128 = q15361n256
 QSET_256 = q61441n512
 QSET_512 = q59393n1024
 
-.PHONY: all check tables check-consts check-warn check-ubsan check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
+.PHONY: all check tables check-consts check-warn check-ubsan check-ydist check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
 
 # Negative gate: the constant-time reduce substrate runs on SECRET NTT
 # residues, so reduce.c MUST contain no division mnemonic (the Barrett path is
@@ -257,17 +259,25 @@ check-ubsan:
 	@rm -f $(BINDIR)/ubsan.log
 	@echo "check-ubsan: [$(UBSAN_TESTS)] x [$(MODES)] run clean under UBSan ($(MODELABEL))"
 
+# SampleY distribution gate (pool format): 10^8 samples per mode against the
+# exact emitted law (chi-square + mean / E[z^2] / E[z^4]); tens of seconds
+# per mode, so not part of `check`.
+check-ydist:
+	@$(MAKE) --no-print-directory check TESTS=test_ydist MODE=$(MODE) \
+	  MODES="$(MODES)" BINDIR=$(BINDIR)
+	@echo "check-ydist: SampleY matches the exact emitted law ($(MODELABEL))"
+
 # KAT regression lock.  test_kat replays the KAT_SIG.c byte protocol,
 # FNV-1a hashes the pk||sk||sn transcript, asserts verify-accept + tamper-reject,
 # prints KAT_hash.  These are the production rANS-path hashes (test_kat builds
 # WITHOUT -DSIG_RAW).  Re-record on any output-changing diff (samplers/encoding).
 # RAW-path hashes (for -DSIG_RAW debugging) are kept in tools/pyref/README.md.
-KAT_128_NGCC = 6258197498829781915
-KAT_256_NGCC = 11991019155782000870
-KAT_512_NGCC = 7361983365481547157
-KAT_128_SHA3 = 2607093353052859297
-KAT_256_SHA3 = 13989582351619598660
-KAT_512_SHA3 = 16195005255606960816
+KAT_128_NGCC = 470918791032917783
+KAT_256_NGCC = 4058233586457029232
+KAT_512_NGCC = 6822407756250903784
+KAT_128_SHA3 = 6592620073796724407
+KAT_256_SHA3 = 10866171397783256901
+KAT_512_SHA3 = 3402277119089187971
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 check-kat: all
 	@KAT_128=$(KAT_128_$(MODELABEL)); KAT_256=$(KAT_256_$(MODELABEL)); KAT_512=$(KAT_512_$(MODELABEL)); \

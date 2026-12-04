@@ -1,0 +1,59 @@
+=== SHUTTLE SampleY pool-format certification ===
+pool: W_s = 8 CDT words (64 bit), W_t = 10 Bernoulli words (41 bit); 124 B
+candidate word: 8 B (fold | u_h:23 | y:8 | f:32); mini-batch 256 B
+RCDT_Z: 36 rows, 21 distinct high limbs (0 included: True)
+p_s = 21/2^32 = 2^-27.608, p_t = 2^-23
+acceptance acc = 0.889843593360 (lower bound used: 978393377801/2^40)
+
+SHUTTLE-128: T = 112 outputs/lane
+  cap c = 8 mini-batches (256 candidates)
+  log2 P[J > c]                 = -231.6
+  log2 P[>8 CDT-ambiguous]      = -195.1
+  log2 P[>10 Bernoulli-ambiguous] = -190.6
+  log2 eps per lane             = -190.5
+  log2 eps per attempt (16 lanes) = -186.5
+  log2 (2^80 queries * 2 eps / (1/2)) = -104.5   (joint pointwise factor - 1 over Q_s)
+  E[J] = 4.243 mini-batches (135.8 candidates, 1.21 per output)
+  K0 = 4: first block 1162 B, E[extra squeezes] 0.243, E[compressions] 41.43  <- min
+  K0 = 5: first block 1418 B, E[extra squeezes] 0.000, E[compressions] 47.00
+  K0 = 6: first block 1674 B, E[extra squeezes] 0.000, E[compressions] 55.00
+  K0 = 7: first block 1930 B, E[extra squeezes] 0.000, E[compressions] 63.00
+  P[J <= K0] = 0.7573, P[J < K0] = 0.0000
+  SAMPLE_Y_FIRST_BATCHES: derived 4, polyvec.h 4 OK
+  SampleY bytes/lane: old 2890, new 1224 (-57.6%); per signature old 46241, new 19586
+
+SHUTTLE-256: T = 192 outputs/lane
+  cap c = 11 mini-batches (352 candidates)
+  log2 P[J > c]                 = -198.7
+  log2 P[>8 CDT-ambiguous]      = -191.0
+  log2 P[>10 Bernoulli-ambiguous] = -185.4
+  log2 eps per lane             = -185.4
+  log2 eps per attempt (16 lanes) = -181.4
+  log2 (2^80 queries * 2 eps / (1/2)) = -99.4   (joint pointwise factor - 1 over Q_s)
+  E[J] = 7.052 mini-batches (225.7 candidates, 1.18 per output)
+  K0 = 6: first block 1684 B, E[extra squeezes] 1.052, E[compressions] 65.52
+  K0 = 7: first block 1940 B, E[extra squeezes] 0.052, E[compressions] 63.52  <- min
+  K0 = 8: first block 2196 B, E[extra squeezes] 0.000, E[compressions] 71.00
+  K0 = 9: first block 2452 B, E[extra squeezes] 0.000, E[compressions] 79.00
+  P[J <= K0] = 0.9482, P[J < K0] = 0.0000
+  SAMPLE_Y_FIRST_BATCHES: derived 7, polyvec.h 7 OK
+  SampleY bytes/lane: old 4799, new 1953 (-59.3%); per signature old 76784, new 31252
+
+SHUTTLE-512: T = 384 outputs/lane
+  cap c = 19 mini-batches (608 candidates)
+  log2 P[J > c]                 = -207.0
+  log2 P[>8 CDT-ambiguous]      = -183.8
+  log2 P[>10 Bernoulli-ambiguous] = -176.7
+  log2 eps per lane             = -176.6
+  log2 eps per attempt (16 lanes) = -172.6
+  log2 (2^80 queries * 2 eps / (1/2)) = -90.6   (joint pointwise factor - 1 over Q_s)
+  E[J] = 13.998 mini-batches (447.9 candidates, 1.17 per output)
+  K0 = 12: first block 3244 B, E[extra squeezes] 1.998, E[compressions] 123.98
+  K0 = 13: first block 3500 B, E[extra squeezes] 0.998, E[compressions] 121.98
+  K0 = 14: first block 3756 B, E[extra squeezes] 0.013, E[compressions] 120.13  <- min
+  K0 = 15: first block 4012 B, E[extra squeezes] 0.000, E[compressions] 128.00
+  P[J <= K0] = 0.9866, P[J < K0] = 0.0151
+  SAMPLE_Y_FIRST_BATCHES: derived 14, polyvec.h 14 OK
+  SampleY bytes/lane: old 9519, new 3759 (-60.5%); per signature old 152302, new 60151
+
+VERDICT: PASS
