@@ -1023,7 +1023,8 @@ static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
             (uint32_t)ct_sel_i32(done, (int32_t)dummy, (int32_t)*coefcnt);
         uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
         uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
-        int keep = gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn, fold);
+        int keep =
+            gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn, fold);
         if (keep && *coefcnt < count)
             dst[(*coefcnt)++] = r;
     }
@@ -1100,8 +1101,8 @@ int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
                                              BULK_K_SAMPLE_Y, &bulk_bytes);
             if (bulk) {
                 for (t = 0; t < XOF_STREAMS; t++)
-                    exhausted |= gauss_stream_chunk(&gss[t],
-                                                    ybar + (size_t)t * wy, wy);
+                    exhausted |= gauss_stream_chunk(
+                        &gss[t], ybar + (size_t)t * wy, wy);
                 shuttle_zeroize(bulk, bulk_bytes);
                 free(bulk);
                 shuttle_zeroize(

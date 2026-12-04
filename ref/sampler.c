@@ -180,7 +180,7 @@ static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
     volatile int32_t z = 0;
     int i;
     for (i = 0; i < entries; i++) {
-        /* borrow-FOLD: b folds into the THRESHOLD; exact under INV-NOMAX. */
+        /* borrow-FOLD: b folds into the THRESHOLD (exact, INV-NOMAX) */
         uint32_t b = ct_lt_u32(v0, Z[i][0]); /* b0 = [v0 <_u Z0]     */
         b = ct_lt_u32(v1, Z[i][1] + b);      /* b1 = [v1 <_u Z1+b0]  */
         b = ct_lt_u32(v2, Z[i][2] + b);      /* b2 = [v2 <_u Z2+b1]  */
@@ -219,8 +219,8 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
-        p->t[k] = ((uint64_t)load_le32(w) |
-                   ((uint64_t)w[4] << 32) | ((uint64_t)w[5] << 40)) &
+        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
+                   ((uint64_t)w[5] << 40)) &
                   tmask;
     }
     p->cnt_s = p->cnt_t = p->exhausted = 0;
@@ -235,7 +235,8 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
         uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
-        uint32_t amb = cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t amb =
+            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
         uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_S_WORDS);
         uint32_t v0 =
@@ -321,7 +322,7 @@ static uint64_t ct_lt_u64(uint64_t a, uint64_t b)
 int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
                    uint64_t u, uint32_t sign_bit, uint32_t fold_bit)
 {
-    int32_t cand = WIDE_K * x + y; /* 256x + y */
+    int32_t cand = WIDE_K * x + y;                   /* 256x + y */
     uint32_t accept = (uint32_t)ct_lt_u64(u, p_hat); /* u < p_hat */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);    /* cand == 0 */
     /* zero-fold uses the independent candidate fold bit. */

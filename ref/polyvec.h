@@ -151,18 +151,20 @@ int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
 #define SIGN_BYTES_PER_CHUNK (((KVEC * N / XOF_STREAMS) + 7) / 8)
 
 /* ---- Per-squeeze block sizes ------------------------------------------
- * Each gauss_stream block is one xof256 squeeze (under NGCC one SM3 Hash_DRBG
- * Generate) off the persisted per-lane ctx; the sizes are pinned
+ * Each gauss_stream block is one xof256 squeeze (under NGCC one SM3
+ * Hash_DRBG Generate) off the persisted per-lane ctx; the sizes are pinned
  * identically across ref/avx2/avx512.
  *
  *   SampleY (tag 0x08): the FIRST block holds the OUTPUT-indexed sign
- * stream (SIGN_BYTES_PER_CHUNK bytes), the lane's pool (SAMPLE_Y_POOL_BYTES)
- * and SAMPLE_Y_FIRST_BATCHES mini-batches of SAMPLE_Y_BATCH_BYTES; every
- * later block holds one mini-batch.  SAMPLE_Y_FIRST_BATCHES minimizes the
- * expected number of SM3 compressions per lane (a Generate of L bytes
- * costs ceil(L/32) + 2): it suffices with probability 0.76 / 0.95 / 0.99,
- * and a lane needs fewer batches with probability 0 / 0 / 0.002
- * (tools/certify_pool.py, log in tools/log/pool_certify.txt).
+ * stream (SIGN_BYTES_PER_CHUNK bytes), the lane's pool
+ * (SAMPLE_Y_POOL_BYTES) and SAMPLE_Y_FIRST_BATCHES mini-batches of
+ * SAMPLE_Y_BATCH_BYTES; every later block holds one mini-batch.
+ * SAMPLE_Y_FIRST_BATCHES minimizes the expected number of SM3 compressions
+ * per lane (a Generate of L bytes costs ceil(L/32) + 2): it suffices with
+ * probability 0.76 / 0.95 / 0.99, and a lane needs fewer batches with
+ * probability 0 / 0 / 0.002 (tools/certify_pool.py, log in
+ * tools/log/pool_certify.txt).
+ *
  *   ExpandS (tag 0x03): one noise mini-batch, NOISE_MINIBATCH_RAND_BYTES.
  *
  * gauss_block_bytes(tag, fill_index) picks the tag- and fill-indexed size.
@@ -175,8 +177,8 @@ int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
 #elif SHUTTLE_MODE == 512
 #    define SAMPLE_Y_FIRST_BATCHES 14
 #endif
-#define GAUSS_BLOCK_Y                                         \
-    ((size_t)SIGN_BYTES_PER_CHUNK + SAMPLE_Y_POOL_BYTES +     \
+#define GAUSS_BLOCK_Y                                     \
+    ((size_t)SIGN_BYTES_PER_CHUNK + SAMPLE_Y_POOL_BYTES + \
      (size_t)SAMPLE_Y_FIRST_BATCHES * SAMPLE_Y_BATCH_BYTES)
 #define GAUSS_BLOCK_S ((size_t)NOISE_MINIBATCH_RAND_BYTES)
 #define GAUSS_STREAM_BLOCK \

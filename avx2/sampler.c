@@ -287,8 +287,8 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
-        p->t[k] = ((uint64_t)load_le32(w) |
-                   ((uint64_t)w[4] << 32) | ((uint64_t)w[5] << 40)) &
+        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
+                   ((uint64_t)w[5] << 40)) &
                   tmask;
     }
     p->cnt_s = p->cnt_t = p->exhausted = 0;
@@ -338,8 +338,9 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
             if (i > 0 && SHUTTLE_RCDT_Z[i][2] == SHUTTLE_RCDT_Z[i - 1][2])
                 continue;
             e = _mm256_or_si256(
-                e, _mm256_cmpeq_epi32(
-                       f[g], _mm256_set1_epi32((int)SHUTTLE_RCDT_Z[i][2])));
+                e,
+                _mm256_cmpeq_epi32(
+                    f[g], _mm256_set1_epi32((int)SHUTTLE_RCDT_Z[i][2])));
         }
         mask |= (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(e))
                 << (8 * g);
@@ -393,9 +394,10 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
         __m256i sel = _mm256_setzero_si256();
         for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
             sel = _mm256_or_si256(
-                sel, _mm256_and_si256(
-                         tw[k], _mm256_cmpeq_epi64(
-                                    iv, _mm256_set1_epi64x((long long)k))));
+                sel,
+                _mm256_and_si256(
+                    tw[k], _mm256_cmpeq_epi64(
+                               iv, _mm256_set1_epi64x((long long)k))));
         _mm256_storeu_si256(
             (__m256i *)(u_out + 4 * g),
             _mm256_or_si256(_mm256_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
@@ -423,7 +425,8 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
         uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
-        uint32_t amb = cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t amb =
+            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
         uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_S_WORDS);
         uint32_t v0 =

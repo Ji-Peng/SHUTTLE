@@ -436,13 +436,13 @@ static int test_batch_equiv(void)
 
     /* ---- RCDT_Z via the pool-format sampler_sigma2 (GAUSS_BATCH = 32):
      * candidate words carry only the high limb f; the k-th candidate whose
-     * f ties with a row's high limb takes CDT pool word k as its low limbs.
-     * Several candidates are forced ambiguous (including f == 0); the pool
-     * word of the k-th one is set to that candidate's own low limbs, so the
-     * expected count is ref_count of the full word.  A non-ambiguous
-     * candidate is handed another pool word, and its count must not depend
-     * on it.  A second round forces 9 ambiguous candidates (one more than
-     * the pool holds) and expects `exhausted`. */
+     * f ties with a row's high limb takes CDT pool word k as its low
+     * limbs. Several candidates are forced ambiguous (including f == 0);
+     * the pool word of the k-th one is set to that candidate's own low
+     * limbs, so the expected count is ref_count of the full word.  A
+     * non-ambiguous candidate is handed another pool word, and its count
+     * must not depend on it.  A second round forces 9 ambiguous candidates
+     * (one more than the pool holds) and expects `exhausted`. */
     {
         int round;
         for (round = 0; round < 2 * 64; round++) {
@@ -462,7 +462,8 @@ static int test_batch_equiv(void)
                 check[s] = 1;
                 if (s % 3 == 0 && namb < want_amb) {
                     int i = (int)(rng_u32() % (unsigned)RCDT_Z_ENTRIES);
-                    v[s].v2 = SHUTTLE_RCDT_Z[i][2]; /* 0 for the tail rows */
+                    v[s].v2 =
+                        SHUTTLE_RCDT_Z[i][2]; /* 0 for the tail rows */
                 }
                 if (cdt_top_ambiguous(v[s].v2, SHUTTLE_RCDT_Z,
                                       RCDT_Z_ENTRIES)) {
@@ -473,8 +474,7 @@ static int test_batch_equiv(void)
                             w[b] = (uint8_t)(v[s].v0 >> (8 * b));
                             w[4 + b] = (uint8_t)(v[s].v1 >> (8 * b));
                         }
-                    }
-                    else
+                    } else
                         check[s] = 0;
                     namb++;
                 }
@@ -494,9 +494,10 @@ static int test_batch_equiv(void)
                 fail = 1;
         }
     }
-    printf("    pool-format sampler_sigma2 == ref_count of the full word "
-           "(forced ambiguity, exhaustion flag): %s\n",
-           fail ? "MISMATCH" : "ok");
+    printf(
+        "    pool-format sampler_sigma2 == ref_count of the full word "
+        "(forced ambiguity, exhaustion flag): %s\n",
+        fail ? "MISMATCH" : "ok");
 
     /* ---- noise tables via noise_magnitude_batch (NOISE_BATCH = 32) ----
      */

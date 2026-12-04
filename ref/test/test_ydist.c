@@ -1,5 +1,6 @@
 /*
- * test_ydist.c -- large-sample distribution gate for SampleY (pool format).
+ * test_ydist.c -- large-sample distribution gate for SampleY (pool
+ * format).
  *
  * Draws YDIST_SAMPLES wide-Gaussian coefficients through sample_y (fresh
  * seed per call) and compares them with the EXACT emitted law of the
@@ -9,16 +10,14 @@
  *   P(z = +-(256x + y)) proportional to P_cdt(x) * p_hat(x, y) / 2^64,
  *   halved at z = 0 (fold) and split evenly between the two signs,
  *
- * with P_cdt(x) = (Z_{x-1} - Z_x) / 2^96 (Z_{-1} = 2^96, Z_36 = 0).  The pool
- * format must emit exactly this law (no exhaustion occurs at this sample
- * size), so the gate checks:
- *   (1) a chi-square test over 2 x 37 x 8 bins (sign, x, y >> 5), bins with
- *       expected count below 50 merged into one; |X^2 - dof| / sqrt(2 dof)
- *       must stay below 5;
- *   (2) the empirical mean, E[z^2] and E[z^4] against the exact values,
- *       each within 6 standard errors;
- *   (3) no pool exhaustion.
- * Not part of `make check` (it runs for tens of seconds); `make check-ydist`.
+ * with P_cdt(x) = (Z_{x-1} - Z_x) / 2^96 (Z_{-1} = 2^96, Z_36 = 0).  The
+ * pool format must emit exactly this law (no exhaustion occurs at this
+ * sample size), so the gate checks: (1) a chi-square test over 2 x 37 x 8
+ * bins (sign, x, y >> 5), bins with expected count below 50 merged into
+ * one; |X^2 - dof| / sqrt(2 dof) must stay below 5; (2) the empirical
+ * mean, E[z^2] and E[z^4] against the exact values, each within 6 standard
+ * errors; (3) no pool exhaustion. Not part of `make check` (it runs for
+ * tens of seconds); `make check-ydist`.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -85,8 +84,8 @@ int main(void)
     /* exact emitted law */
     memset(prob, 0, sizeof(prob));
     for (x = 0; x <= RCDT_Z_ENTRIES; x++) {
-        long double px = (row_value(x - 1) - row_value(x)) /
-                         (row_value(-1));
+        long double px =
+            (row_value(x - 1) - row_value(x)) / (row_value(-1));
         for (y = 0; y < WIDE_K; y++) {
             long double w = px * (long double)approx_exp_accept_q64(x, y) /
                             two64 / (long double)WIDE_K;
@@ -152,12 +151,14 @@ int main(void)
     dof -= 1;
     {
         long double zs = (chi - dof) / ld_sqrt(2.0L * dof);
-        printf("SHUTTLE-%d SampleY: n=%ld samples (%ld calls), "
-               "exhausted=%ld\n",
-               SHUTTLE_MODE, n, calls, exhausted);
-        printf("  chi-square = %.1Lf, dof = %d, z = %.2Lf (merged tail: "
-               "exp %.1Lf obs %ld)\n",
-               chi, dof, zs, merged_e, merged_c);
+        printf(
+            "SHUTTLE-%d SampleY: n=%ld samples (%ld calls), "
+            "exhausted=%ld\n",
+            SHUTTLE_MODE, n, calls, exhausted);
+        printf(
+            "  chi-square = %.1Lf, dof = %d, z = %.2Lf (merged tail: "
+            "exp %.1Lf obs %ld)\n",
+            chi, dof, zs, merged_e, merged_c);
         if (zs > 5.0L || zs < -5.0L)
             fail = 1;
     }

@@ -390,9 +390,10 @@ static int test_sample_y(void)
  * loop over the SAME per-lane stream bytes: it keeps its own pool
  * counters, assembles each candidate's full 96-bit CDT word and 64-bit
  * Bernoulli word, counts the RCDT rows with cdt_scan96 on a one-sample
- * grouped buffer and calls the scalar approx_exp, and must be bit-identical
- * to gauss_stream_chunk (whose sampler_sigma2 / gauss_resolve_u are the
- * SIMD kernels in the AVX builds).  Several lanes and seeds are replayed. */
+ * grouped buffer and calls the scalar approx_exp, and must be
+ * bit-identical to gauss_stream_chunk (whose sampler_sigma2 /
+ * gauss_resolve_u are the SIMD kernels in the AVX builds).  Several lanes
+ * and seeds are replayed. */
 static int oracle_chunk(int32_t *out, const uint8_t *seedY, unsigned lane,
                         size_t wy)
 {
@@ -453,7 +454,8 @@ static int oracle_chunk(int32_t *out, const uint8_t *seedY, unsigned lane,
             }
             cdt_scan96(&x, one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
             ph = approx_exp_accept_q64((int)x, (int)((q >> 24) & 0xFFu));
-            uh = (uint32_t)(q >> 1) & ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
+            uh = (uint32_t)(q >> 1) &
+                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
             u = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
                 ((ct < SAMPLE_Y_POOL_T_WORDS) ? t_low[ct] : 0);
             if (uh == (uint32_t)(ph >> SAMPLE_Y_EXP_POOL_BITS)) {
@@ -500,9 +502,10 @@ static int test_batch_eq_scalar(void)
         }
     }
     if (!fail)
-        printf("    SampleY chunk == full-width oracle (8 lanes x %zu "
-               "coeffs)\n",
-               wy);
+        printf(
+            "    SampleY chunk == full-width oracle (8 lanes x %zu "
+            "coeffs)\n",
+            wy);
     free(batch);
     free(scal);
     return fail;
@@ -551,7 +554,8 @@ static int test_resolve_u_pool(void)
                     ((phat[j] >> SAMPLE_Y_EXP_POOL_BITS) << 1);
             for (k = 0; k < 8; k++)
                 batch[8 * j + k] = (uint8_t)(q >> (8 * k));
-            uh = (uint32_t)(q >> 1) & ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
+            uh = (uint32_t)(q >> 1) &
+                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
             if (uh == (uint32_t)(phat[j] >> SAMPLE_Y_EXP_POOL_BITS))
                 namb++;
         }
@@ -563,12 +567,13 @@ static int test_resolve_u_pool(void)
             uint32_t uh;
             for (k = 0; k < 8; k++)
                 q |= (uint64_t)batch[8 * j + k] << (8 * k);
-            uh = (uint32_t)(q >> 1) & ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
+            uh = (uint32_t)(q >> 1) &
+                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
             if ((u[j] >> SAMPLE_Y_EXP_POOL_BITS) != uh)
                 fail = 1;
             if (uh == (uint32_t)(phat[j] >> SAMPLE_Y_EXP_POOL_BITS)) {
-                uint64_t lo = u[j] & (((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) -
-                                      1u);
+                uint64_t lo =
+                    u[j] & (((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u);
                 if (lo != (namb < SAMPLE_Y_POOL_T_WORDS ? tl[namb] : 0))
                     fail = 1;
                 namb++;
@@ -578,9 +583,10 @@ static int test_resolve_u_pool(void)
             pool.exhausted != (uint32_t)(namb > SAMPLE_Y_POOL_T_WORDS))
             fail = 1;
     }
-    printf("    gauss_resolve_u: forced-ambiguous candidates take the pool "
-           "words in order; exhaustion flagged: %s\n",
-           fail ? "MISMATCH" : "ok");
+    printf(
+        "    gauss_resolve_u: forced-ambiguous candidates take the pool "
+        "words in order; exhaustion flagged: %s\n",
+        fail ? "MISMATCH" : "ok");
     return fail;
 }
 
@@ -621,8 +627,8 @@ static int test_cursor_determinism(void)
         fail = 1;
     }
     if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 8 ||
-        SAMPLE_Y_POOL_BYTES != 8 * SAMPLE_Y_POOL_S_WORDS +
-                                   6 * SAMPLE_Y_POOL_T_WORDS) {
+        SAMPLE_Y_POOL_BYTES !=
+            8 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
         printf("    SampleY batch / pool byte budget inconsistent\n");
         fail = 1;
     }
@@ -761,7 +767,8 @@ int main(void)
     printf("[e] SampleY / SampleDGauss (wide Gaussian r=825)\n");
     report("SampleY stats+determinism", test_sample_y());
     report("SampleY chunk == full-width oracle", test_batch_eq_scalar());
-    report("Bernoulli pool path (forced ambiguity)", test_resolve_u_pool());
+    report("Bernoulli pool path (forced ambiguity)",
+           test_resolve_u_pool());
     printf("[f] cursor-advance determinism\n");
     report("mini-batch fixed cursor advance", test_cursor_determinism());
 #if (defined(USE_AVX2_SAMPLER) && defined(__AVX2__)) || \

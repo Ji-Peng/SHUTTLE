@@ -82,8 +82,8 @@
  */
 #include "sampler.h"
 
-#include "zeroize.h"
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* (static const) */
+#include "zeroize.h"
 
 #if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__)
 #    include <immintrin.h>
@@ -282,8 +282,8 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
-        p->t[k] = ((uint64_t)load_le32(w) |
-                   ((uint64_t)w[4] << 32) | ((uint64_t)w[5] << 40)) &
+        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
+                   ((uint64_t)w[5] << 40)) &
                   tmask;
     }
     p->cnt_s = p->cnt_t = p->exhausted = 0;
@@ -302,8 +302,8 @@ static void pool_take_mask(uint32_t *idx, uint32_t mask, uint32_t *cnt,
 
 void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
 {
-    const __m512i odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19,
-                                          21, 23, 25, 27, 29, 31);
+    const __m512i odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17,
+                                          19, 21, 23, 25, 27, 29, 31);
     const __m512i words = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
     const __m512i slo = _mm512_castsi256_si512(
         _mm256_loadu_si256((const __m256i *)pool->s_lo));
@@ -315,7 +315,8 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
     int g, i;
     _Static_assert(SAMPLE_Y_POOL_S_WORDS == 8, "low half of one vpermd");
     for (g = 0; g < GAUSS_BATCH / 16; g++) {
-        /* high dwords of candidate words 16g..16g+15, in candidate order */
+        /* high dwords of candidate words 16g..16g+15, in candidate order
+         */
         __m512i qa =
             _mm512_loadu_si512((const __m512i *)(batch + 128 * g));
         __m512i qb =
@@ -407,7 +408,8 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
         uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
-        uint32_t amb = cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t amb =
+            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
         uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_S_WORDS);
         uint32_t v0 =

@@ -107,7 +107,8 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
  * (6 bytes each, low SAMPLE_Y_EXP_POOL_BITS bits used as the low bits of
  * U). */
 #define SAMPLE_Y_CAND_BYTES 8
-#define SAMPLE_Y_BATCH_BYTES (GAUSS_BATCH * SAMPLE_Y_CAND_BYTES) /* 256 */
+/* 256 bytes per mini-batch */
+#define SAMPLE_Y_BATCH_BYTES (GAUSS_BATCH * SAMPLE_Y_CAND_BYTES)
 #define SAMPLE_Y_EXP_FRESH_BITS 23
 #define SAMPLE_Y_EXP_POOL_BITS (64 - SAMPLE_Y_EXP_FRESH_BITS) /* 41 */
 #define SAMPLE_Y_POOL_S_WORDS 8
@@ -116,8 +117,8 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
 #define SAMPLE_Y_POOL_T_WORD_BYTES 6
 #define SAMPLE_Y_POOL_S_BYTES \
     (SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES) /* 64 */
-#define SAMPLE_Y_POOL_BYTES       \
-    (SAMPLE_Y_POOL_S_BYTES +      \
+#define SAMPLE_Y_POOL_BYTES  \
+    (SAMPLE_Y_POOL_S_BYTES + \
      SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES) /* 124 */
 _Static_assert(SAMPLE_Y_EXP_FRESH_BITS + 1 + 8 + 32 == 64,
                "candidate word = fold bit || u_h || y || f");
@@ -257,8 +258,7 @@ static inline uint64_t pool_select_u64(const uint64_t *w, uint32_t words,
     uint64_t r = 0;
     uint32_t k;
     for (k = 0; k < words; k++)
-        r |= w[k] &
-             ct_barrier_u64((uint64_t)0 - ct_is_zero_u32(idx ^ k));
+        r |= w[k] & ct_barrier_u64((uint64_t)0 - ct_is_zero_u32(idx ^ k));
     return r;
 }
 
@@ -301,11 +301,12 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand);
  * for V_j = f_j * 2^64 + (CDT pool word taken by candidate j).  Advances
  * pool->cnt_s / pool->exhausted.  The y / ApproxExp / sign steps live in
  * the caller. */
-void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool);
+void sampler_sigma2(int32_t *x_out, const uint8_t *batch,
+                    gauss_pool *pool);
 
 /* Bernoulli words of one mini-batch: u_out[j] = u_h_j * 2^41 + (Bernoulli
- * pool word taken by candidate j), where candidate j is ambiguous iff u_h_j
- * == p_hat[j] >> 41.  Advances pool->cnt_t / pool->exhausted. */
+ * pool word taken by candidate j); candidate j is ambiguous iff u_h_j ==
+ * p_hat[j] >> 41.  Advances pool->cnt_t / pool->exhausted. */
 void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
                      const uint64_t *p_hat, gauss_pool *pool);
 

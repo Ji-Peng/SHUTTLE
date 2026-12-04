@@ -35,8 +35,8 @@
  * single init     * per draw REPEAT{ BN bytes; j = LE & (2^DN-1) }     *
  *                      UNTIL j <= i. * SampleY (per lane) : nonce 0x08 ||
  * seedY || LE16(t); single init; first squeeze: output-indexed sign bits,
- *                      the lane's 124-byte pool and the first mini-batches;
- *                      later squeezes: one 256-byte mini-batch of 32 LE64
+ *                      the lane's 124-byte pool and the first
+ * mini-batches; later squeezes: one 256-byte mini-batch of 32 LE64
  *                      candidate words (fold | u_h | y | f, sampler.h). *
  */
 #include "polyvec.h"
@@ -558,8 +558,8 @@ int gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
                                               (int32_t)coefcnt);
             uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
             uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
-            int keep = gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn,
-                                      fold);
+            int keep =
+                gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn, fold);
             if (keep && coefcnt < count)
                 dst[coefcnt++] = r;
         }
