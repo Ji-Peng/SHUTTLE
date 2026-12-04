@@ -47,7 +47,9 @@ static inline int enc_put(uint32_t *x, uint8_t *out, size_t *pos,
         out[--(*pos)] = (uint8_t)(*x & 0xff);
         *x >>= 8;
     }
-    uint32_t q = (uint32_t)(((uint64_t)*x * rcp) >> 32) >> rsh;
+    /* floor(floor(x*rcp / 2^32) / 2^rsh) == floor(x*rcp / 2^(32+rsh)):
+     * one 64-bit shift instead of two dependent shifts. */
+    uint32_t q = (uint32_t)(((uint64_t)*x * rcp) >> (32u + rsh));
     *x = *x + bias + q * (PSCALE - freq);
     return 0;
 }
