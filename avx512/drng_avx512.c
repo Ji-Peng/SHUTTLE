@@ -27,6 +27,8 @@ static void store_be32(uint8_t u8[4], uint32_t u32)
 
 static void inc_bn(uint8_t *bn, size_t len)
 {
+    /* The carry runs over every byte: an early exit would make the run
+     * time depend on the secret counter value. */
     unsigned int carry = 1u;
     for (; len != 0; len--) {
         unsigned int sum = (unsigned int)bn[len - 1] + carry;

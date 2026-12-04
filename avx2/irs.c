@@ -126,6 +126,8 @@ _Static_assert(IRS_BLOCK_BYTES == 18, "SamplerU block is 18 bytes");
 /* Constant-time big-endian byte-array increment, matching sm3xof.c. */
 static void irs_inc_bn(unsigned char *bn, size_t len)
 {
+    /* The carry runs over every byte: an early exit would make the run
+     * time depend on the secret counter value. */
     unsigned int carry = 1u;
     for (; len != 0; len--) {
         unsigned int s = (unsigned int)bn[len - 1] + carry;

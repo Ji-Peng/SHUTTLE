@@ -183,6 +183,8 @@ static void sm3_oneshot(uint8_t out[SM3XOF_OUTLEN], const uint8_t *in,
 /* Constant-time big-endian increment modulo 2^(8*len). */
 static void sm3xof_inc_bn(uint8_t *bn, size_t len)
 {
+    /* The carry runs over every byte: an early exit would make the run
+     * time depend on the secret counter value. */
     unsigned int carry = 1u;
     for (; len != 0; len--) {
         unsigned int sum = (unsigned int)bn[len - 1] + carry;
