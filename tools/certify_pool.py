@@ -207,6 +207,8 @@ def main():
                        "%.3f, E[compressions] %.2f%s"
                        % (k, first, extra, cost, "  <- min" if k == k0
                           else ""))
+        out.append("  P[J <= K0] = %.4f, P[J < K0] = %.4f"
+                   % (1 - pj[k0], max(0.0, 1 - pj[k0 - 1])))
         out.append("  SAMPLE_Y_FIRST_BATCHES: derived %d, polyvec.h %d %s"
                    % (k0, have, "OK" if k0 == have else "MISMATCH"))
         if k0 != have:

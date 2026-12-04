@@ -162,7 +162,7 @@ int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
  * SAMPLE_Y_FIRST_BATCHES minimizes the expected number of SM3 compressions
  * per lane (a Generate of L bytes costs ceil(L/32) + 2): it suffices with
  * probability 0.76 / 0.95 / 0.99, and a lane needs fewer batches with
- * probability 0 / 0 / 0.002 (tools/certify_pool.py, log in
+ * probability 0 / 0 / 0.015 (tools/certify_pool.py, log in
  * tools/log/pool_certify.txt).
  *
  *   ExpandS (tag 0x03): one noise mini-batch, NOISE_MINIBATCH_RAND_BYTES.
