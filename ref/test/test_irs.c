@@ -95,11 +95,12 @@ static void fill_seed(uint8_t *p, size_t len, uint8_t salt)
 
 /* Open the IRS ctx the way Sign will: fresh ctx, absorb 0x09||seed_y.
  * This is the canonical IRS stream init. */
-static void irs_ctx_init(xof_ctx *ctx, const uint8_t seed_y[SEEDBYTES])
+static void irs_ctx_init(xof_ctx *ctx,
+                         const uint8_t seed_y[SECRETSEEDBYTES])
 {
-    uint8_t in[1 + SEEDBYTES];
+    uint8_t in[1 + SECRETSEEDBYTES];
     in[0] = DS_IRS;
-    memcpy(in + 1, seed_y, SEEDBYTES);
+    memcpy(in + 1, seed_y, SECRETSEEDBYTES);
     xof256_init(ctx, in, sizeof(in));
 }
 
@@ -201,9 +202,9 @@ static int test_sampleru_extraction(void)
     /* Drive sampler_u over a deterministic ctx; recompute (a,m) from the
      * SAME bytes via a parallel ctx and compare ell to the oracle. */
     {
-        uint8_t seed_y[SEEDBYTES];
+        uint8_t seed_y[SECRETSEEDBYTES];
         xof_ctx ctx, ctx2;
-        fill_seed(seed_y, SEEDBYTES, 0x09);
+        fill_seed(seed_y, SECRETSEEDBYTES, 0x09);
         irs_ctx_init(&ctx, seed_y);
         irs_ctx_init(&ctx2, seed_y);
         for (trial = 0; trial < 4000u; ++trial) {
@@ -261,13 +262,13 @@ static int test_sampleru_extraction(void)
 static int test_sampleru_uniform(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
     xof_ctx ctx;
     unsigned long counts[16];
     unsigned long total = 0, i;
     const unsigned long NDRAW = 200000;
     memset(counts, 0, sizeof counts);
-    fill_seed(seed_y, SEEDBYTES, 0x55);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x55);
     irs_ctx_init(&ctx, seed_y);
     for (i = 0; i < NDRAW; ++i) {
         sampler_u_res r = sampler_u(&ctx);
@@ -301,10 +302,10 @@ static int test_sampleru_uniform(void)
 static int test_sampleru_x2(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
     xof_ctx ctx_s, ctx_b;
     unsigned i;
-    fill_seed(seed_y, SEEDBYTES, 0x77);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x77);
     irs_ctx_init(&ctx_s, seed_y);
     irs_ctx_init(&ctx_b, seed_y);
     for (i = 0; i < 1000u; ++i) {
@@ -335,7 +336,7 @@ static int test_sampleru_x2(void)
 static int test_restore_constant(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
     xof_ctx ctx;
     unsigned i;
     long double max_ulp_err = 0.0L;
@@ -362,7 +363,7 @@ static int test_restore_constant(void)
      * ULP.  We compute the true Q44 value in long double and the per-term
      * rounding bound, and assert |u - true| <= 2 (Q44 ULPs).  This is the
      * exact "u == round(2 r^2 ln2 * ell)" check. */
-    fill_seed(seed_y, SEEDBYTES, 0x33);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x33);
     irs_ctx_init(&ctx, seed_y);
     for (i = 0; i < 3000u; ++i) {
         sampler_u_res r = sampler_u(&ctx);
@@ -560,12 +561,12 @@ static int polyvec_eq(const poly a[KVEC], const poly b[KVEC])
 static int test_reject_sample(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
     poly sk[KVEC], y[KVEC], c;
     poly z1[KVEC], z2[KVEC], zref[KVEC];
     xof_ctx ctx;
 
-    fill_seed(seed_y, SEEDBYTES, 0x21);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x21);
     build_sk_tilde(sk, 0x05);
     build_y(y, 0x06);
     build_c(&c, 1234u);
@@ -699,12 +700,12 @@ static int test_reject_sample(void)
 static int test_ascending_j(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
     poly sk[KVEC], y[KVEC], c1, c2;
     poly z1[KVEC], z2[KVEC];
     xof_ctx ctx;
     unsigned k;
-    fill_seed(seed_y, SEEDBYTES, 0x2A);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x2A);
     build_sk_tilde(sk, 0x0A);
     build_y(y, 0x0B);
     build_c(&c1, 999u);
@@ -832,15 +833,15 @@ static int test_interval_logic(void)
 static int test_fresh_ctx(void)
 {
     int fail = 0;
-    uint8_t seed_y[SEEDBYTES];
-    uint8_t in9[1 + SEEDBYTES], in8[1 + SEEDBYTES];
+    uint8_t seed_y[SECRETSEEDBYTES];
+    uint8_t in9[1 + SECRETSEEDBYTES], in8[1 + SECRETSEEDBYTES];
     xof_ctx c9, c8;
     uint8_t out9[32], out8[32];
-    fill_seed(seed_y, SEEDBYTES, 0x66);
+    fill_seed(seed_y, SECRETSEEDBYTES, 0x66);
     in9[0] = DS_IRS;
     in8[0] = DS_SAMPLE_Y;
-    memcpy(in9 + 1, seed_y, SEEDBYTES);
-    memcpy(in8 + 1, seed_y, SEEDBYTES);
+    memcpy(in9 + 1, seed_y, SECRETSEEDBYTES);
+    memcpy(in8 + 1, seed_y, SECRETSEEDBYTES);
     xof256_init(&c9, in9, sizeof in9);
     xof256_init(&c8, in8, sizeof in8);
     xof256_squeeze(&c9, out9, sizeof out9);

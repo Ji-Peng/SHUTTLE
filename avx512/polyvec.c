@@ -185,15 +185,15 @@ static uint32_t get_le_masked(const uint8_t *p, unsigned nbytes,
  *  ExpandSeeds (DS 0x00, xof256, single one-shot)                       *
  * ===================================================================== */
 void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
-                  const uint8_t xi[SEEDBYTES], uint32_t kappa)
+                  const uint8_t xi[SECRETSEEDBYTES], uint32_t kappa)
 {
     /* absorb 0x00 || xi || IntToBytes(EM,2) || IntToBytes(kappa,4) */
-    uint8_t in[1 + SEEDBYTES + 2 + 4];
+    uint8_t in[1 + SECRETSEEDBYTES + 2 + 4];
     xof_ctx ctx;
     in[0] = DS_EXPAND_SEEDS;
-    memcpy(in + 1, xi, SEEDBYTES);
-    put_le16(in + 1 + SEEDBYTES, (uint16_t)EM);
-    put_le32(in + 1 + SEEDBYTES + 2, kappa);
+    memcpy(in + 1, xi, SECRETSEEDBYTES);
+    put_le16(in + 1 + SECRETSEEDBYTES, (uint16_t)EM);
+    put_le32(in + 1 + SECRETSEEDBYTES + 2, kappa);
     xof256_init(&ctx, in, sizeof(in));
     xof256_squeeze(&ctx, T, EXPAND_SEEDS_BYTES);
 }
@@ -201,7 +201,7 @@ void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
 /* ===================================================================== *
  *  ExpandSigningSeeds (DS 0x01, xof256, single one-shot, Sign-only)     *
  * ===================================================================== */
-void expand_signing_seeds(uint8_t seedY[SEEDBYTES],
+void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
                           const uint8_t K[CHALLENGESEEDBYTES],
                           const uint8_t rnd[RNDBYTES],
                           const uint8_t mu[CHALLENGESEEDBYTES],
@@ -221,7 +221,7 @@ void expand_signing_seeds(uint8_t seedY[SEEDBYTES],
     put_le32(in + off, kappa);
     off += 4;
     xof256_init(&ctx, in, off);
-    xof256_squeeze(&ctx, seedY, SEEDBYTES);
+    xof256_squeeze(&ctx, seedY, SECRETSEEDBYTES);
 }
 
 /* ===================================================================== *
@@ -520,7 +520,7 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
 static size_t gs_build_nonce(const gauss_stream *gs, uint8_t *nonce)
 {
     size_t seedlen =
-        (gs->tag == DS_SAMPLE_Y) ? SEEDBYTES : CHALLENGESEEDBYTES;
+        (gs->tag == DS_SAMPLE_Y) ? SECRETSEEDBYTES : CHALLENGESEEDBYTES;
     nonce[0] = gs->tag;
     memcpy(nonce + 1, gs->seed, seedlen);
     put_le16(nonce + 1 + seedlen, gs->lane);
@@ -639,7 +639,8 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
     const size_t first = gauss_block_bytes(tag, 0);
     const size_t refill = gauss_block_bytes(tag, 1);
     const size_t lane_bytes = first + (K > 1 ? (K - 1) * refill : 0);
-    size_t seedlen = (tag == DS_SAMPLE_Y) ? SEEDBYTES : CHALLENGESEEDBYTES;
+    size_t seedlen =
+        (tag == DS_SAMPLE_Y) ? SECRETSEEDBYTES : CHALLENGESEEDBYTES;
     size_t nlen = 1 + seedlen + 2;
     uint8_t nonces[XOF_STREAMS][1 + CHALLENGESEEDBYTES + 2];
     xof_ctx_avx512 nctx[XOF_STREAMS / XOF_LANES_AVX512];
@@ -1019,7 +1020,7 @@ void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
     }
 }
 
-void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
+void sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
 {
     int32_t *ybar = y[0].coeffs; /* KVEC*n contiguous */
     const size_t ntot = (size_t)KVEC * N;

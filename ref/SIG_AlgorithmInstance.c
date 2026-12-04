@@ -68,7 +68,7 @@ software is used for any other purposes.
  * the DRBG-drawn randomness (the plain crypto_sign_keypair / _signature
  * use a zeroed seed and are only for the standalone NIST path). */
 int crypto_sign_keypair_xi(unsigned char *pk, unsigned char *sk,
-                           const unsigned char xi[SEEDBYTES]);
+                           const unsigned char xi[SECRETSEEDBYTES]);
 int crypto_sign_signature_rnd(unsigned char *sig, size_t *siglen,
                               const unsigned char *m, size_t mlen,
                               const unsigned char *sk,
@@ -106,11 +106,11 @@ unsigned long long sig_get_sn_len_bytes()
 int sig_keygen(unsigned char *pk, unsigned long long *pk_len_bytes,
                unsigned char *sk, unsigned long long *sk_len_bytes)
 {
-    unsigned char xi[SEEDBYTES];
+    unsigned char xi[SECRETSEEDBYTES];
     int rc;
-    /* Draw xi (lambda bits = SEEDBYTES bytes) from the seeded DRBG. */
+    /* Draw xi (2*lambda bits = SECRETSEEDBYTES bytes) from the DRBG. */
     if (get_random_number(&drng_algorithm, xi,
-                          (unsigned long long)SEEDBYTES * 8) != 0)
+                          (unsigned long long)SECRETSEEDBYTES * 8) != 0)
         return -10;
     rc = crypto_sign_keypair_xi(pk, sk, xi);
     if (rc != 0)

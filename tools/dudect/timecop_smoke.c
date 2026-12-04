@@ -28,7 +28,8 @@
 #include "api.h"
 #include "params.h"
 
-int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk, const uint8_t xi[SEEDBYTES]);
+int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
+                           const uint8_t xi[SECRETSEEDBYTES]);
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
                               size_t mlen, const uint8_t *sk,
                               const uint8_t rnd[SEEDBYTES]);
@@ -54,7 +55,7 @@ int main(void)
 #else
     uint8_t sig[CRYPTO_BYTES];
 #endif
-    uint8_t xi[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES];
     uint8_t rnd[SEEDBYTES];
     uint8_t msg[33];
     size_t siglen = 0;

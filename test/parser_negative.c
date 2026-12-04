@@ -29,7 +29,8 @@
 #include "params.h"
 #include "rans.h"
 
-int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk, const uint8_t xi[SEEDBYTES]);
+int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
+                           const uint8_t xi[SECRETSEEDBYTES]);
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
                               size_t mlen, const uint8_t *sk,
                               const uint8_t rnd[SEEDBYTES]);
@@ -63,7 +64,7 @@ int main(void)
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(CRYPTO_BYTES);
     uint8_t *mut = malloc(CRYPTO_BYTES + 16);
-    uint8_t xi[SEEDBYTES], rnd[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES], rnd[SEEDBYTES];
     uint8_t msg[40];
     size_t sl = 0;
     if (!pk || !sk || !sig || !mut) {

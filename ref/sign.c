@@ -220,7 +220,7 @@ uint32_t shuttle_last_sign_attempts = 0;
  * window retry is a public-data branch.
  */
 static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
-                          const uint8_t xi[SEEDBYTES])
+                          const uint8_t xi[SECRETSEEDBYTES])
 {
     uint32_t kappa = 0;
     int iter;
@@ -333,7 +333,7 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
 /* Exposed xi-driven KeyGen so the NGCC adapter and the test harness can
  * inject the DRNG-drawn / KAT-fixed seed.  Mangled via namespace.h. */
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
-                           const uint8_t xi[SEEDBYTES])
+                           const uint8_t xi[SECRETSEEDBYTES])
 {
     return keygen_from_xi(pk, sk, xi);
 }
@@ -344,7 +344,7 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
      * injected by the NGCC adapter / test harness through _xi.  (The NGCC
      * harness owns the DRNG; the standalone NIST entry is used by tests
      * that drive xi explicitly via crypto_sign_keypair_xi.) */
-    uint8_t xi[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES];
     memset(xi, 0, sizeof xi);
     return keygen_from_xi(pk, sk, xi);
 }
@@ -434,7 +434,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
     kappa = 0; /* Step 6 */
     for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
-        uint8_t seedY[SEEDBYTES];
+        uint8_t seedY[SECRETSEEDBYTES];
         poly y[KVEC];
         poly yp[KVEC];
         poly comY[EM];
@@ -451,7 +451,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         poly wh_chk[EM];
         uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
         xof_ctx irs_ctx;
-        uint8_t irs_seed[1 + SEEDBYTES];
+        uint8_t irs_seed[1 + SECRETSEEDBYTES];
 
         /* Step a: seed_y = ExpandSigningSeeds(K||rnd||mu||I2B(kappa,4))
          * (0x01).  Uses the CURRENT kappa. */
@@ -519,8 +519,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         {
             PROF_START(t_irs);
             irs_seed[0] = DS_IRS;
-            memcpy(irs_seed + 1, seedY, SEEDBYTES);
-            xof256_init(&irs_ctx, irs_seed, 1 + SEEDBYTES);
+            memcpy(irs_seed + 1, seedY, SECRETSEEDBYTES);
+            xof256_init(&irs_ctx, irs_seed, 1 + SECRETSEEDBYTES);
 
             /* NOTE: passes y (uncompressed), NOT y'. */
             reject_sample(&irs_ctx, z_tilde, y, &c, sk_tilde);

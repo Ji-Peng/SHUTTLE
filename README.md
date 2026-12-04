@@ -133,9 +133,9 @@ The two backends are distinct primitives and therefore define two distinct KAT s
 
 | Level | Default (SM3) backend | SHAKE backend |
 | --- | --- | --- |
-| SHUTTLE-128 | 5525731303976652954 | 11439871523140599355 |
-| SHUTTLE-256 | 4684222326669620474 | 8372293911548186006 |
-| SHUTTLE-512 | 8059965594724964533 | 12332646238986233852 |
+| SHUTTLE-128 | 6258197498829781915 | 2607093353052859297 |
+| SHUTTLE-256 | 11991019155782000870 | 13989582351619598660 |
+| SHUTTLE-512 | 7361983365481547157 | 16195005255606960816 |
 
 These are the production (entropy-coded signature path) hashes, verified to reproduce across the reference, AVX2, and AVX-512 backends for both symmetric backends. **Keep this table in sync with the `KAT_<level>_<MODE>` pins in `ref/Makefile` (also mirrored in `avx2/Makefile` and `avx512/Makefile`): the pins are authoritative, and every output-changing commit must re-record both.**
 
