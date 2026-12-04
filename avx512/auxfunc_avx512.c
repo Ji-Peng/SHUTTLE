@@ -37,6 +37,7 @@ software is used for any other purposes.
 #include <string.h>
 
 #include "sm3_const.h"
+#include "zeroize.h"
 
 /* off/n below are 64-bit but funnel through size_t; pin the x86-64
  * assumption. */
@@ -124,6 +125,77 @@ static inline void transpose16x16(__m512i v[16])
 }
 
 /* ------------------------------------------------------------------ */
+/* 16-way compression of one block, fully unrolled.                   */
+/* ------------------------------------------------------------------ */
+/* One round on rotating register names: the textbook moves D <- C,
+ * C <- B <<< 9, B <- A, A <- TT1 (and likewise for E..H) become a renaming
+ * by the caller, so only B, D, F, H are written. */
+#define R16(A, B, C, D, E, F, G, H, FF, GG, j, wj, wj4)              \
+    do {                                                             \
+        __m512i a12_ = ROL16(A, 12);                                 \
+        __m512i ss1_ = ROL16(                                        \
+            A16(a12_, A16(E, _mm512_set1_epi32((int)SM3_T[j]))), 7); \
+        __m512i ss2_ = X16(ss1_, a12_);                              \
+        __m512i tt1_ =                                               \
+            A16(A16(A16(FF(A, B, C), D), X16((wj), (wj4))), ss2_);   \
+        __m512i tt2_ = A16(A16(A16(GG(E, F, G), H), (wj)), ss1_);    \
+        B = ROL16(B, 9);                                             \
+        F = ROL16(F, 19);                                            \
+        D = tt1_;                                                    \
+        H = P0_16(tt2_);                                             \
+    } while (0)
+
+/* Message expansion on a 16-word ring: w[i mod 16] <- W_i for i >= 16. */
+#define EXP16(i)                                                \
+    (w[(i)&15] =                                                \
+         XOR3_16(P1_16(XOR3_16(w[(i)&15], w[((i) + 7) & 15],    \
+                               ROL16(w[((i) + 13) & 15], 15))), \
+                 ROL16(w[((i) + 3) & 15], 7), w[((i) + 10) & 15]))
+#define WJ4_16(j) (((j) + 4 < 16) ? w[((j) + 4) & 15] : EXP16((j) + 4))
+#define R16x4(FF, GG, j)                                            \
+    R16(a, b, c, d, e, f, g, h, FF, GG, (j), w[(j)&15], WJ4_16(j)); \
+    R16(d, a, b, c, h, e, f, g, FF, GG, (j) + 1, w[((j) + 1) & 15], \
+        WJ4_16((j) + 1));                                           \
+    R16(c, d, a, b, g, h, e, f, FF, GG, (j) + 2, w[((j) + 2) & 15], \
+        WJ4_16((j) + 2));                                           \
+    R16(b, c, d, a, f, g, h, e, FF, GG, (j) + 3, w[((j) + 3) & 15], \
+        WJ4_16((j) + 3))
+
+/* state <- CF(state, block) for 16 lanes; w[j] holds message word j of
+ * every lane and is overwritten by the expansion. */
+static inline void sm3_avx512_block16(__m512i state[8], __m512i w[16])
+{
+    __m512i a = state[0], b = state[1], c = state[2], d = state[3];
+    __m512i e = state[4], f = state[5], g = state[6], h = state[7];
+
+    R16x4(FF1_16, GG1_16, 0);
+    R16x4(FF1_16, GG1_16, 4);
+    R16x4(FF1_16, GG1_16, 8);
+    R16x4(FF1_16, GG1_16, 12);
+    R16x4(FF2_16, GG2_16, 16);
+    R16x4(FF2_16, GG2_16, 20);
+    R16x4(FF2_16, GG2_16, 24);
+    R16x4(FF2_16, GG2_16, 28);
+    R16x4(FF2_16, GG2_16, 32);
+    R16x4(FF2_16, GG2_16, 36);
+    R16x4(FF2_16, GG2_16, 40);
+    R16x4(FF2_16, GG2_16, 44);
+    R16x4(FF2_16, GG2_16, 48);
+    R16x4(FF2_16, GG2_16, 52);
+    R16x4(FF2_16, GG2_16, 56);
+    R16x4(FF2_16, GG2_16, 60);
+
+    state[0] = X16(state[0], a);
+    state[1] = X16(state[1], b);
+    state[2] = X16(state[2], c);
+    state[3] = X16(state[3], d);
+    state[4] = X16(state[4], e);
+    state[5] = X16(state[5], f);
+    state[6] = X16(state[6], g);
+    state[7] = X16(state[7], h);
+}
+
+/* ------------------------------------------------------------------ */
 /* 16-way compression: absorb `nblk` 64-byte blocks of 16 messages.   */
 /* ------------------------------------------------------------------ */
 static void sm3_avx512_compress16(__m512i state[8],
@@ -134,7 +206,7 @@ static void sm3_avx512_compress16(__m512i state[8],
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 
     for (size_t b = 0; b < nblk; b++) {
-        __m512i W[68];
+        __m512i W[16];
         for (int k = 0; k < 16; k++)
             W[k] = _mm512_loadu_si512(
                 (const void *)(lane[k] + (size_t)b * 64));
@@ -142,59 +214,7 @@ static void sm3_avx512_compress16(__m512i state[8],
             W); /* W[j] = word j (little-endian bytes) across lanes */
         for (int j = 0; j < 16; j++)
             W[j] = _mm512_shuffle_epi8(W[j], bswap);
-
-        for (int i = 16; i < 68; i++) {
-            __m512i tmp =
-                XOR3_16(W[i - 16], W[i - 9], ROL16(W[i - 3], 15));
-            W[i] = XOR3_16(P1_16(tmp), ROL16(W[i - 13], 7), W[i - 6]);
-        }
-
-        __m512i A = state[0], B = state[1], C = state[2], D = state[3];
-        __m512i E = state[4], F = state[5], G = state[6], H = state[7];
-
-        for (int i = 0; i < 16; i++) {
-            __m512i kt = _mm512_set1_epi32((int)SM3_T[i]);
-            __m512i rotA12 = ROL16(A, 12);
-            __m512i SS1 = ROL16(A16(A16(rotA12, E), kt), 7);
-            __m512i SS2 = X16(SS1, rotA12);
-            __m512i Wp = X16(W[i], W[i + 4]);
-            __m512i TT1 = A16(A16(A16(FF1_16(A, B, C), D), SS2), Wp);
-            __m512i TT2 = A16(A16(A16(GG1_16(E, F, G), H), SS1), W[i]);
-            D = C;
-            C = ROL16(B, 9);
-            B = A;
-            A = TT1;
-            H = G;
-            G = ROL16(F, 19);
-            F = E;
-            E = P0_16(TT2);
-        }
-        for (int i = 16; i < 64; i++) {
-            __m512i kt = _mm512_set1_epi32((int)SM3_T[i]);
-            __m512i rotA12 = ROL16(A, 12);
-            __m512i SS1 = ROL16(A16(A16(rotA12, E), kt), 7);
-            __m512i SS2 = X16(SS1, rotA12);
-            __m512i Wp = X16(W[i], W[i + 4]);
-            __m512i TT1 = A16(A16(A16(FF2_16(A, B, C), D), SS2), Wp);
-            __m512i TT2 = A16(A16(A16(GG2_16(E, F, G), H), SS1), W[i]);
-            D = C;
-            C = ROL16(B, 9);
-            B = A;
-            A = TT1;
-            H = G;
-            G = ROL16(F, 19);
-            F = E;
-            E = P0_16(TT2);
-        }
-
-        state[0] = X16(state[0], A);
-        state[1] = X16(state[1], B);
-        state[2] = X16(state[2], C);
-        state[3] = X16(state[3], D);
-        state[4] = X16(state[4], E);
-        state[5] = X16(state[5], F);
-        state[6] = X16(state[6], G);
-        state[7] = X16(state[7], H);
+        sm3_avx512_block16(state, W);
     }
 }
 
@@ -378,6 +398,75 @@ int sm3hash_avx512(const unsigned char *const msg[16],
     for (int k = 0; k < 16; k++)
         memcpy(digest[k], dg[k], 32);
     return XOF_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public: 16-way Hash_DRBG output blocks.                            */
+/* ------------------------------------------------------------------ */
+/* Each output block SM3(V + i) is a one-block message: the 55 bytes of
+ * V + i, the 0x80 pad byte, four zero bytes and the 32-bit length 440.
+ * In big-endian words, word 13 is (V bytes 52..54) << 8 | 0x80, words
+ * 0..12 are V bytes 0..51, word 14 is 0 and word 15 is 440. The words are
+ * transposed once; V + 1 is then a lane-wise carry chain from word 13
+ * (in steps of 2^8) up to word 0, with the carry out of word 0 dropped
+ * (arithmetic mod 2^440). Branch-free in the values of V. */
+void sm3_ctr_blocks_avx512(const unsigned char *const v[16],
+                           unsigned char *const out[16], size_t out_len)
+{
+    const __m512i bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i step = _mm512_set1_epi32(0x100);
+    unsigned char blk[16][64];
+    unsigned char dg[16][32];
+    __m512i m[16], w[16], st[8];
+    size_t off = 0;
+    int j, k;
+
+    for (k = 0; k < 16; k++) {
+        memcpy(blk[k], v[k], 55);
+        memset(blk[k] + 55, 0, 9);
+        blk[k][55] = 0x80;
+        blk[k][62] = 0x01;
+        blk[k][63] = 0xB8;
+        m[k] = _mm512_loadu_si512((const void *)blk[k]);
+    }
+    transpose16x16(m);
+    for (j = 0; j < 16; j++)
+        m[j] = _mm512_shuffle_epi8(m[j], bswap);
+
+    while (off < out_len) {
+        size_t take = out_len - off;
+        __mmask16 carry;
+
+        if (take > 32)
+            take = 32;
+        for (j = 0; j < 8; j++)
+            st[j] = _mm512_set1_epi32((int)SM3_IV[j]);
+        for (j = 0; j < 16; j++)
+            w[j] = m[j];
+        sm3_avx512_block16(st, w);
+        sm3_avx512_store_digests(st, dg);
+        for (k = 0; k < 16; k++)
+            memcpy(out[k] + off, dg[k], take);
+        off += take;
+
+        /* m <- encoding of V + 1. */
+        w[13] = _mm512_add_epi32(m[13], step);
+        carry = _mm512_cmplt_epu32_mask(w[13], m[13]);
+        m[13] = w[13];
+        for (j = 12; j >= 0; j--) {
+            m[j] = _mm512_mask_add_epi32(m[j], carry, m[j], one);
+            carry = _mm512_mask_cmpeq_epi32_mask(carry, m[j], zero);
+        }
+    }
+
+    shuttle_zeroize(blk, sizeof(blk));
+    shuttle_zeroize(dg, sizeof(dg));
+    shuttle_zeroize(m, sizeof(m));
+    shuttle_zeroize(w, sizeof(w));
+    shuttle_zeroize(st, sizeof(st));
 }
 
 /* ------------------------------------------------------------------ */
