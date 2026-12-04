@@ -296,8 +296,10 @@ static void pool_take_mask(uint32_t *idx, uint32_t mask, uint32_t *cnt,
                            uint32_t *exhausted, uint32_t words)
 {
     int j;
-    for (j = 0; j < GAUSS_BATCH; j++)
-        idx[j] = pool_take(cnt, exhausted, (mask >> j) & 1u, words);
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t amb = (mask >> j) & 1u; /* ct: no branch */
+        idx[j] = pool_take(cnt, exhausted, amb, words);
+    }
 }
 
 void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)

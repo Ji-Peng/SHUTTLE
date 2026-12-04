@@ -237,7 +237,7 @@ static inline uint32_t pool_take(uint32_t *cnt, uint32_t *exhausted,
 {
     uint32_t idx = *cnt;
     *exhausted |= amb & (1u ^ ct_lt_u32(idx, words)); /* ct: no branch */
-    *cnt = idx + amb;
+    *cnt = idx + amb;                                 /* ct: no branch */
     return idx;
 }
 

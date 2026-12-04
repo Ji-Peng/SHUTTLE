@@ -100,6 +100,7 @@ SH_SRCS = \
 'test_approx=approx_exp.c approx_log.c' \
 "test_samplers=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_shortfall=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_ydist=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_irs=irs.c sampler_u.c approx_exp.c approx_log.c reduce.c $(XOF_SRCS) $(IRS_NWAY_SRC)" \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
@@ -128,7 +129,7 @@ KAT_256_SHA3 = 12633886135405776852
 KAT_512_SHA3 = 9999635194028989248
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 
-.PHONY: all check check-kat check-refill check-consts sm3-test \
+.PHONY: all check check-kat check-ydist check-refill check-consts sm3-test \
         speed speed_txt profile profile_txt clean
 
 all:
@@ -165,6 +166,15 @@ check: all
 	    $(BINDIR)/$${want}_$${m} || exit 1; \
 	  done; \
 	done
+
+# SampleY distribution gate (pool format) on this backend's kernels and N-way
+# XOF: 10^8 samples per mode against the exact emitted law (the same test as
+# ref; identical seeds, so the printed statistics equal ref's).  Tens of
+# seconds per mode, so not part of `check`.
+check-ydist:
+	@$(MAKE) --no-print-directory check TESTS=test_ydist MODE=$(MODE) \
+	  MODES="$(MODES)" BINDIR=$(BINDIR)
+	@echo "check-ydist: SampleY matches the exact emitted law ($(MODELABEL),avx512)"
 
 # Assert the recorded per-mode KAT hashes (ref == avx2 == avx512).
 check-kat:
