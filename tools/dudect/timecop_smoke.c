@@ -16,6 +16,8 @@
  * UNDEFINED, keep the seedA + b body DEFINED, and mark the signing randomness
  * `rnd` (NGCC: drawn from the SM3 Hash-DRBG; here injected via _rnd) SECRET.
  * Taint propagates through normal signing data flow into the samplers / IRS.
+ * The keygen seed xi is also marked secret, so KeyGen (ExpandS, the NTT on s,
+ * the key-dependent products) is covered as well; pk is declassified after.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -66,10 +68,16 @@ int main(void)
     for (size_t i = 0; i < sizeof msg; i++)
         msg[i] = (uint8_t)(0xa0u + i);
 
+    /* KeyGen runs on the secret seed xi; the public key is declassified
+     * afterwards. */
+    if (RUNNING_ON_VALGRIND)
+        VALGRIND_MAKE_MEM_UNDEFINED(xi, sizeof xi);
     if (crypto_sign_keypair_xi(pk, sk, xi) != 0) {
         puts("FAIL timecop_smoke keypair");
         return 1;
     }
+    if (RUNNING_ON_VALGRIND)
+        VALGRIND_MAKE_MEM_DEFINED(pk, sizeof pk);
 
     /* Mark the secret key region and the signing randomness as secret. */
     mark_secret_sk(sk);
