@@ -61,12 +61,99 @@ uint64_t bytes_to_integer(const uint8_t *in, unsigned len)
     return x;
 }
 
-/* poly_to_bytes / bytes_to_poly: the LSB-first d-bit packer with a
- * bit-accumulator whose byte schedule depends only on the loop index (the
- * standard bitpack/bitunpack idiom).  For every SHUTTLE field N*d is a
- * multiple of 8 (asserted in params.h), so the flush emits exactly N*d/8
- * full bytes with no padding bits -- but the generic zero-pad flush is
- * implemented so the code is correct for any future d. */
+/* poly_to_bytes / bytes_to_poly: the LSB-first d-bit packer.  For every
+ * SHUTTLE field N*d is a multiple of 8 (asserted in params.h) and N is a
+ * multiple of 8, so the coefficients split into groups of 8 that occupy
+ * exactly d bytes each.  For d <= 16 a group is assembled in two 64-bit
+ * words (bits [0,64) and [64,8d)); coefficient j of a group sits at bit
+ * p = j*d.  The byte schedule depends only on (j, d), never on the
+ * coefficient values.  (Shift counts are reduced mod 64 only so that the
+ * branches not taken for a given p stay well-defined.)  The hot widths are
+ * dispatched with a constant d so the group code compiles to straight-line
+ * shifts; other widths (and
+ * d > 16) use the generic bit accumulator. */
+#define PACK_GROUP_STEP(j, D)                            \
+    do {                                                 \
+        const unsigned p_ = (unsigned)(j) * (D);         \
+        uint64_t v_ = (uint64_t)((uint32_t)c[j] & mask); \
+        if (p_ < 64u) {                                  \
+            lo |= v_ << p_;                              \
+            if (p_ + (D) > 64u)                          \
+                hi |= v_ >> ((64u - p_) & 63u);          \
+        } else {                                         \
+            hi |= v_ << ((p_ - 64u) & 63u);              \
+        }                                                \
+    } while (0)
+
+static inline void pack_group8(uint8_t *out, const int32_t *c, unsigned d)
+{
+    const uint32_t mask = ((uint32_t)1u << d) - 1u;
+    uint64_t lo = 0, hi = 0;
+    unsigned j;
+
+    PACK_GROUP_STEP(0, d);
+    PACK_GROUP_STEP(1, d);
+    PACK_GROUP_STEP(2, d);
+    PACK_GROUP_STEP(3, d);
+    PACK_GROUP_STEP(4, d);
+    PACK_GROUP_STEP(5, d);
+    PACK_GROUP_STEP(6, d);
+    PACK_GROUP_STEP(7, d);
+    for (j = 0; j < d && j < 8u; j++)
+        out[j] = (uint8_t)(lo >> (8u * j));
+    for (j = 8; j < d; j++)
+        out[j] = (uint8_t)(hi >> (8u * (j - 8u)));
+}
+
+#define UNPACK_GROUP_STEP(j, D)                  \
+    do {                                         \
+        const unsigned p_ = (unsigned)(j) * (D); \
+        uint64_t v_;                             \
+        if (p_ < 64u) {                          \
+            v_ = lo >> p_;                       \
+            if (p_ + (D) > 64u)                  \
+                v_ |= hi << ((64u - p_) & 63u);  \
+        } else {                                 \
+            v_ = hi >> ((p_ - 64u) & 63u);       \
+        }                                        \
+        c[j] = (int32_t)((uint32_t)v_ & mask);   \
+    } while (0)
+
+static inline void unpack_group8(int32_t *c, const uint8_t *in, unsigned d)
+{
+    const uint32_t mask = ((uint32_t)1u << d) - 1u;
+    uint64_t lo = 0, hi = 0;
+    unsigned j;
+
+    for (j = 0; j < d && j < 8u; j++)
+        lo |= (uint64_t)in[j] << (8u * j);
+    for (j = 8; j < d; j++)
+        hi |= (uint64_t)in[j] << (8u * (j - 8u));
+    UNPACK_GROUP_STEP(0, d);
+    UNPACK_GROUP_STEP(1, d);
+    UNPACK_GROUP_STEP(2, d);
+    UNPACK_GROUP_STEP(3, d);
+    UNPACK_GROUP_STEP(4, d);
+    UNPACK_GROUP_STEP(5, d);
+    UNPACK_GROUP_STEP(6, d);
+    UNPACK_GROUP_STEP(7, d);
+}
+
+_Static_assert(N % 8 == 0, "groups of 8 coefficients");
+
+#define PACK_GROUPS_IF(D)                                          \
+    if (d == (D)) {                                                \
+        for (i = 0; i < N; i += 8u)                                \
+            pack_group8(out + (i / 8u) * (D), &w->coeffs[i], (D)); \
+        return;                                                    \
+    }
+#define UNPACK_GROUPS_IF(D)                                         \
+    if (d == (D)) {                                                 \
+        for (i = 0; i < N; i += 8u)                                 \
+            unpack_group8(&w->coeffs[i], in + (i / 8u) * (D), (D)); \
+        return;                                                     \
+    }
+
 void poly_to_bytes(uint8_t *out, const poly *w, unsigned d)
 {
     const uint32_t mask =
@@ -75,6 +162,15 @@ void poly_to_bytes(uint8_t *out, const poly *w, unsigned d)
     unsigned accbits = 0; /* valid bits currently in acc      */
     unsigned outpos = 0;
     unsigned i;
+
+    PACK_GROUPS_IF(1u)
+    PACK_GROUPS_IF(DH_BITS)
+    PACK_GROUPS_IF(DB_BITS)
+    if (d >= 1u && d <= 16u) {
+        for (i = 0; i < N; i += 8u)
+            pack_group8(out + (i / 8u) * d, &w->coeffs[i], d);
+        return;
+    }
     for (i = 0; i < N; ++i) {
         acc |= ((uint32_t)w->coeffs[i] & mask) << accbits;
         accbits += d;
@@ -98,6 +194,15 @@ void bytes_to_poly(poly *w, const uint8_t *in, unsigned d)
     unsigned accbits = 0;
     unsigned inpos = 0;
     unsigned i;
+
+    UNPACK_GROUPS_IF(1u)
+    UNPACK_GROUPS_IF(DH_BITS)
+    UNPACK_GROUPS_IF(DB_BITS)
+    if (d >= 1u && d <= 16u) {
+        for (i = 0; i < N; i += 8u)
+            unpack_group8(&w->coeffs[i], in + (i / 8u) * d, d);
+        return;
+    }
     for (i = 0; i < N; ++i) {
         while (accbits < d) {
             acc |= (uint32_t)in[inpos++] << accbits;
