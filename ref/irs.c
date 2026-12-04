@@ -298,42 +298,90 @@ static int64_t sk_tilde_norm2(const poly sk_tilde[KVEC])
     return acc;
 }
 
-/*
- * t = <z, sk_tilde . X^j>, computed by index arithmetic without forming
- * the rotation.  In R = Z[X]/(X^n+1) the k-th coefficient of
- * sk_tilde . X^j is sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for
- * k < j.  Each component sum fits int32 (see the value ranges above); the
- * components are summed in int64.  j is public (a challenge index), so the
- * loop bounds leak nothing.
+/* ===================================================================== *
+ *  Transition kernels on a working copy of z                            *
+ * ===================================================================== *
+ *
+ * The state holds z and, per component i, the window table
+ *   ext[i][k] = -sk_tilde[i][k],  ext[i][N+k] = sk_tilde[i][k]  (k < N).
+ * In R = Z[X]/(X^n+1) the k-th coefficient of sk_tilde . X^j is
+ * sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for k < j; both equal
+ * ext[i][N-j+k], so sk_tilde . X^j is the contiguous window
+ * ext[i] + (N - j) and no rotation is ever formed.  j is public (a
+ * challenge index), so the window offsets leak nothing.  The update of one
+ * transition and the inner product of the next one share a single pass
+ * over z.  Each component sum of an inner product fits int32 (see the
+ * value ranges above); the components are summed in int64.
  */
-static int64_t inner_z_rot(const poly z[KVEC], const poly s[KVEC],
-                           unsigned int j)
+typedef struct {
+    int32_t z[KVEC][N];
+    int32_t ext[KVEC][2 * N];
+} irs_state;
+
+/* Load z = y and the window tables of sk_tilde. */
+static void irs_state_load(irs_state *st, const poly y[KVEC],
+                           const poly sk_tilde[KVEC])
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k) {
+            st->z[i][k] = y[i].coeffs[k];
+            st->ext[i][k] = -sk_tilde[i].coeffs[k];
+            st->ext[i][N + k] = sk_tilde[i].coeffs[k];
+        }
+}
+
+/* Write the working z back to the output polynomials. */
+static void irs_state_store(poly z[KVEC], const irs_state *st)
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k)
+            z[i].coeffs[k] = st->z[i][k];
+}
+
+/* t = <z, sk_tilde . X^j>. */
+static int64_t irs_dot(const irs_state *st, unsigned int j)
 {
     int64_t acc = 0;
     unsigned i, k;
     for (i = 0; i < KVEC; ++i) {
-        int32_t wrap = 0, body = 0;
-        for (k = 0; k < j; ++k)
-            wrap += z[i].coeffs[k] * s[i].coeffs[N + k - j];
-        for (k = j; k < N; ++k)
-            body += z[i].coeffs[k] * s[i].coeffs[k - j];
-        acc += (int64_t)body - (int64_t)wrap;
+        const int32_t *z = st->z[i];
+        const int32_t *w = st->ext[i] + (N - j);
+        int32_t sum = 0;
+        for (k = 0; k < N; ++k)
+            sum += z[k] * w[k];
+        acc += sum;
     }
     return acc;
 }
 
-/* z <- z - e * (sk_tilde . X^j) for e in {-1,+1}, by the same index
- * arithmetic as inner_z_rot. */
-static void axpy_rot(poly z[KVEC], const poly s[KVEC], unsigned int j,
-                     int32_t e)
+/* z <- z - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also return
+ * t = <z_new, sk_tilde . X^jn> from the same pass (jn == N skips the inner
+ * product and returns 0). */
+static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
+                              unsigned int jn)
 {
+    int64_t acc = 0;
     unsigned i, k;
     for (i = 0; i < KVEC; ++i) {
-        for (k = 0; k < j; ++k)
-            z[i].coeffs[k] += e * s[i].coeffs[N + k - j];
-        for (k = j; k < N; ++k)
-            z[i].coeffs[k] -= e * s[i].coeffs[k - j];
+        int32_t *z = st->z[i];
+        const int32_t *wp = st->ext[i] + (N - jp);
+        /* jn is public: the branch leaks nothing. */
+        if (jn < N) {
+            const int32_t *wn = st->ext[i] + (N - jn);
+            int32_t sum = 0;
+            for (k = 0; k < N; ++k) {
+                z[k] -= e * wp[k];
+                sum += z[k] * wn[k];
+            }
+            acc += sum;
+        } else {
+            for (k = 0; k < N; ++k)
+                z[k] -= e * wp[k];
+        }
     }
+    return acc;
 }
 
 /* ===================================================================== *
@@ -429,17 +477,17 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
 void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
                    const poly *c, const poly sk_tilde[KVEC])
 {
-    int64_t V;
-    unsigned j;
+    int64_t V, t;
+    unsigned j, cnt = 0, s;
+    irs_state st;
+    /* Support of the public challenge c in ascending order. */
+    unsigned short jl[N];
     /* ONE bulk PRNG buffer for the whole IRS (tau*18 bytes, deterministic
      * and public in length).  Drawn once, sliced 18 bytes per transition.
      */
     uint8_t buf[IRS_BULK_BYTES];
-    size_t cur =
-        0; /* byte cursor into buf; advances by 18 per transition */
-
-    /* z <- y  (copy; y may alias z safely after this). */
-    memcpy(z, y, KVEC * sizeof(poly));
+    /* Byte cursor into buf; advances by 18 per transition. */
+    size_t cur = 0;
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
@@ -453,25 +501,29 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
     irs_bulk_fill(ctx, buf, IRS_BULK_BYTES);
 
     /*
-     * Strict ascending traversal j = 0..n-1, transition iff c[j] == 1.
-     * c is PUBLIC, so this branch is a whitelisted public-data
-     * branch (irs.h leakage note).  Each matching j consumes the NEXT
-     * 18-byte slice of buf (10 exponent + 8 mantissa) in ascending-j
-     * order, decodes it to ell via sampler_u_decode (no XOF, pure
-     * CLZ/mantissa/ApproxLog), and applies one R transition as two passes
-     * over z: the inner product with sk_tilde . X^j and the update.
-     * Exactly tau slices are consumed (rejection-free), so the cursor ends
-     * at tau*18 == IRS_BULK_BYTES.
+     * Strict ascending traversal of the indices j with c[j] == 1.  c is
+     * PUBLIC, so the branch that collects them is a whitelisted
+     * public-data branch (irs.h leakage note).  Transition s consumes the
+     * NEXT 18-byte slice of buf (10 exponent + 8 mantissa), decodes it to
+     * ell via sampler_u_decode (no XOF, pure CLZ/mantissa/ApproxLog),
+     * decides the signed step e from t = <z, sk_tilde . X^j> and applies
+     * z <- z - e * sk_tilde . X^j.  Exactly tau slices are consumed
+     * (rejection-free), so the cursor ends at tau*18 == IRS_BULK_BYTES.
+     * y may alias z: z is written only after the last transition.
      */
-    for (j = 0; j < N; ++j) {
-        if (c->coeffs[j] == 1) {
-            sampler_u_res ell =
-                sampler_u_decode(buf + cur, buf + cur + 10);
-            int64_t t = inner_z_rot(z, sk_tilde, j);
-            cur += IRS_BLOCK_BYTES;
-            axpy_rot(z, sk_tilde, j, R_decide(t, V, ell));
-        }
+    for (j = 0; j < N; ++j)
+        if (c->coeffs[j] == 1)
+            jl[cnt++] = (unsigned short)j;
+    irs_state_load(&st, y, sk_tilde);
+    t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
+    for (s = 0; s < cnt; ++s) {
+        sampler_u_res ell = sampler_u_decode(buf + cur, buf + cur + 10);
+        int32_t e = R_decide(t, V, ell);
+        cur += IRS_BLOCK_BYTES;
+        t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
+    irs_state_store(z, &st);
+    shuttle_zeroize(&st, sizeof(st));
     shuttle_zeroize(buf, sizeof(buf));
     shuttle_zeroize(ctx, sizeof(*ctx));
 }

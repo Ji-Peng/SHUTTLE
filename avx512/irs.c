@@ -26,11 +26,12 @@
  * table [-sk_tilde, sk_tilde] per component, so sk_tilde . X^j is the
  * contiguous window starting at n - j and needs no rotation pass.  The
  * update of one transition and the inner product of the next one share a
- * single pass over z.  The value ranges stated before the inner products
- * make every int16 value and every int32 partial sum exact, so the result
- * is byte-identical to ref.  CT discipline preserved: branchless, no
- * idiv/%, no float; j is PUBLIC (a challenge index), so the window offsets
- * leak nothing, and the secret step sign is applied with a mask.
+ * single pass over z (as in ref).  The value ranges stated before the
+ * inner products make every int16 value and every int32 partial sum exact,
+ * so the result is byte-identical to ref.  CT discipline preserved:
+ * branchless, no idiv/%, no float; j is PUBLIC (a challenge index), so the
+ * window offsets leak nothing, and the secret step sign is applied with a
+ * mask.
  */
 #include "irs.h"
 
@@ -318,45 +319,232 @@ static int64_t sk_tilde_norm2(const poly sk_tilde[KVEC])
     return acc;
 }
 
-#if !defined(SHUTTLE_IRS_SIMD)
-/*
- * t = <z, sk_tilde . X^j>, computed by index arithmetic without forming
- * the rotation.  In R = Z[X]/(X^n+1) the k-th coefficient of
- * sk_tilde . X^j is sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for
- * k < j.  Each component sum fits int32 (see the value ranges above); the
- * components are summed in int64.  j is public (a challenge index), so the
- * loop bounds leak nothing.
+#if defined(SHUTTLE_IRS_SIMD)
+/* ===================================================================== *
+ *  int16 SIMD transition kernels (same interface as the scalar ones)  *
+ * ===================================================================== *
+ *
+ * Working state, per component i (N is a multiple of 32, so every loop
+ * below covers whole vectors):
+ *   z16[i][k]   = z[i].coeffs[k]                 (|z| <= IRS_Z_MAX < 2^15)
+ *   ext[i][k]   = -sk_tilde[i].coeffs[k],  k < N  (|.| <= IRS_S_MAX)
+ *   ext[i][N+k] =  sk_tilde[i].coeffs[k]
+ * The k-th coefficient of sk_tilde[i] . X^j is sk_tilde[i][k-j] for
+ * k >= j and -sk_tilde[i][N+k-j] for k < j; both cases equal
+ * ext[i][N-j+k], so the rotation is the window w = ext[i] + (N - j).
+ *
+ * The inner product uses the int16 pair multiply-add into int32 lanes.
+ * Each int32 lane, and the horizontal sum of one component, is a sum over
+ * a subset of the terms z16[i][k]*w[k], hence bounded by
+ * IRS_Z_MAX * IRS_S_L1_MAX < 2^31: int32 is exact per component and the
+ * components are added in int64.  The update z - e*w stays within
+ * IRS_Z_MAX, so the int16 subtraction never wraps.
  */
-static int64_t inner_z_rot(const poly z[KVEC], const poly s[KVEC],
-                           unsigned int j)
+#    if defined(__AVX512F__)
+/* IRS_VEC: int16 lanes per vector. */
+#        define IRS_VEC 32
+typedef __m512i irs_vec;
+#        define irs_load(p) _mm512_loadu_si512((const void *)(p))
+#        define irs_store(p, v) _mm512_storeu_si512((void *)(p), (v))
+#        define irs_set1(x) _mm512_set1_epi16(x)
+#        define irs_zero() _mm512_setzero_si512()
+#        define irs_xor(a, b) _mm512_xor_si512((a), (b))
+#        define irs_sub16(a, b) _mm512_sub_epi16((a), (b))
+#        define irs_add32(a, b) _mm512_add_epi32((a), (b))
+#        define irs_madd(a, b) _mm512_madd_epi16((a), (b))
+static int32_t irs_hsum32(irs_vec v)
+{
+    return (int32_t)_mm512_reduce_add_epi32(v);
+}
+#    else
+#        define IRS_VEC 16
+typedef __m256i irs_vec;
+#        define irs_load(p) _mm256_loadu_si256((const __m256i *)(p))
+#        define irs_store(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
+#        define irs_set1(x) _mm256_set1_epi16(x)
+#        define irs_zero() _mm256_setzero_si256()
+#        define irs_xor(a, b) _mm256_xor_si256((a), (b))
+#        define irs_sub16(a, b) _mm256_sub_epi16((a), (b))
+#        define irs_add32(a, b) _mm256_add_epi32((a), (b))
+#        define irs_madd(a, b) _mm256_madd_epi16((a), (b))
+static int32_t irs_hsum32(irs_vec v)
+{
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return (int32_t)_mm_cvtsi128_si32(s);
+}
+#    endif
+_Static_assert(N % IRS_VEC == 0, "N is a whole number of int16 vectors");
+
+/* 64-byte alignment keeps every z16 row access inside whole cache lines
+ * (the window loads at public offsets are unaligned by design). */
+typedef struct {
+    int16_t z[KVEC][N];
+    int16_t ext[KVEC][2 * N];
+} __attribute__((aligned(64))) irs_state;
+
+/* Load z16 = y and the window tables from sk_tilde (int16 exact by the
+ * value ranges above). */
+static void irs_state_load(irs_state *st, const poly y[KVEC],
+                           const poly sk_tilde[KVEC])
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k) {
+            int16_t s = (int16_t)sk_tilde[i].coeffs[k];
+            st->z[i][k] = (int16_t)y[i].coeffs[k];
+            st->ext[i][k] = (int16_t)-s;
+            st->ext[i][N + k] = s;
+        }
+}
+
+/* Write the working z back to the output polynomials. */
+static void irs_state_store(poly z[KVEC], const irs_state *st)
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k)
+            z[i].coeffs[k] = st->z[i][k];
+}
+
+/* t = <z16, sk_tilde . X^j>. */
+static int64_t irs_dot(const irs_state *st, unsigned int j)
 {
     int64_t acc = 0;
     unsigned i, k;
     for (i = 0; i < KVEC; ++i) {
-        int32_t wrap = 0, body = 0;
-        for (k = 0; k < j; ++k)
-            wrap += z[i].coeffs[k] * s[i].coeffs[N + k - j];
-        for (k = j; k < N; ++k)
-            body += z[i].coeffs[k] * s[i].coeffs[k - j];
-        acc += (int64_t)body - (int64_t)wrap;
+        const int16_t *z = st->z[i];
+        const int16_t *w = st->ext[i] + (N - j);
+        irs_vec a = irs_zero();
+        for (k = 0; k < N; k += IRS_VEC)
+            a = irs_add32(a, irs_madd(irs_load(z + k), irs_load(w + k)));
+        acc += irs_hsum32(a);
     }
     return acc;
 }
 
-/* z <- z - e * (sk_tilde . X^j) for e in {-1,+1}, by the same index
- * arithmetic as inner_z_rot. */
-static void axpy_rot(poly z[KVEC], const poly s[KVEC], unsigned int j,
-                     int32_t e)
+/* z16 <- z16 - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also
+ * return t = <z16_new, sk_tilde . X^jn> from the same pass (jn == N skips
+ * the inner product and returns 0).  The secret sign e enters only as the
+ * mask m (0 for e = +1, all-ones for e = -1): e*w = (w ^ m) - m. */
+static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
+                              unsigned int jn)
 {
+    const irs_vec m = irs_set1((int16_t)(0u - ((uint32_t)e >> 31)));
+    int64_t acc = 0;
     unsigned i, k;
     for (i = 0; i < KVEC; ++i) {
-        for (k = 0; k < j; ++k)
-            z[i].coeffs[k] += e * s[i].coeffs[N + k - j];
-        for (k = j; k < N; ++k)
-            z[i].coeffs[k] -= e * s[i].coeffs[k - j];
+        int16_t *z = st->z[i];
+        const int16_t *wp = st->ext[i] + (N - jp);
+        /* jn is public: the branch leaks nothing. */
+        if (jn < N) {
+            const int16_t *wn = st->ext[i] + (N - jn);
+            irs_vec a = irs_zero();
+            for (k = 0; k < N; k += IRS_VEC) {
+                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
+                irs_vec zk = irs_sub16(irs_load(z + k), d);
+                irs_store(z + k, zk);
+                a = irs_add32(a, irs_madd(zk, irs_load(wn + k)));
+            }
+            acc += irs_hsum32(a);
+        } else {
+            for (k = 0; k < N; k += IRS_VEC) {
+                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
+                irs_store(z + k, irs_sub16(irs_load(z + k), d));
+            }
+        }
     }
+    return acc;
 }
-#endif /* !SHUTTLE_IRS_SIMD */
+#else  /* scalar kernels, identical to ref */
+/* ===================================================================== *
+ *  Transition kernels on a working copy of z                            *
+ * ===================================================================== *
+ *
+ * The state holds z and, per component i, the window table
+ *   ext[i][k] = -sk_tilde[i][k],  ext[i][N+k] = sk_tilde[i][k]  (k < N).
+ * In R = Z[X]/(X^n+1) the k-th coefficient of sk_tilde . X^j is
+ * sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for k < j; both equal
+ * ext[i][N-j+k], so sk_tilde . X^j is the contiguous window
+ * ext[i] + (N - j) and no rotation is ever formed.  j is public (a
+ * challenge index), so the window offsets leak nothing.  The update of one
+ * transition and the inner product of the next one share a single pass
+ * over z.  Each component sum of an inner product fits int32 (see the
+ * value ranges above); the components are summed in int64.
+ */
+typedef struct {
+    int32_t z[KVEC][N];
+    int32_t ext[KVEC][2 * N];
+} irs_state;
+
+/* Load z = y and the window tables of sk_tilde. */
+static void irs_state_load(irs_state *st, const poly y[KVEC],
+                           const poly sk_tilde[KVEC])
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k) {
+            st->z[i][k] = y[i].coeffs[k];
+            st->ext[i][k] = -sk_tilde[i].coeffs[k];
+            st->ext[i][N + k] = sk_tilde[i].coeffs[k];
+        }
+}
+
+/* Write the working z back to the output polynomials. */
+static void irs_state_store(poly z[KVEC], const irs_state *st)
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k)
+            z[i].coeffs[k] = st->z[i][k];
+}
+
+/* t = <z, sk_tilde . X^j>. */
+static int64_t irs_dot(const irs_state *st, unsigned int j)
+{
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        const int32_t *z = st->z[i];
+        const int32_t *w = st->ext[i] + (N - j);
+        int32_t sum = 0;
+        for (k = 0; k < N; ++k)
+            sum += z[k] * w[k];
+        acc += sum;
+    }
+    return acc;
+}
+
+/* z <- z - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also return
+ * t = <z_new, sk_tilde . X^jn> from the same pass (jn == N skips the inner
+ * product and returns 0). */
+static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
+                              unsigned int jn)
+{
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        int32_t *z = st->z[i];
+        const int32_t *wp = st->ext[i] + (N - jp);
+        /* jn is public: the branch leaks nothing. */
+        if (jn < N) {
+            const int32_t *wn = st->ext[i] + (N - jn);
+            int32_t sum = 0;
+            for (k = 0; k < N; ++k) {
+                z[k] -= e * wp[k];
+                sum += z[k] * wn[k];
+            }
+            acc += sum;
+        } else {
+            for (k = 0; k < N; ++k)
+                z[k] -= e * wp[k];
+        }
+    }
+    return acc;
+}
+#endif /* SHUTTLE_IRS_SIMD */
 
 /* ===================================================================== *
  *  The u fixed-point form                                                *
@@ -444,138 +632,6 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
     return (int32_t)(flag64 * (1 + 2 * flagmask));
 }
 
-#if defined(SHUTTLE_IRS_SIMD)
-/* ===================================================================== *
- *  int16 SIMD transition kernels                                        *
- * ===================================================================== *
- *
- * Working state, per component i (N is a multiple of 32, so every loop
- * below covers whole vectors):
- *   z16[i][k]   = z[i].coeffs[k]                 (|z| <= IRS_Z_MAX < 2^15)
- *   ext[i][k]   = -sk_tilde[i].coeffs[k],  k < N  (|.| <= IRS_S_MAX)
- *   ext[i][N+k] =  sk_tilde[i].coeffs[k]
- * The k-th coefficient of sk_tilde[i] . X^j is sk_tilde[i][k-j] for
- * k >= j and -sk_tilde[i][N+k-j] for k < j; both cases equal
- * ext[i][N-j+k], so the rotation is the window w = ext[i] + (N - j).
- *
- * The inner product uses the int16 pair multiply-add into int32 lanes.
- * Each int32 lane, and the horizontal sum of one component, is a sum over
- * a subset of the terms z16[i][k]*w[k], hence bounded by
- * IRS_Z_MAX * IRS_S_L1_MAX < 2^31: int32 is exact per component and the
- * components are added in int64.  The update z - e*w stays within
- * IRS_Z_MAX, so the int16 subtraction never wraps.
- */
-#    if defined(__AVX512F__)
-/* IRS_VEC: int16 lanes per vector. */
-#        define IRS_VEC 32
-typedef __m512i irs_vec;
-#        define irs_load(p) _mm512_loadu_si512((const void *)(p))
-#        define irs_store(p, v) _mm512_storeu_si512((void *)(p), (v))
-#        define irs_set1(x) _mm512_set1_epi16(x)
-#        define irs_zero() _mm512_setzero_si512()
-#        define irs_xor(a, b) _mm512_xor_si512((a), (b))
-#        define irs_sub16(a, b) _mm512_sub_epi16((a), (b))
-#        define irs_add32(a, b) _mm512_add_epi32((a), (b))
-#        define irs_madd(a, b) _mm512_madd_epi16((a), (b))
-static int32_t irs_hsum32(irs_vec v)
-{
-    return (int32_t)_mm512_reduce_add_epi32(v);
-}
-#    else
-#        define IRS_VEC 16
-typedef __m256i irs_vec;
-#        define irs_load(p) _mm256_loadu_si256((const __m256i *)(p))
-#        define irs_store(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
-#        define irs_set1(x) _mm256_set1_epi16(x)
-#        define irs_zero() _mm256_setzero_si256()
-#        define irs_xor(a, b) _mm256_xor_si256((a), (b))
-#        define irs_sub16(a, b) _mm256_sub_epi16((a), (b))
-#        define irs_add32(a, b) _mm256_add_epi32((a), (b))
-#        define irs_madd(a, b) _mm256_madd_epi16((a), (b))
-static int32_t irs_hsum32(irs_vec v)
-{
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
-                              _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    return (int32_t)_mm_cvtsi128_si32(s);
-}
-#    endif
-_Static_assert(N % IRS_VEC == 0, "N is a whole number of int16 vectors");
-
-/* 64-byte alignment keeps every z16 row access inside whole cache lines
- * (the window loads at public offsets are unaligned by design). */
-typedef struct {
-    int16_t z[KVEC][N];
-    int16_t ext[KVEC][2 * N];
-} __attribute__((aligned(64))) irs16_state;
-
-/* Load z16 = y and the window tables from sk_tilde (int16 exact by the
- * value ranges above). */
-static void irs16_load(irs16_state *st, const poly y[KVEC],
-                       const poly sk_tilde[KVEC])
-{
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i)
-        for (k = 0; k < N; ++k) {
-            int16_t s = (int16_t)sk_tilde[i].coeffs[k];
-            st->z[i][k] = (int16_t)y[i].coeffs[k];
-            st->ext[i][k] = (int16_t)-s;
-            st->ext[i][N + k] = s;
-        }
-}
-
-/* t = <z16, sk_tilde . X^j>. */
-static int64_t irs16_dot(const irs16_state *st, unsigned int j)
-{
-    int64_t acc = 0;
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *z = st->z[i];
-        const int16_t *w = st->ext[i] + (N - j);
-        irs_vec a = irs_zero();
-        for (k = 0; k < N; k += IRS_VEC)
-            a = irs_add32(a, irs_madd(irs_load(z + k), irs_load(w + k)));
-        acc += irs_hsum32(a);
-    }
-    return acc;
-}
-
-/* z16 <- z16 - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also
- * return t = <z16_new, sk_tilde . X^jn> from the same pass (jn == N skips
- * the inner product and returns 0).  The secret sign e enters only as the
- * mask m (0 for e = +1, all-ones for e = -1): e*w = (w ^ m) - m. */
-static int64_t irs16_update_dot(irs16_state *st, unsigned int jp,
-                                int32_t e, unsigned int jn)
-{
-    const irs_vec m = irs_set1((int16_t)(0u - ((uint32_t)e >> 31)));
-    int64_t acc = 0;
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *z = st->z[i];
-        const int16_t *wp = st->ext[i] + (N - jp);
-        /* jn is public: the branch leaks nothing. */
-        if (jn < N) {
-            const int16_t *wn = st->ext[i] + (N - jn);
-            irs_vec a = irs_zero();
-            for (k = 0; k < N; k += IRS_VEC) {
-                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
-                irs_vec zk = irs_sub16(irs_load(z + k), d);
-                irs_store(z + k, zk);
-                a = irs_add32(a, irs_madd(zk, irs_load(wn + k)));
-            }
-            acc += irs_hsum32(a);
-        } else {
-            for (k = 0; k < N; k += IRS_VEC) {
-                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
-                irs_store(z + k, irs_sub16(irs_load(z + k), d));
-            }
-        }
-    }
-    return acc;
-}
-#endif /* SHUTTLE_IRS_SIMD */
-
 /* ===================================================================== *
  *  RejectSample (Algorithm alg:RejectSample)                            *
  * ===================================================================== */
@@ -583,21 +639,17 @@ static int64_t irs16_update_dot(irs16_state *st, unsigned int jp,
 void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
                    const poly *c, const poly sk_tilde[KVEC])
 {
-    int64_t V;
-    unsigned j;
+    int64_t V, t;
+    unsigned j, cnt = 0, s;
+    irs_state st;
+    /* Support of the public challenge c in ascending order. */
+    unsigned short jl[N];
     /* ONE bulk PRNG buffer for the whole IRS (tau*18 bytes, deterministic
      * and public in length).  Drawn once, sliced 18 bytes per transition.
      */
     uint8_t buf[IRS_BULK_BYTES];
-    size_t cur =
-        0; /* byte cursor into buf; advances by 18 per transition */
-#if defined(SHUTTLE_IRS_SIMD)
-    irs16_state st;
-    /* Support of the public c in ascending order. */
-    unsigned short jl[N];
-    unsigned cnt = 0, s;
-    int64_t t;
-#endif
+    /* Byte cursor into buf; advances by 18 per transition. */
+    size_t cur = 0;
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
@@ -610,55 +662,30 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
      */
     irs_bulk_fill(ctx, buf, IRS_BULK_BYTES);
 
-#if defined(SHUTTLE_IRS_SIMD)
     /*
-     * Same transitions as the scalar loop below, in the same ascending-j
-     * order, each consuming the next 18-byte slice of buf.  The support of
-     * the public challenge c is collected first so that the update of step
-     * s and the inner product of step s+1 run in one pass over z16.
+     * Strict ascending traversal of the indices j with c[j] == 1.  c is
+     * PUBLIC, so the branch that collects them is a whitelisted
+     * public-data branch (irs.h leakage note).  Transition s consumes the
+     * NEXT 18-byte slice of buf (10 exponent + 8 mantissa), decodes it to
+     * ell via sampler_u_decode (no XOF, pure CLZ/mantissa/ApproxLog),
+     * decides the signed step e from t = <z, sk_tilde . X^j> and applies
+     * z <- z - e * sk_tilde . X^j.  Exactly tau slices are consumed
+     * (rejection-free), so the cursor ends at tau*18 == IRS_BULK_BYTES.
+     * y may alias z: z is written only after the last transition.
      */
     for (j = 0; j < N; ++j)
         if (c->coeffs[j] == 1)
             jl[cnt++] = (unsigned short)j;
-    irs16_load(&st, y, sk_tilde);
-    t = (cnt > 0) ? irs16_dot(&st, jl[0]) : 0;
+    irs_state_load(&st, y, sk_tilde);
+    t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
     for (s = 0; s < cnt; ++s) {
         sampler_u_res ell = sampler_u_decode(buf + cur, buf + cur + 10);
         int32_t e = R_decide(t, V, ell);
         cur += IRS_BLOCK_BYTES;
-        t = irs16_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
+        t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
-    for (j = 0; j < KVEC; ++j) {
-        unsigned k;
-        for (k = 0; k < N; ++k)
-            z[j].coeffs[k] = st.z[j][k];
-    }
+    irs_state_store(z, &st);
     shuttle_zeroize(&st, sizeof(st));
-#else
-    /* z <- y  (copy; y may alias z safely after this). */
-    memcpy(z, y, KVEC * sizeof(poly));
-
-    /*
-     * Strict ascending traversal j = 0..n-1, transition iff c[j] == 1.
-     * c is PUBLIC, so this branch is a whitelisted public-data
-     * branch (irs.h leakage note).  Each matching j consumes the NEXT
-     * 18-byte slice of buf (10 exponent + 8 mantissa) in ascending-j
-     * order, decodes it to ell via sampler_u_decode (no XOF, pure
-     * CLZ/mantissa/ApproxLog), and applies one R transition as two passes
-     * over z: the inner product with sk_tilde . X^j and the update.
-     * Exactly tau slices are consumed (rejection-free), so the cursor ends
-     * at tau*18 == IRS_BULK_BYTES.
-     */
-    for (j = 0; j < N; ++j) {
-        if (c->coeffs[j] == 1) {
-            sampler_u_res ell =
-                sampler_u_decode(buf + cur, buf + cur + 10);
-            int64_t t = inner_z_rot(z, sk_tilde, j);
-            cur += IRS_BLOCK_BYTES;
-            axpy_rot(z, sk_tilde, j, R_decide(t, V, ell));
-        }
-    }
-#endif
     shuttle_zeroize(buf, sizeof(buf));
     shuttle_zeroize(ctx, sizeof(*ctx));
 }
