@@ -48,24 +48,65 @@ static inline void sm3_store_be32(uint8_t p[4], uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/* SM3 round constant T_j rotated left by j mod 32 (GB/T 32905-2016),
+ * as a constant expression. */
+#define SM3_TJ(j)                                             \
+    ((((j) < 16 ? 0x79CC4519U : 0x7A879D8AU) << ((j) % 32)) | \
+     (((j) < 16 ? 0x79CC4519U : 0x7A879D8AU) >> ((32 - (j) % 32) % 32)))
+
+#define SM3_FF0(x, y, z) ((x) ^ (y) ^ (z))
+#define SM3_FF1(x, y, z) (((x) & (y)) | (((x) | (y)) & (z)))
+#define SM3_GG0(x, y, z) ((x) ^ (y) ^ (z))
+#define SM3_GG1(x, y, z) ((((y) ^ (z)) & (x)) ^ (z))
+
+/* One SM3 round on the rotating register names (A..H). The variables that
+ * the textbook round shifts (D <- C, C <- B <<< 9, ...) are renamed by the
+ * caller instead of moved, so only B, D, F, H are written here. */
+#define SM3_ROUND(A, B, C, D, E, F, G, H, FF, GG, j, wj, wj4)    \
+    do {                                                         \
+        uint32_t a12_ = sm3_rotl32(A, 12u);                      \
+        uint32_t ss1_ = sm3_rotl32(a12_ + (E + SM3_TJ(j)), 7u);  \
+        uint32_t ss2_ = ss1_ ^ a12_;                             \
+        uint32_t tt1_ = FF(A, B, C) + D + ((wj) ^ (wj4)) + ss2_; \
+        uint32_t tt2_ = GG(E, F, G) + H + (wj) + ss1_;           \
+        B = sm3_rotl32(B, 9u);                                   \
+        F = sm3_rotl32(F, 19u);                                  \
+        D = tt1_;                                                \
+        H = sm3_p0(tt2_);                                        \
+    } while (0)
+
+/* Message expansion on a 16-word ring: W[i mod 16] <- W_i for i >= 16. */
+#define SM3_EXPAND(i)                                          \
+    (w[(i)&15] = sm3_p1(w[(i)&15] ^ w[((i) + 7) & 15] ^        \
+                        sm3_rotl32(w[((i) + 13) & 15], 15u)) ^ \
+                 sm3_rotl32(w[((i) + 3) & 15], 7u) ^ w[((i) + 10) & 15])
+#define SM3_WJ4(j) \
+    (((j) + 4 < 16) ? w[((j) + 4) & 15] : SM3_EXPAND((j) + 4))
+
+/* Four rounds j..j+3; after them the register names are back in order. */
+#define SM3_ROUND4(FF, GG, j)                                             \
+    SM3_ROUND(a, b, c, d, e, f, g, h, FF, GG, (j), w[(j)&15],             \
+              SM3_WJ4(j));                                                \
+    SM3_ROUND(d, a, b, c, h, e, f, g, FF, GG, (j) + 1, w[((j) + 1) & 15], \
+              SM3_WJ4((j) + 1));                                          \
+    SM3_ROUND(c, d, a, b, g, h, e, f, FF, GG, (j) + 2, w[((j) + 2) & 15], \
+              SM3_WJ4((j) + 2));                                          \
+    SM3_ROUND(b, c, d, a, f, g, h, e, FF, GG, (j) + 3, w[((j) + 3) & 15], \
+              SM3_WJ4((j) + 3))
+
+/* SM3 compression, fully unrolled. W_{j+4} is expanded just before round j
+ * reads it, so the ring holds W_j .. W_{j+4} when round j runs. */
 static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
                          size_t blocks)
 {
-    uint32_t w[68];
+    uint32_t w[16];
     uint32_t a, b, c, d, e, f, g, h;
-    uint32_t ss1, ss2, tt1, tt2, tj;
     unsigned int i;
 
     while (blocks-- > 0) {
         for (i = 0; i < 16u; i++) {
             w[i] = sm3_load_be32(msg + 4u * i);
         }
-        for (; i < 68u; i++) {
-            w[i] = sm3_p1(w[i - 16u] ^ w[i - 9u] ^
-                          sm3_rotl32(w[i - 3u], 15u)) ^
-                   sm3_rotl32(w[i - 13u], 7u) ^ w[i - 6u];
-        }
-
         a = dgst[0];
         b = dgst[1];
         c = dgst[2];
@@ -75,27 +116,22 @@ static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
         g = dgst[6];
         h = dgst[7];
 
-        for (i = 0; i < 64u; i++) {
-            tj = sm3_rotl32((i < 16u) ? 0x79CC4519U : 0x7A879D8AU, i);
-            ss1 = sm3_rotl32(sm3_rotl32(a, 12u) + e + tj, 7u);
-            ss2 = ss1 ^ sm3_rotl32(a, 12u);
-            if (i < 16u) {
-                tt1 = (a ^ b ^ c) + d + ss2 + (w[i] ^ w[i + 4u]);
-                tt2 = (e ^ f ^ g) + h + ss1 + w[i];
-            } else {
-                tt1 = ((a & b) | (a & c) | (b & c)) + d + ss2 +
-                      (w[i] ^ w[i + 4u]);
-                tt2 = (((f ^ g) & e) ^ g) + h + ss1 + w[i];
-            }
-            d = c;
-            c = sm3_rotl32(b, 9u);
-            b = a;
-            a = tt1;
-            h = g;
-            g = sm3_rotl32(f, 19u);
-            f = e;
-            e = sm3_p0(tt2);
-        }
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 0);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 4);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 8);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 12);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 16);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 20);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 24);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 28);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 32);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 36);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 40);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 44);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 48);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 52);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 56);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 60);
 
         dgst[0] ^= a;
         dgst[1] ^= b;
@@ -107,6 +143,7 @@ static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
         dgst[7] ^= h;
         msg += 64;
     }
+    shuttle_zeroize(w, sizeof(w));
 }
 
 static void sm3_init(sm3_state *st)
