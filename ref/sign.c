@@ -80,6 +80,15 @@
 
 #include <stdint.h>
 #include <string.h>
+#if defined(_WIN32)
+#    include <bcrypt.h>
+#    include <windows.h>
+#    ifdef _MSC_VER
+#        pragma comment(lib, "bcrypt.lib")
+#    endif
+#else
+#    include <stdio.h>
+#endif
 
 #include "api.h" /* crypto_sign_* prototypes (mangled via namespace.h) */
 #include "irs.h"
@@ -347,17 +356,58 @@ int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
     return keygen_from_xi(pk, sk, xi);
 }
 
+#ifdef SHUTTLE_EXTERNAL_RANDOMBYTES
+extern int randombytes(uint8_t *out, size_t outlen);
+#endif
+
+/* Draw fresh entropy for the standalone NIST crypto_sign_keypair entry.
+ * Returns 0 on success and -1 if the OS or external CSPRNG fails. */
+static int shuttle_randombytes(uint8_t *out, size_t outlen)
+{
+    if (outlen == 0)
+        return 0;
+#if defined(SHUTTLE_EXTERNAL_RANDOMBYTES)
+    return (randombytes(out, outlen) == 0) ? 0 : -1;
+#elif defined(_WIN32)
+    return (BCryptGenRandom(NULL, out, (ULONG)outlen,
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0)
+               ? 0
+               : -1;
+#else
+    {
+        FILE *fp = fopen("/dev/urandom", "rb");
+        size_t got = 0;
+        if (fp == NULL)
+            return -1;
+        (void)setvbuf(fp, NULL, _IONBF, 0);
+        while (got < outlen) {
+            size_t n = fread(out + got, 1, outlen - got, fp);
+            if (n == 0) {
+                fclose(fp);
+                return -1;
+            }
+            got += n;
+        }
+        if (fclose(fp) != 0)
+            return -1;
+        return 0;
+    }
+#endif
+}
+
 int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
 {
-    /* In-tree NIST entry: deterministic (xi = 0).  Real randomness is
-     * injected by the NGCC adapter / test harness through _xi.  (The NGCC
-     * harness owns the DRNG; the standalone NIST entry is used by tests
-     * that drive xi explicitly via crypto_sign_keypair_xi.) */
     uint8_t xi[SEEDBYTES];
+    int rc;
     if (pk == NULL || sk == NULL)
         return -2;
+    if (shuttle_randombytes(xi, sizeof xi) != 0) {
+        memset(xi, 0, sizeof xi);
+        return -10;
+    }
+    rc = keygen_from_xi(pk, sk, xi);
     memset(xi, 0, sizeof xi);
-    return keygen_from_xi(pk, sk, xi);
+    return rc;
 }
 
 /* ===================================================================== *

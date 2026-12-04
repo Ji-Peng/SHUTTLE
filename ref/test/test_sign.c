@@ -8,7 +8,7 @@
  *       test/test_sign.c sign.c polyvec.c sampler.c sampler_u.c irs.c \
  *       rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c \
  *       approx_exp.c approx_log.c symmetric.c ntt/<qset>/ntt_ref.c \
- *       drng.c auxfunc.c -o out/test_sign_<m>
+ *       sm3xof.c -o out/test_sign_<m>
  *   (drop -DSIG_RAW to exercise the rANS wire format.)
  *
  * Coverage:
@@ -355,6 +355,50 @@ int main(void)
         (void)total_iters;
         printf("[h] sign accept: %d/%d signed\n", ns_ok, NS);
 #endif
+    }
+
+    /* ---- (i) Standalone crypto_sign_keypair draws fresh randomness ----
+     */
+    {
+        uint8_t zero_xi[SEEDBYTES];
+        uint8_t *pk_zero = (uint8_t *)malloc(CRYPTO_PUBLICKEYBYTES);
+        uint8_t *sk_zero = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
+        size_t sl = 0;
+
+        memset(zero_xi, 0, sizeof zero_xi);
+        if (crypto_sign_keypair(NULL, sk) != -2 ||
+            crypto_sign_keypair(pk, NULL) != -2) {
+            printf("[i] FAIL: crypto_sign_keypair NULL guard\n");
+            fails++;
+        }
+        if (crypto_sign_keypair_xi(pk_zero, sk_zero, zero_xi) != 0 ||
+            crypto_sign_keypair(pk, sk) != 0 ||
+            crypto_sign_keypair(pk2, sk2) != 0) {
+            printf("[i] FAIL: crypto_sign_keypair returned nonzero\n");
+            fails++;
+        } else if (memcmp(pk, pk2, CRYPTO_PUBLICKEYBYTES) == 0 ||
+                   memcmp(sk, sk2, CRYPTO_SECRETKEYBYTES) == 0 ||
+                   memcmp(pk, pk_zero, CRYPTO_PUBLICKEYBYTES) == 0) {
+            printf("[i] FAIL: crypto_sign_keypair reused or zeroed xi\n");
+            fails++;
+        } else {
+            fill_rand(msg, sizeof msg);
+            if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk) !=
+                    0 ||
+                crypto_sign_verify(sig, sl, msg, sizeof msg, pk) != 0 ||
+                crypto_sign_verify(sig, sl, msg, sizeof msg, pk2) != -1) {
+                printf(
+                    "[i] FAIL: crypto_sign_keypair "
+                    "round-trip/cross-key\n");
+                fails++;
+            } else {
+                printf(
+                    "[i] crypto_sign_keypair fresh randomness + verify "
+                    "OK\n");
+            }
+        }
+        free(pk_zero);
+        free(sk_zero);
     }
 
     free(pk);

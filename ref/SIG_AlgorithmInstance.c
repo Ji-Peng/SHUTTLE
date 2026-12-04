@@ -65,8 +65,9 @@ software is used for any other purposes.
 #endif
 
 /* sign.c primitives.  The xi/rnd-driven variants let this adapter inject
- * the DRBG-drawn randomness (the plain crypto_sign_keypair / _signature
- * use a zeroed seed and are only for the standalone NIST path). */
+ * the DRBG-drawn randomness (the standalone crypto_sign_keypair draws OS
+ * randomness directly, while crypto_sign_signature signs
+ * deterministically). */
 int crypto_sign_keypair_xi(unsigned char *pk, unsigned char *sk,
                            const unsigned char xi[SEEDBYTES]);
 int crypto_sign_signature_rnd(unsigned char *sig, size_t *siglen,
