@@ -21,18 +21,17 @@
  * accumulate the products directly in int64.
  *
  * === AVX2/AVX-512 FORK ===
- * This fork vectorizes the four scalar full-poly per-coefficient passes
- * (inner_y_v, poly_shift_negacyclic, the sign-normalize negate, and
- * poly_axpy_flag) over the signed int32 `poly` type, behind
- * SHUTTLE_IRS_SIMD.  Each SIMD pass is a LANE-WISE BIT-EXACT mirror of the
- * scalar arithmetic (signed 32x32->64 cross products with int64
- * accumulate; contiguous copy + two's-complement negate; mullo by the +-1
- * flag), so the fork stays byte-identical to ref -- IRS is rejection-free
- * (exactly tau transitions) and feeds the masking, so any divergence would
- * break the KAT.  The 96-bit CDT compare and the SamplerU CLZ stay
- * scalar/already-SIMD (not the target).  CT discipline preserved:
- * branchless, no idiv/%, no float; j is PUBLIC (a challenge index) so its
- * index arithmetic is fine.
+ * This fork runs the transitions on int16 working copies behind
+ * SHUTTLE_IRS_SIMD.  z is held as int16 and sk_tilde as a 2n-entry int16
+ * table [-sk_tilde, sk_tilde] per component, so sk_tilde . X^j is the
+ * contiguous window starting at n - j and needs no rotation pass.  The
+ * update of one transition and the inner product of the next one share a
+ * single pass over z (as in ref).  The value ranges stated before the
+ * inner products make every int16 value and every int32 partial sum exact,
+ * so the result is byte-identical to ref.  CT discipline preserved:
+ * branchless, no idiv/%, no float; j is PUBLIC (a challenge index), so the
+ * window offsets leak nothing, and the secret step sign is applied with a
+ * mask.
  */
 #include "irs.h"
 
@@ -45,9 +44,8 @@
 #include "symmetric.h"
 #include "zeroize.h"
 
-/* The four full-poly passes are vectorized in the avx2/avx512 forks (same
- * guard the rest of the SIMD scheme code uses).  The SIMD path is a
- * lane-wise bit-exact mirror of the scalar int32 arithmetic. */
+/* The transitions are vectorized in the avx2/avx512 forks (same guard the
+ * rest of the SIMD scheme code uses). */
 #if (defined(USE_AVX2_NTT) && defined(__AVX2__)) || \
     (defined(USE_AVX512_NTT) && defined(__AVX512F__))
 #    define SHUTTLE_IRS_SIMD 1
@@ -264,7 +262,43 @@ static void irs_bulk_fill(xof_ctx *ctx, uint8_t *buf, size_t L)
 _Static_assert(TWO_RSQ == 1361250L, "2 r^2 = 2*825^2 = 1361250");
 
 /* ===================================================================== *
- *  Exact integer inner products (raw signed coeffs, int64 accum)        *
+ *  Value ranges of the fused transition                                 *
+ * ===================================================================== *
+ *
+ * Every bound below follows from public parameters and from checks that
+ * run before reject_sample is reached:
+ *   - y is a SampleY output, y = +-(WIDE_K*x + lo) with the CDT index
+ *     x <= WIDE_RCDT_LEN and 0 <= lo < WIDE_K, so
+ *     |y| <= IRS_Y_MAX = WIDE_K*WIDE_RCDT_LEN + WIDE_K - 1  (9471);
+ *   - sk_tilde = StretchS([1, s, e']) and unpack_sk rejects any key with
+ *     |s| > BS_ENC or |e'| > BE_ENC.  Component 0 is ALPHA_1 times the
+ *     constant polynomial 1, so its l1 norm is ALPHA_1; the s components
+ *     have |coeff| <= ALPHA_S*BS_ENC and the e' components
+ *     |coeff| <= ALPHA_E*BE_ENC.  IRS_S_MAX bounds every coefficient and
+ *     IRS_S_L1_MAX the l1 norm of every component;
+ *   - each of the TAU transitions adds +-sk_tilde X^j to z, which moves
+ *     every coefficient by at most IRS_S_MAX, so at every step
+ *     |z| <= IRS_Z_MAX = IRS_Y_MAX + TAU*IRS_S_MAX.
+ * The per-component partial sum of <z, sk_tilde X^j> is bounded by
+ * IRS_Z_MAX * IRS_S_L1_MAX (every subset of its terms is too), which the
+ * assertion below keeps under 2^31: one component accumulates exactly in
+ * int32 and only the cross-component sum needs int64.  The SIMD forks also
+ * rely on IRS_Z_MAX < 2^15 and IRS_S_MAX < 2^15 to carry z and sk_tilde in
+ * int16 lanes.
+ */
+#define IRS_MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define IRS_Y_MAX (WIDE_K * WIDE_RCDT_LEN + WIDE_K - 1)
+#define IRS_S_MAX_SE IRS_MAX2((ALPHA_S * BS_ENC), (ALPHA_E * BE_ENC))
+#define IRS_S_MAX IRS_MAX2(ALPHA_1, IRS_S_MAX_SE)
+#define IRS_S_L1_MAX IRS_MAX2(ALPHA_1, (N * IRS_S_MAX_SE))
+#define IRS_Z_MAX (IRS_Y_MAX + TAU * IRS_S_MAX)
+_Static_assert(1LL * IRS_Z_MAX * IRS_S_L1_MAX <= 2147483647LL,
+               "per-component IRS inner product fits int32");
+_Static_assert(IRS_Z_MAX <= 32767 && IRS_S_MAX <= 32767,
+               "IRS z and sk_tilde fit int16");
+
+/* ===================================================================== *
+ *  Exact integer inner products (raw signed coeffs)                     *
  * ===================================================================== */
 
 /*
@@ -286,200 +320,231 @@ static int64_t sk_tilde_norm2(const poly sk_tilde[KVEC])
 }
 
 #if defined(SHUTTLE_IRS_SIMD)
-/* ------------------------------------------------------------------- *
- *  SIMD mirrors of the four full-poly int32 passes.                   *
- *  Each is a lane-wise BIT-EXACT mirror of the scalar arithmetic.     *
- *  N is a multiple of 16 (256/512/1024) so the loops are exact with   *
- *  no scalar tail at the per-poly granularity.                        *
- * ------------------------------------------------------------------- */
-
-/* signed 32x32->64 dot product of two int32[N] arrays, int64 accumulate,
- * bit-exact to the scalar  sum a[k]*b[k].  The even/odd 32-bit lanes are
- * multiplied with the signed widening multiply (mul_epi32) into int64 and
- * carried in two int64 lane accumulators (associativity over int64 is
- * exact; |a*b| <= ~2^28 and N <= 1024 so the running sum stays well within
- * int64). */
-static int64_t simd_dot_i32(const int32_t *a, const int32_t *b, unsigned n)
-{
-#    if defined(__AVX512F__)
-    __m512i acc_e = _mm512_setzero_si512();
-    __m512i acc_o = _mm512_setzero_si512();
-    unsigned k;
-    for (k = 0; k < n; k += 16) {
-        __m512i va = _mm512_loadu_si512((const void *)&a[k]);
-        __m512i vb = _mm512_loadu_si512((const void *)&b[k]);
-        /* even 32-bit lanes -> eight signed 64-bit products */
-        acc_e = _mm512_add_epi64(acc_e, _mm512_mul_epi32(va, vb));
-        /* odd lanes shifted into even slots -> eight more products */
-        __m512i ao = _mm512_srli_epi64(va, 32);
-        __m512i bo = _mm512_srli_epi64(vb, 32);
-        acc_o = _mm512_add_epi64(acc_o, _mm512_mul_epi32(ao, bo));
-    }
-    return _mm512_reduce_add_epi64(_mm512_add_epi64(acc_e, acc_o));
-#    else
-    __m256i acc_e = _mm256_setzero_si256();
-    __m256i acc_o = _mm256_setzero_si256();
-    unsigned k;
-    for (k = 0; k < n; k += 8) {
-        __m256i va = _mm256_loadu_si256((const __m256i *)&a[k]);
-        __m256i vb = _mm256_loadu_si256((const __m256i *)&b[k]);
-        acc_e = _mm256_add_epi64(acc_e, _mm256_mul_epi32(va, vb));
-        __m256i ao = _mm256_srli_epi64(va, 32);
-        __m256i bo = _mm256_srli_epi64(vb, 32);
-        acc_o = _mm256_add_epi64(acc_o, _mm256_mul_epi32(ao, bo));
-    }
-    __m256i s = _mm256_add_epi64(acc_e, acc_o);
-    __m128i lo = _mm256_castsi256_si128(s);
-    __m128i hi = _mm256_extracti128_si256(s, 1);
-    __m128i t = _mm_add_epi64(lo, hi);
-    return (int64_t)_mm_extract_epi64(t, 0) +
-           (int64_t)_mm_extract_epi64(t, 1);
-#    endif
-}
-
-/* in-place conditional negate of int32[n] by a uniform two's-complement
- * mask m (0 or -1): d[k] = (d[k]^m) - m.  Bit-exact to the scalar negate.
- * n is ARBITRARY (poly_shift_negacyclic calls this with the public shift
- * j, not a multiple of the vector width), so the tail is handled with an
- * AVX-512 write-mask / an AVX2 scalar remainder. */
-static void simd_cneg_i32(int32_t *d, int32_t m, unsigned n)
-{
-    unsigned k = 0;
-#    if defined(__AVX512F__)
-    __m512i vm = _mm512_set1_epi32(m);
-    for (; k + 16 <= n; k += 16) {
-        __m512i c = _mm512_loadu_si512((const void *)&d[k]);
-        c = _mm512_sub_epi32(_mm512_xor_si512(c, vm), vm);
-        _mm512_storeu_si512((void *)&d[k], c);
-    }
-    if (k < n) {
-        __mmask16 tail = (__mmask16)((1u << (n - k)) - 1u);
-        __m512i c = _mm512_maskz_loadu_epi32(tail, (const void *)&d[k]);
-        c = _mm512_sub_epi32(_mm512_xor_si512(c, vm), vm);
-        _mm512_mask_storeu_epi32((void *)&d[k], tail, c);
-    }
-#    else
-    __m256i vm = _mm256_set1_epi32(m);
-    for (; k + 8 <= n; k += 8) {
-        __m256i c = _mm256_loadu_si256((const __m256i *)&d[k]);
-        c = _mm256_sub_epi32(_mm256_xor_si256(c, vm), vm);
-        _mm256_storeu_si256((__m256i *)&d[k], c);
-    }
-    for (; k < n; ++k)
-        d[k] = (d[k] ^ m) - m;
-#    endif
-}
-
-/* z[k] -= f * v[k] over int32[N], f in {-1,+1} uniform.  Bit-exact to the
- * scalar  z -= f*v  (mullo low 32 bits == the two's-complement product).
+/* ===================================================================== *
+ *  int16 SIMD transition kernels (same interface as the scalar ones)  *
+ * ===================================================================== *
+ *
+ * Working state, per component i (N is a multiple of 32, so every loop
+ * below covers whole vectors):
+ *   z16[i][k]   = z[i].coeffs[k]                 (|z| <= IRS_Z_MAX < 2^15)
+ *   ext[i][k]   = -sk_tilde[i].coeffs[k],  k < N  (|.| <= IRS_S_MAX)
+ *   ext[i][N+k] =  sk_tilde[i].coeffs[k]
+ * The k-th coefficient of sk_tilde[i] . X^j is sk_tilde[i][k-j] for
+ * k >= j and -sk_tilde[i][N+k-j] for k < j; both cases equal
+ * ext[i][N-j+k], so the rotation is the window w = ext[i] + (N - j).
+ *
+ * The inner product uses the int16 pair multiply-add into int32 lanes.
+ * Each int32 lane, and the horizontal sum of one component, is a sum over
+ * a subset of the terms z16[i][k]*w[k], hence bounded by
+ * IRS_Z_MAX * IRS_S_L1_MAX < 2^31: int32 is exact per component and the
+ * components are added in int64.  The update z - e*w stays within
+ * IRS_Z_MAX, so the int16 subtraction never wraps.
  */
-static void simd_axpy_i32(int32_t *z, const int32_t *v, int32_t f,
-                          unsigned n)
-{
-    unsigned k;
 #    if defined(__AVX512F__)
-    __m512i vf = _mm512_set1_epi32(f);
-    for (k = 0; k < n; k += 16) {
-        __m512i zc = _mm512_loadu_si512((const void *)&z[k]);
-        __m512i vc = _mm512_loadu_si512((const void *)&v[k]);
-        zc = _mm512_sub_epi32(zc, _mm512_mullo_epi32(vc, vf));
-        _mm512_storeu_si512((void *)&z[k], zc);
-    }
+/* IRS_VEC: int16 lanes per vector. */
+#        define IRS_VEC 32
+typedef __m512i irs_vec;
+#        define irs_load(p) _mm512_loadu_si512((const void *)(p))
+#        define irs_store(p, v) _mm512_storeu_si512((void *)(p), (v))
+#        define irs_set1(x) _mm512_set1_epi16(x)
+#        define irs_zero() _mm512_setzero_si512()
+#        define irs_xor(a, b) _mm512_xor_si512((a), (b))
+#        define irs_sub16(a, b) _mm512_sub_epi16((a), (b))
+#        define irs_add32(a, b) _mm512_add_epi32((a), (b))
+#        define irs_madd(a, b) _mm512_madd_epi16((a), (b))
+static int32_t irs_hsum32(irs_vec v)
+{
+    return (int32_t)_mm512_reduce_add_epi32(v);
+}
 #    else
-    __m256i vf = _mm256_set1_epi32(f);
-    for (k = 0; k < n; k += 8) {
-        __m256i zc = _mm256_loadu_si256((const __m256i *)&z[k]);
-        __m256i vc = _mm256_loadu_si256((const __m256i *)&v[k]);
-        zc = _mm256_sub_epi32(zc, _mm256_mullo_epi32(vc, vf));
-        _mm256_storeu_si256((__m256i *)&z[k], zc);
-    }
+#        define IRS_VEC 16
+typedef __m256i irs_vec;
+#        define irs_load(p) _mm256_loadu_si256((const __m256i *)(p))
+#        define irs_store(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
+#        define irs_set1(x) _mm256_set1_epi16(x)
+#        define irs_zero() _mm256_setzero_si256()
+#        define irs_xor(a, b) _mm256_xor_si256((a), (b))
+#        define irs_sub16(a, b) _mm256_sub_epi16((a), (b))
+#        define irs_add32(a, b) _mm256_add_epi32((a), (b))
+#        define irs_madd(a, b) _mm256_madd_epi16((a), (b))
+static int32_t irs_hsum32(irs_vec v)
+{
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return (int32_t)_mm_cvtsi128_si32(s);
+}
 #    endif
+_Static_assert(N % IRS_VEC == 0, "N is a whole number of int16 vectors");
+
+/* 64-byte alignment keeps every z16 row access inside whole cache lines
+ * (the window loads at public offsets are unaligned by design). */
+typedef struct {
+    int16_t z[KVEC][N];
+    int16_t ext[KVEC][2 * N];
+} __attribute__((aligned(64))) irs_state;
+
+/* Load z16 = y and the window tables from sk_tilde (int16 exact by the
+ * value ranges above). */
+static void irs_state_load(irs_state *st, const poly y[KVEC],
+                           const poly sk_tilde[KVEC])
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k) {
+            int16_t s = (int16_t)sk_tilde[i].coeffs[k];
+            st->z[i][k] = (int16_t)y[i].coeffs[k];
+            st->ext[i][k] = (int16_t)-s;
+            st->ext[i][N + k] = s;
+        }
+}
+
+/* Write the working z back to the output polynomials. */
+static void irs_state_store(poly z[KVEC], const irs_state *st)
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k)
+            z[i].coeffs[k] = st->z[i][k];
+}
+
+/* t = <z16, sk_tilde . X^j>. */
+static int64_t irs_dot(const irs_state *st, unsigned int j)
+{
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        const int16_t *z = st->z[i];
+        const int16_t *w = st->ext[i] + (N - j);
+        irs_vec a = irs_zero();
+        for (k = 0; k < N; k += IRS_VEC)
+            a = irs_add32(a, irs_madd(irs_load(z + k), irs_load(w + k)));
+        acc += irs_hsum32(a);
+    }
+    return acc;
+}
+
+/* z16 <- z16 - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also
+ * return t = <z16_new, sk_tilde . X^jn> from the same pass (jn == N skips
+ * the inner product and returns 0).  The secret sign e enters only as the
+ * mask m (0 for e = +1, all-ones for e = -1): e*w = (w ^ m) - m. */
+static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
+                              unsigned int jn)
+{
+    const irs_vec m = irs_set1((int16_t)(0u - ((uint32_t)e >> 31)));
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        int16_t *z = st->z[i];
+        const int16_t *wp = st->ext[i] + (N - jp);
+        /* jn is public: the branch leaks nothing. */
+        if (jn < N) {
+            const int16_t *wn = st->ext[i] + (N - jn);
+            irs_vec a = irs_zero();
+            for (k = 0; k < N; k += IRS_VEC) {
+                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
+                irs_vec zk = irs_sub16(irs_load(z + k), d);
+                irs_store(z + k, zk);
+                a = irs_add32(a, irs_madd(zk, irs_load(wn + k)));
+            }
+            acc += irs_hsum32(a);
+        } else {
+            for (k = 0; k < N; k += IRS_VEC) {
+                irs_vec d = irs_sub16(irs_xor(irs_load(wp + k), m), m);
+                irs_store(z + k, irs_sub16(irs_load(z + k), d));
+            }
+        }
+    }
+    return acc;
+}
+#else  /* scalar kernels, identical to ref */
+/* ===================================================================== *
+ *  Transition kernels on a working copy of z                            *
+ * ===================================================================== *
+ *
+ * The state holds z and, per component i, the window table
+ *   ext[i][k] = -sk_tilde[i][k],  ext[i][N+k] = sk_tilde[i][k]  (k < N).
+ * In R = Z[X]/(X^n+1) the k-th coefficient of sk_tilde . X^j is
+ * sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for k < j; both equal
+ * ext[i][N-j+k], so sk_tilde . X^j is the contiguous window
+ * ext[i] + (N - j) and no rotation is ever formed.  j is public (a
+ * challenge index), so the window offsets leak nothing.  The update of one
+ * transition and the inner product of the next one share a single pass
+ * over z.  Each component sum of an inner product fits int32 (see the
+ * value ranges above); the components are summed in int64.
+ */
+typedef struct {
+    int32_t z[KVEC][N];
+    int32_t ext[KVEC][2 * N];
+} irs_state;
+
+/* Load z = y and the window tables of sk_tilde. */
+static void irs_state_load(irs_state *st, const poly y[KVEC],
+                           const poly sk_tilde[KVEC])
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k) {
+            st->z[i][k] = y[i].coeffs[k];
+            st->ext[i][k] = -sk_tilde[i].coeffs[k];
+            st->ext[i][N + k] = sk_tilde[i].coeffs[k];
+        }
+}
+
+/* Write the working z back to the output polynomials. */
+static void irs_state_store(poly z[KVEC], const irs_state *st)
+{
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i)
+        for (k = 0; k < N; ++k)
+            z[i].coeffs[k] = st->z[i][k];
+}
+
+/* t = <z, sk_tilde . X^j>. */
+static int64_t irs_dot(const irs_state *st, unsigned int j)
+{
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        const int32_t *z = st->z[i];
+        const int32_t *w = st->ext[i] + (N - j);
+        int32_t sum = 0;
+        for (k = 0; k < N; ++k)
+            sum += z[k] * w[k];
+        acc += sum;
+    }
+    return acc;
+}
+
+/* z <- z - e * (sk_tilde . X^jp) for e in {-1,+1}; if jn < N, also return
+ * t = <z_new, sk_tilde . X^jn> from the same pass (jn == N skips the inner
+ * product and returns 0). */
+static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
+                              unsigned int jn)
+{
+    int64_t acc = 0;
+    unsigned i, k;
+    for (i = 0; i < KVEC; ++i) {
+        int32_t *z = st->z[i];
+        const int32_t *wp = st->ext[i] + (N - jp);
+        /* jn is public: the branch leaks nothing. */
+        if (jn < N) {
+            const int32_t *wn = st->ext[i] + (N - jn);
+            int32_t sum = 0;
+            for (k = 0; k < N; ++k) {
+                z[k] -= e * wp[k];
+                sum += z[k] * wn[k];
+            }
+            acc += sum;
+        } else {
+            for (k = 0; k < N; ++k)
+                z[k] -= e * wp[k];
+        }
+    }
+    return acc;
 }
 #endif /* SHUTTLE_IRS_SIMD */
-
-/*
- * t = <y, v> = sum over KVEC polys, n coeffs each.  |y| <= ~5000 (wide
- * Gaussian ~11 sigma of r=825), |v| <= ||sk_tilde||_inf <= ~26 per coeff,
- * so |t| <= KVEC*N*5000*26 ~ 2^28; int64 is safe (the V-tail term -m^2 V
- * with m<=28 dominates the boundary magnitude, still well within int64).
- */
-static int64_t inner_y_v(const poly y[KVEC], const poly v[KVEC])
-{
-#if defined(SHUTTLE_IRS_SIMD)
-    int64_t acc = 0;
-    unsigned i;
-    for (i = 0; i < KVEC; ++i)
-        acc += simd_dot_i32(y[i].coeffs, v[i].coeffs, N);
-    return acc;
-#else
-    int64_t acc = 0;
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i)
-        for (k = 0; k < N; ++k)
-            acc += (int64_t)y[i].coeffs[k] * (int64_t)v[i].coeffs[k];
-    return acc;
-#endif
-}
-
-/*
- * v <- sk_tilde . X^j  in R = Z[X]/(X^n+1): a negacyclic right-rotation by
- * j, negating the part that wraps past degree n.  Per-component over all
- * KVEC polys: v[i].coeffs[k] = (k >= j) ?  sk_tilde[i].coeffs[k-j] :
- * -sk_tilde[i].coeffs[n + k - j]. (j is PUBLIC -- it is a challenge index
- * -- so the index arithmetic is fine; the from-scratch rotation is the KAT
- * reference, S10.)
- *
- * SIMD form: the rotation is two contiguous blocks per poly -- the high
- * [j,N) coeffs copy src[0..N-j) verbatim, the low [0,j) coeffs copy the
- * wrapped tail src[N-j..N) negated.  We memcpy the high block (no
- * arithmetic) and copy-then-conditional-negate the low block; the negate
- * is the same (x^(-1))-(-1) = -x two's-complement form as the scalar, so
- * the result is bit-identical.  (j is PUBLIC, so the block lengths leak
- * nothing secret.)
- */
-static void poly_shift_negacyclic(poly v[KVEC], const poly src[KVEC],
-                                  unsigned int j)
-{
-#if defined(SHUTTLE_IRS_SIMD)
-    unsigned i;
-    for (i = 0; i < KVEC; ++i) {
-        const int32_t *s = src[i].coeffs;
-        int32_t *d = v[i].coeffs;
-        /* high block: d[j..N) = s[0..N-j)  (verbatim copy). */
-        memcpy(d + j, s, (size_t)(N - j) * sizeof(int32_t));
-        /* low block: d[0..j) = -s[N-j..N)  (copy then negate; j is the
-         * public shift, handled to arbitrary length by simd_cneg_i32). */
-        memcpy(d, s + (N - j), (size_t)j * sizeof(int32_t));
-        simd_cneg_i32(d, -1, j);
-    }
-#else
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i) {
-        for (k = 0; k < j; ++k)
-            v[i].coeffs[k] = -src[i].coeffs[N + k - j];
-        for (k = j; k < N; ++k)
-            v[i].coeffs[k] = src[i].coeffs[k - j];
-    }
-#endif
-}
-
-/* z[i] -= flag * v[i]  for every coeff, flag in {-1,+1}, branchless.
- * Interval hit (flag=+1) applies y-v, matching pv(y) = Prob(return y-v).
- */
-static void poly_axpy_flag(poly z[KVEC], const poly v[KVEC], int64_t flag)
-{
-    int32_t f = (int32_t)flag; /* -1 or +1 */
-#if defined(SHUTTLE_IRS_SIMD)
-    unsigned i;
-    for (i = 0; i < KVEC; ++i)
-        simd_axpy_i32(z[i].coeffs, v[i].coeffs, f, N);
-#else
-    unsigned i, k;
-    for (i = 0; i < KVEC; ++i)
-        for (k = 0; k < N; ++k)
-            z[i].coeffs[k] -= f * v[i].coeffs[k];
-#endif
-}
 
 /* ===================================================================== *
  *  The u fixed-point form                                                *
@@ -508,47 +573,32 @@ static __int128 sampler_u_to_u_q44(sampler_u_res ell)
  * ===================================================================== */
 
 /*
- * R_transition: draw ell from SamplerU(ctx) (already drawn and passed in
- * by the caller so the x2 batch can be wired -- see reject_sample), form
- * u, sign-normalize v so t = <y,v> > 0, run the 15 boundary-pair interval
- * tests, and apply z <- z - flag*v.  `v` is the shift sk_tilde.X^j; it is
- * mutated (sign-normalized) in place.  z is mutated.
+ * R_decide: given t = <z, v> for the unnormalized shift v = sk_tilde.X^j,
+ * V = ||v||^2 and the SamplerU draw ell, return the signed step e in
+ * {-1,+1} such that the transition is z <- z - e*v.
+ *
+ * Algorithm alg:Ryv first sign-normalizes v to sigma*v with sigma = -1 iff
+ * t <= 0 (so that <z, sigma*v> > 0), then picks flag in {-1,+1} from the
+ * 15 boundary-pair interval tests and applies z <- z - flag*(sigma*v).
+ * Folding sigma into the returned step, e = flag*sigma, gives the same z
+ * without ever negating v.
  *
  * Branchless throughout: the t<=0 flip and the flag selection use
  * two's-complement masks; the loop runs all 15 pairs with no early exit.
  */
-static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
-                         sampler_u_res ell)
+static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
 {
     __int128 u = sampler_u_to_u_q44(ell);
-    int64_t t = inner_y_v(z, v);
     int64_t flagmask; /* sign-normalize: flip iff t <= 0 (spec uses <=) */
     int64_t flag64;
     unsigned i;
 
     /*
      * Sign-normalize so t > 0.  The spec condition is t <= 0 (inclusive at
-     * 0).  flipmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
+     * 0).  flagmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
      * (for in-range t); it MUST flip at t == 0 to match the spec's <=.
-     * Negate per-coeff via two's complement (x ^ mask) - mask, and t
-     * likewise.
      */
-    flagmask = (t - 1) >> 63; /* -1 iff t <= 0, else 0 */
-    {
-        int32_t m32 = (int32_t)flagmask; /* 0 or -1 */
-#if defined(SHUTTLE_IRS_SIMD)
-        unsigned ii;
-        for (ii = 0; ii < KVEC; ++ii)
-            simd_cneg_i32(v[ii].coeffs, m32, N);
-#else
-        unsigned k, ii;
-        for (ii = 0; ii < KVEC; ++ii)
-            for (k = 0; k < N; ++k) {
-                int32_t c = v[ii].coeffs[k];
-                v[ii].coeffs[k] = (c ^ m32) - m32; /* c, or -c iff mask */
-            }
-#endif
-    }
+    flagmask = (t - 1) >> 63;      /* -1 iff t <= 0, else 0 */
     t = (t ^ flagmask) - flagmask; /* |t| (now t > 0) */
 
     /*
@@ -578,7 +628,8 @@ static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
         flag64 = (flag64 & ~cond) | ((int64_t)1 & cond);
     }
 
-    poly_axpy_flag(z, v, flag64);
+    /* e = flag * sigma with sigma = 1 + 2*flagmask in {+1,-1}. */
+    return (int32_t)(flag64 * (1 + 2 * flagmask));
 }
 
 /* ===================================================================== *
@@ -588,18 +639,17 @@ static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
 void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
                    const poly *c, const poly sk_tilde[KVEC])
 {
-    poly v[KVEC];
-    int64_t V;
-    unsigned j;
+    int64_t V, t;
+    unsigned j, cnt = 0, s;
+    irs_state st;
+    /* Support of the public challenge c in ascending order. */
+    unsigned short jl[N];
     /* ONE bulk PRNG buffer for the whole IRS (tau*18 bytes, deterministic
      * and public in length).  Drawn once, sliced 18 bytes per transition.
      */
     uint8_t buf[IRS_BULK_BYTES];
-    size_t cur =
-        0; /* byte cursor into buf; advances by 18 per transition */
-
-    /* z <- y  (copy; y may alias z safely after this). */
-    memcpy(z, y, KVEC * sizeof(poly));
+    /* Byte cursor into buf; advances by 18 per transition. */
+    size_t cur = 0;
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
@@ -613,25 +663,29 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
     irs_bulk_fill(ctx, buf, IRS_BULK_BYTES);
 
     /*
-     * Strict ascending traversal j = 0..n-1, transition iff c[j] == 1.
-     * c is PUBLIC, so this branch is a whitelisted public-data
-     * branch (irs.h leakage note).  Each matching j consumes the NEXT
-     * 18-byte slice of buf (10 exponent + 8 mantissa) in ascending-j
-     * order, decodes it to ell via sampler_u_decode (no XOF, pure
-     * CLZ/mantissa/ApproxLog), and applies one R transition.  Exactly tau
-     * slices are consumed (rejection-free), so the cursor ends at tau*18
-     * == IRS_BULK_BYTES.
+     * Strict ascending traversal of the indices j with c[j] == 1.  c is
+     * PUBLIC, so the branch that collects them is a whitelisted
+     * public-data branch (irs.h leakage note).  Transition s consumes the
+     * NEXT 18-byte slice of buf (10 exponent + 8 mantissa), decodes it to
+     * ell via sampler_u_decode (no XOF, pure CLZ/mantissa/ApproxLog),
+     * decides the signed step e from t = <z, sk_tilde . X^j> and applies
+     * z <- z - e * sk_tilde . X^j.  Exactly tau slices are consumed
+     * (rejection-free), so the cursor ends at tau*18 == IRS_BULK_BYTES.
+     * y may alias z: z is written only after the last transition.
      */
-    for (j = 0; j < N; ++j) {
-        if (c->coeffs[j] == 1) {
-            sampler_u_res ell =
-                sampler_u_decode(buf + cur, buf + cur + 10);
-            cur += IRS_BLOCK_BYTES;
-            poly_shift_negacyclic(v, sk_tilde, j); /* v = sk_tilde . X^j */
-            R_transition(z, v, V, ell);
-        }
+    for (j = 0; j < N; ++j)
+        if (c->coeffs[j] == 1)
+            jl[cnt++] = (unsigned short)j;
+    irs_state_load(&st, y, sk_tilde);
+    t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
+    for (s = 0; s < cnt; ++s) {
+        sampler_u_res ell = sampler_u_decode(buf + cur, buf + cur + 10);
+        int32_t e = R_decide(t, V, ell);
+        cur += IRS_BLOCK_BYTES;
+        t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
-    shuttle_zeroize(v, sizeof(v));
+    irs_state_store(z, &st);
+    shuttle_zeroize(&st, sizeof(st));
     shuttle_zeroize(buf, sizeof(buf));
     shuttle_zeroize(ctx, sizeof(*ctx));
 }
