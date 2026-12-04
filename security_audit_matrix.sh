@@ -46,8 +46,10 @@ run_group() {
                     printf 'BUILDFAIL backend=%s mode=%s\n' "$backend" "$mode"
                     exit 1
                 fi
-                "$backend/$bin"
+                run_rc=0
+                "$backend/$bin" || run_rc=$?
                 printf '\n'
+                [ "$run_rc" = 0 ]
             } >> "$report" 2>&1 || status=FAIL
         done
     done

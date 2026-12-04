@@ -28,47 +28,33 @@
  */
 #include "poly_ntt.h"
 
-static int s_ntt_inited = 0;
-static void ensure_init(void)
-{
-    if (!s_ntt_inited) {
-        ntt_ref_init();
-        s_ntt_inited = 1;
-    }
-}
-
 /* ===================================================================== *
  *  Scheme-facing shim: CANONICAL / scalar convention (byte-exact).      *
  * ===================================================================== */
 
 void poly_ntt(poly16 *a)
 {
-    ensure_init();
     ntt_ref(a->coeffs);
 }
 
 void poly_invntt_tomont(poly16 *a)
 {
-    ensure_init();
     invntt_tomont_ref(a->coeffs);
 }
 
 void poly_pointwise_montgomery(poly16 *c, const poly16 *a, const poly16 *b)
 {
-    ensure_init();
     pointwise_ref(a->coeffs, b->coeffs, c->coeffs);
 }
 
 void poly_ntt_canonical(poly16 *a)
 {
-    ensure_init();
     ntt_ref(a->coeffs);
 }
 
 void poly_ntt_import(poly16 *a)
 {
-    (void)
-        a; /* no-op (poly_ntt is canonical); real nttunpack below */
+    (void)a; /* no-op (poly_ntt is canonical); real nttunpack below */
 }
 
 /* ===================================================================== *

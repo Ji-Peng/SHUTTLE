@@ -28,8 +28,8 @@ MODES ?= 128 256 512
 # oracle (test_ntt) REPLACED by the AVX-512 NTT driver (test_ntt_avx512); see
 # the note in avx2/Makefile (test_ntt's naive readback is wrong for the SIGNED
 # mode-128 lazy lane; test_ntt_avx512 uses the per-config smod readback).
-TESTS ?= t_params test_xof t_reduce test_ntt_avx512 test_pack test_sampler \
-         test_approx test_samplers test_irs test_rounding test_rans test_sign test_kat
+TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt_avx512 test_pack test_sampler \
+         test_approx test_samplers test_irs test_rounding test_rans test_sign test_api_bounds test_kat
 CC    ?= gcc
 
 # avx2 perf flags MINUS -mno-avx512f, PLUS the AVX-512 subsets (F/BW/DQ/VL +
@@ -67,12 +67,9 @@ KAT_XOF  = symmetric.c fips202.c ../ref/drng.c ../ref/auxfunc.c
 # for the round-constant table keccakf1600x8.c reuses.)
 NWAY_XOF = symmetric_avx512.c fips202x8.c keccakf1600x8.c
 else
-XOF_SRCS = symmetric.c ../ref/drng.c ../ref/auxfunc.c
-KAT_XOF  = $(XOF_SRCS)
-# N-way (16-way SM3) XOF kernels for the later-step batched refills.
-# symmetric_avx512.c = the xof*_avx512_* wrappers; drng_avx512.c = the 16-way
-# SM3 Hash-DRBG; auxfunc_avx512.c = the 16-way SM3 core it calls.  (Scalar
-# drng.c/auxfunc.c already in XOF_SRCS for the seeding DRBG.)
+XOF_SRCS = symmetric.c sm3xof.c
+KAT_XOF  = $(XOF_SRCS) ../ref/drng.c ../ref/auxfunc.c
+# N-way (16-way SM3) XOF kernels for the batched refills.
 NWAY_XOF = symmetric_avx512.c drng_avx512.c auxfunc_avx512.c
 endif
 
@@ -95,6 +92,7 @@ endif
 SH_SRCS = \
 't_params=' \
 "test_xof=$(XOF_SRCS)" \
+'test_sm3xof=sm3xof.c ../ref/drng.c' \
 't_reduce=reduce.c' \
 'test_ntt_avx512=poly_ntt.c reduce.c' \
 'test_pack=packing.c poly.c reduce.c rans.c' \
@@ -105,6 +103,7 @@ SH_SRCS = \
 'test_rounding=rounding.c reduce.c poly.c poly_ntt.c packing.c rans.c' \
 'test_rans=packing.c poly.c reduce.c rans.c' \
 "test_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_api_bounds=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)" \
 "test_kat=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)"
 
 # Per-set NTT vendoring: a case $$m picks $qs; when a test's srcs contain
@@ -148,7 +147,7 @@ all:
 	        *polyvec.c*) extra="$$extra $(NWAY_XOF)";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW";; esac; \
+	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
@@ -215,11 +214,11 @@ check-consts:
 SM3_AVX512 := -mavx512f -mavx512bw -mavx512dq -mavx512vl -mbmi2
 sm3-test:
 	@mkdir -p $(BINDIR)
-	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I../ref \
+	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I. -I../ref \
 	   test_avx512.c auxfunc_avx512.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx512 2>/dev/null \
 	   && $(BINDIR)/sm3_test_avx512 || echo "sm3-test: build deferred (SM3 sources)"
-	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I../ref \
-	   test_drng_avx512.c drng_avx512.c auxfunc_avx512.c ../ref/drng.c -o $(BINDIR)/sm3_test_drng_avx512 2>/dev/null \
+	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I. -I../ref \
+	   test_drng_avx512.c drng_avx512.c auxfunc_avx512.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx512 2>/dev/null \
 	   && $(BINDIR)/sm3_test_drng_avx512 || echo "sm3-test(drng): build deferred (SM3 sources)"
 
 # ===================================================================== #

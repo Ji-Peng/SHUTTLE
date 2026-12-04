@@ -46,6 +46,7 @@
 #include "approx_exp.h" /* approx_exp_accept_q64_x4, approx_exp_accept_q64 */
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* */
 #include "test/prof.h" /* PT_G_SHAKE/BASESAMP/APPROXEXP/FINAL -- ((void)0) unless PROF_TIME */
+#include "zeroize.h"
 
 #ifdef MEASURE_JK
 /* OFF-PATH measurement hook (gated; zero effect on normal builds): count
@@ -107,6 +108,8 @@ void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
     put_le32(in + 1 + SEEDBYTES + 2, kappa);
     xof256_init(&ctx, in, sizeof(in));
     xof256_squeeze(&ctx, T, EXPAND_SEEDS_BYTES);
+    shuttle_zeroize(in, sizeof(in));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *
@@ -133,6 +136,8 @@ void expand_signing_seeds(uint8_t seedY[SEEDBYTES],
     off += 4;
     xof256_init(&ctx, in, off);
     xof256_squeeze(&ctx, seedY, SEEDBYTES);
+    shuttle_zeroize(in, sizeof(in));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *
@@ -328,6 +333,7 @@ void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
     memcpy(nonce + 1, seed, seedlen);
     put_le16(nonce + 1 + seedlen, gs->lane);
     xof256_init(&gs->ctx, nonce, 1 + seedlen + 2);
+    shuttle_zeroize(nonce, sizeof(nonce));
 }
 
 /* Draw one tag/fill-sized block in ONE xof256 squeeze off the persisted
@@ -389,6 +395,7 @@ static void noise_minibatch(gauss_stream *gs, int32_t *dst, size_t *cnt,
             dst[(*cnt)++] = r;
     }
     gs->pos += NOISE_MINIBATCH_RAND_BYTES; /* WHOLE tail consumed */
+    shuttle_zeroize(mag, sizeof(mag));
 }
 
 void expand_s(poly s1s2[ELL + EM],
@@ -432,6 +439,7 @@ void expand_s(poly s1s2[ELL + EM],
 #ifdef MEASURE_JK
         shuttle_jk_end();
 #endif
+        shuttle_zeroize(&gs, sizeof(gs));
     }
 }
 
@@ -542,17 +550,22 @@ void gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
         for (j = 0; j < GAUSS_BATCH; j++) {
             int32_t r;
             uint32_t done = ct_is_zero_u32((uint32_t)(count - coefcnt));
-            uint32_t d = (uint32_t)ct_sel_i32(
-                done, (int32_t)dummy, (int32_t)coefcnt);
+            uint32_t d = (uint32_t)ct_sel_i32(done, (int32_t)dummy,
+                                              (int32_t)coefcnt);
             uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
             uint32_t fold = (uint32_t)(foldp[j >> 3] >> (j & 7)) & 1u;
             if (gauss_finalize(&r, x[j], yv[j], phat[j],
-                               tailp + (size_t)j * GAUSS_RAND_BYTES,
-                               sgn, fold) && coefcnt < count)
+                               tailp + (size_t)j * GAUSS_RAND_BYTES, sgn,
+                               fold) &&
+                coefcnt < count)
                 dst[coefcnt++] = r;
         }
         gs->pos += SAMPLE_Y_RAND_BYTES;
+        shuttle_zeroize(x, sizeof(x));
+        shuttle_zeroize(yv, sizeof(yv));
+        shuttle_zeroize(phat, sizeof(phat));
     }
+    shuttle_zeroize(signs, sizeof(signs));
 }
 
 void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
@@ -582,5 +595,6 @@ void sample_y(poly y[KVEC], const uint8_t seedY[SEEDBYTES])
 #ifdef MEASURE_JK
         shuttle_jk_end();
 #endif
+        shuttle_zeroize(&gs, sizeof(gs));
     }
 }

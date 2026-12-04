@@ -150,7 +150,7 @@ REF_SRCS = [
 ]
 # Per-XOF additional secret-handling sources (the XOF backend itself).
 XOF_SRCS = {
-    "ngcc": ["drng.c", "auxfunc.c"],   # SM3 Hash-DRBG + pseudoXOF (NGCC infra)
+    "ngcc": ["sm3xof.c"],              # scheme-owned SM3 Hash_DRBG XOF
     "sha3": ["fips202.c"],             # Keccak/SHAKE (SHA3_MODE only)
 }
 # AVX N-way XOF additions (the scalar XOF lives in REF_SRCS+XOF_SRCS; these are

@@ -1,62 +1,45 @@
 /*
-The software is provided by the Institute of Commercial Cryptography
-Standards (ICCS), and is used for algorithm submissions in the
-Next-generation Commercial Cryptographic Algorithms Program (NGCC).
-
-ICCS doesn't represent or warrant that the operation of the software will
-be uninterrupted or error-free in all cases. ICCS will take no
-responsibility for the use of the software or the results thereof, if the
-software is used for any other purposes.
-*/
-
-/*
- * 16-way (AVX512) SM3 Hash-DRBG.
+ * drng_avx512.h -- 16-way (AVX-512) SM3 Hash_DRBG XOF for SHUTTLE (NGCC
+ * mode).
  *
- * Same DRBG as SHUTTLE/ref/drng.c, run for 16 independent instances at
- * once on top of the 16-way sm3hash_avx512() core. Output is
- * byte-identical to running the scalar
- * init_random_number()/get_random_number() once per lane.
+ * Evaluates 16 independent SM3 Hash_DRBG XOF instances in parallel on top
+ * of sm3hash_avx512(). Output and evolved per-lane (V, C, ctr) state match
+ * running the scalar sm3xof_init() / sm3xof_squeeze() once per lane.
  *
- * seed_len_bytes / random_number_len_bits are SHARED across the 16 lanes;
- * seed[] / random_number[] are per-lane.
- *
- * Caller contract (NOTHING is validated): all 16 lane pointers must be
- * non-NULL; seed[k] holds >= seed_len_bytes bytes; random_number[k] holds
- * >= (random_number_len_bits + 7) / 8 bytes.
+ * Caller contract: seed_len and out_len are shared across all 16 lanes;
+ * seed[k] and out[k] are valid per-lane pointers. Uses fixed-size stack
+ * buffers only (no dynamic allocation and no error path).
  */
+#ifndef SHUTTLE_DRNG_AVX512_H
+#define SHUTTLE_DRNG_AVX512_H
 
-#ifndef DRNG_AVX512_H
-#define DRNG_AVX512_H
+#include <stddef.h>
+#include <stdint.h>
 
-#include "drng.h" /* SEEDLEN, scalar DRNG_ctx (resolved via -I../ref) */
+#include "sm3xof.h"
 
-#define DRNG_WAY_AVX512 16
+#define SM3XOF_WAY_AVX512 16
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/// 16-lane DRBG working state (one independent instance per lane).
 typedef struct {
-    unsigned char V[DRNG_WAY_AVX512][SEEDLEN];
-    unsigned char C[DRNG_WAY_AVX512][SEEDLEN];
-    unsigned char reseed_counter[DRNG_WAY_AVX512][SEEDLEN];
-} DRNG_ctx_avx512;
+    uint8_t V[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
+    uint8_t C[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
+    uint8_t ctr[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
+} sm3xof_ctx_avx512;
 
-/// @brief Instantiate 16 DRBG instances from per-lane seeds.
-int init_random_number_avx512(
-    DRNG_ctx_avx512 *drng,
-    const unsigned char *const seed[DRNG_WAY_AVX512],
-    unsigned long long seed_len_bytes);
+void sm3xof_avx512_init(sm3xof_ctx_avx512 *ctx,
+                        const uint8_t *const seed[SM3XOF_WAY_AVX512],
+                        size_t seed_len);
 
-/// @brief Generate pseudo-random bytes for 16 instances and advance state.
-int get_random_number_avx512(
-    DRNG_ctx_avx512 *drng,
-    unsigned char *const random_number[DRNG_WAY_AVX512],
-    unsigned long long random_number_len_bits);
+void sm3xof_avx512_squeeze(sm3xof_ctx_avx512 *ctx,
+                           uint8_t *const out[SM3XOF_WAY_AVX512],
+                           size_t out_len);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* DRNG_AVX512_H */
+#endif /* SHUTTLE_DRNG_AVX512_H */

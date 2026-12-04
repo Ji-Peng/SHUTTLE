@@ -1,24 +1,27 @@
 /*
- * parser_negative.c -- negative parser corpus for SHUTTLE verify (P13 PARSE-1).
+ * parser_negative.c -- negative parser corpus for SHUTTLE verify (P13
+ * PARSE-1).
  *
- * The verifier on a malformed signature MUST be a DETERMINISTIC PUBLIC REJECT
- * (crypto_sign_verify != 0), never a crash and never an accept of corrupted
- * material. This cleanly separates verify-side parser branches from secret
- * branches (SECRET_PUBLIC_AUDIT Verify/rANS/Packing). The corpus covers:
+ * The verifier on a malformed signature MUST be a DETERMINISTIC PUBLIC
+ * REJECT (crypto_sign_verify != 0), never a crash and never an accept of
+ * corrupted material. This cleanly separates verify-side parser branches
+ * from secret branches (SECRET_PUBLIC_AUDIT Verify/rANS/Packing). The
+ * corpus covers:
  *   - wrong length (too short / too long / off-by-one) -> usage error (-2)
  *   - flipped seedC bytes -> challenge mismatch -> reject (-1)
  *   - zeroed / all-0xFF signature body -> reject
- *   - rANS-region mutations (K15: container length byte, reserve/padding, the
- *     interior state bytes -- at least 6 distinct mutations) -> reject
- *   - hint-region mutations targeting the non-power-of-2 hint range (K14: a
- *     decoded hint >= H_h must REJECT, NEVER be reduced mod H_h)
- * Every case asserts a nonzero return and (under no sanitizer crash) survival.
+ *   - rANS-region mutations (K15: container length byte, reserve/padding,
+ * the interior state bytes -- at least 6 distinct mutations) -> reject
+ *   - hint-region mutations targeting the non-power-of-2 hint range (K14:
+ * a decoded hint >= H_h must REJECT, NEVER be reduced mod H_h) Every case
+ * asserts a nonzero return and (under no sanitizer crash) survival.
  *
  * Build (per mode m), default rANS path (NOT -DSIG_RAW: the rANS K15 cases
  * need the real wire format):
- *   gcc -O2 -std=c99 -I. -Itest -I../tools -Intt/<qset> -DDISABLE_NAMESPACE=1 \
- *       -DSHUTTLE_MODE=<m> test/parser_negative.c <full sign source list> \
- *       -o out/parser_negative_<m>
+ *   gcc -O2 -std=c99 -I. -Itest -I../tools -Intt/<qset>
+ * -DDISABLE_NAMESPACE=1 \
+ *       -DSHUTTLE_MODE=<m> test/parser_negative.c <full sign source list>
+ * \ -o out/parser_negative_<m>
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -29,9 +32,11 @@
 #include "params.h"
 #include "rans.h"
 
-int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk, const uint8_t xi[SEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                              size_t mlen, const uint8_t *sk,
+int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
+                           const uint8_t xi[SEEDBYTES]);
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk,
                               const uint8_t rnd[SEEDBYTES]);
 
 static int g_fails;
@@ -45,7 +50,8 @@ static void fill_pat(uint8_t *p, size_t n, uint8_t base)
 
 /* Assert: verifying (sig[0..len)) against (pk, msg) REJECTS (nonzero). */
 static void expect_reject(const char *name, const uint8_t *sig, size_t len,
-                          const uint8_t *msg, size_t mlen, const uint8_t *pk)
+                          const uint8_t *msg, size_t mlen,
+                          const uint8_t *pk)
 {
     g_cases++;
     int v = crypto_sign_verify(sig, len, msg, mlen, pk);
@@ -62,7 +68,7 @@ int main(void)
     uint8_t *pk = malloc(CRYPTO_PUBLICKEYBYTES);
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(CRYPTO_BYTES);
-    uint8_t *mut = malloc(CRYPTO_BYTES + 16);
+    uint8_t *mut = malloc(SIG_RAW_PACKED_BYTES + 16);
     uint8_t xi[SEEDBYTES], rnd[SEEDBYTES];
     uint8_t msg[40];
     size_t sl = 0;
@@ -82,7 +88,8 @@ int main(void)
         puts("parser_negative: keygen failed");
         return 2;
     }
-    if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg, sk, rnd) != 0) {
+    if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg, sk, rnd) !=
+        0) {
         puts("parser_negative: sign failed");
         return 2;
     }
@@ -94,13 +101,20 @@ int main(void)
     printf("positive control: genuine sig (len=%zu) verifies\n", sl);
 
     /* ---- length mutations ---- */
+    memset(mut, 0x00, SIG_RAW_PACKED_BYTES + 16);
+    memcpy(mut, sig, sl);
     expect_reject("len-1", sig, sl - 1, msg, sizeof msg, pk);
-    expect_reject("len+1", sig, sl + 1, msg, sizeof msg, pk);
+    expect_reject("len+1", mut, sl + 1, msg, sizeof msg, pk);
     expect_reject("len/2", sig, sl / 2, msg, sizeof msg, pk);
     expect_reject("len0", sig, 0, msg, sizeof msg, pk);
-    expect_reject("len=CRYPTO_BYTES", sig, CRYPTO_BYTES, msg, sizeof msg, pk);
+    expect_reject("len=SIG_RAW_PACKED_BYTES", mut, SIG_RAW_PACKED_BYTES,
+                  msg, sizeof msg, pk);
+    expect_reject("null-sig", NULL, sl, msg, sizeof msg, pk);
+    expect_reject("null-pk", sig, sl, msg, sizeof msg, NULL);
+    expect_reject("null-msg-nonzero", sig, sl, NULL, sizeof msg, pk);
 
-    /* ---- seedC (challenge) mutations: byte flips in [0, CHALLENGESEEDBYTES) ---- */
+    /* ---- seedC (challenge) mutations: byte flips in [0,
+     * CHALLENGESEEDBYTES) ---- */
     memcpy(mut, sig, sl);
     mut[0] ^= 0x01;
     expect_reject("seedC[0]^1", mut, sl, msg, sizeof msg, pk);
@@ -116,18 +130,20 @@ int main(void)
 
     /* ---- rANS-region mutations (K15): the bytes AFTER seedC are the rANS
      * container (rlen + state + reserve/padding). At least 6 distinct
-     * single/multi-byte mutations into the body -> decode-fail / non-canonical
-     * state / support / re-encode mismatch -> REJECT. ---- */
+     * single/multi-byte mutations into the body -> decode-fail /
+     * non-canonical state / support / re-encode mismatch -> REJECT. ----
+     */
     {
-        size_t body_off = CHALLENGESEEDBYTES; /* first rANS container byte */
+        size_t body_off =
+            CHALLENGESEEDBYTES; /* first rANS container byte */
         size_t span = sl - body_off;
         size_t pts[6];
-        pts[0] = body_off;                 /* container length/header */
+        pts[0] = body_off; /* container length/header */
         pts[1] = body_off + 1;
         pts[2] = body_off + span / 4;
-        pts[3] = body_off + span / 2;      /* interior state */
+        pts[3] = body_off + span / 2; /* interior state */
         pts[4] = body_off + (3 * span) / 4;
-        pts[5] = sl - 1;                   /* trailing reserve/padding */
+        pts[5] = sl - 1; /* trailing reserve/padding */
         for (int i = 0; i < 6; i++) {
             char nm[32];
             memcpy(mut, sig, sl);
@@ -135,7 +151,8 @@ int main(void)
             snprintf(nm, sizeof nm, "rANS-body@%zu", pts[i]);
             expect_reject(nm, mut, sl, msg, sizeof msg, pk);
         }
-        /* zero the entire rANS container (decode must fail, never wrap). */
+        /* zero the entire rANS container (decode must fail, never wrap).
+         */
         memcpy(mut, sig, sl);
         memset(mut + body_off, 0x00, span);
         expect_reject("rANS-body-zeroed", mut, sl, msg, sizeof msg, pk);
@@ -143,17 +160,20 @@ int main(void)
         memcpy(mut, sig, sl);
         mut[sl - 1] |= 0x7F;
         mut[sl - 2] |= 0x7F;
-        expect_reject("rANS-padding-nonzero", mut, sl, msg, sizeof msg, pk);
+        expect_reject("rANS-padding-nonzero", mut, sl, msg, sizeof msg,
+                      pk);
     }
 
-    /* ---- hint-range mutation (K14): drive the decoded hint out of [0,H_h).
-     * We flip high bits across the body region that holds the hint encoding so
-     * a decoded value lands in the non-empty gap [H_h, 2^d_h); the parser must
-     * RANGE-CHECK and REJECT, never reduce mod H_h. (The exact byte is format-
-     * dependent; we sweep a window and assert at least the verify rejects.) ---- */
+    /* ---- hint-range mutation (K14): drive the decoded hint out of
+     * [0,H_h). We flip high bits across the body region that holds the
+     * hint encoding so a decoded value lands in the non-empty gap [H_h,
+     * 2^d_h); the parser must RANGE-CHECK and REJECT, never reduce mod
+     * H_h. (The exact byte is format- dependent; we sweep a window and
+     * assert at least the verify rejects.) ---- */
     {
         size_t body_off = CHALLENGESEEDBYTES;
-        for (size_t off = body_off; off < sl; off += (sl - body_off) / 4 + 1) {
+        for (size_t off = body_off; off < sl;
+             off += (sl - body_off) / 4 + 1) {
             char nm[40];
             memcpy(mut, sig, sl);
             mut[off] = 0xFE; /* push the field high (toward >= H_h) */
@@ -162,7 +182,8 @@ int main(void)
         }
     }
 
-    /* ---- wrong message (sig genuine but bound to a different msg) ---- */
+    /* ---- wrong message (sig genuine but bound to a different msg) ----
+     */
     {
         uint8_t msg2[40];
         memcpy(msg2, msg, sizeof msg2);

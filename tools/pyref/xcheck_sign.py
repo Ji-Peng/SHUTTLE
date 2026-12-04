@@ -42,7 +42,7 @@ def build_and_run(mode, ngcc, raw):
             "rans.c", "approx_exp.c", "approx_log.c", "symmetric.c",
             "ntt/%s/ntt_ref.c" % qs]
     if ngcc:
-        srcs += ["drng.c", "auxfunc.c"]
+        srcs += ["sm3xof.c"]
     else:
         srcs += ["fips202.c"]
     cmd = ["gcc", "-O2", "-std=c99",

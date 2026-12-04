@@ -26,9 +26,9 @@ int sm3hash_avx512(const unsigned char *const msg[16],
 
 The scalar trailing-block / counter / padding logic and the constant-prefix precompute are identical to the AVX2 build, and reproduce `../ref/auxfunc.c` byte-for-byte.
 
-## DRNG (16-way SM3 Hash-DRBG)
+## 16-way SM3 Hash_DRBG XOF
 
-`drng_avx512.{c,h}` mirror `../avx2/drng_avx2.{c,h}` at 16 lanes, built on `sm3hash_avx512`: `init_random_number_avx512` / `get_random_number_avx512` with a 16-lane `DRNG_ctx_avx512`. `seed_len_bytes` / `random_number_len_bits` are shared; `seed[]` / `random_number[]` are per-lane. Byte-identical (output and state) to the scalar `../ref/drng.c` run 16 times.
+`drng_avx512.{c,h}` mirrors `../avx2/drng_avx2.{c,h}` at 16 lanes, built on `sm3hash_avx512`: `sm3xof_avx512_init` / `sm3xof_avx512_squeeze` with a 16-lane `sm3xof_ctx_avx512`. `seed_len` and `out_len` are shared; `seed[]` / `out[]` are per-lane. Byte-identical (output and state) to the scalar `../ref/sm3xof.c` run 16 times.
 
 ## Build & test
 
