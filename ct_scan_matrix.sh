@@ -13,6 +13,8 @@
 #    with the secrets marked undefined, for {ref,avx2} x {gcc,clang} x
 #    {-O2,-O3,-Os} x all modes x both XOFs; fails on any secret-dependent
 #    conditional jump or memory address outside the reviewed allowlist.
+#    Run twice: with the gate's default flags and with the submission
+#    code-generation flags (no -fwrapv, -flto on the vectorized backend).
 #    Needs valgrind; CT_TAINT=0 skips it (loudly).
 set -eu
 cd "$(dirname "$0")"
@@ -41,10 +43,20 @@ done
 [ -n "$TB" ] || { echo "ct_taint: SKIP (no Valgrind-runnable backend selected)"; exit 0; }
 MODES=${CT_MODES:-128 256 512}
 [ "$MODES" = all ] && MODES="128 256 512"
-exec python3 tools/ct_taint.py \
+python3 tools/ct_taint.py \
   --backends "$TB" \
   --modes "$MODES" \
   --ccs "${CT_CCS:-gcc clang}" \
   --opts="${CT_OPTS:--O2 -O3 -Os}" \
   --xofs "${CT_XOFS:-ngcc sha3}" \
   --report "${CT_TAINT_REPORT:-test/ct_taint_matrix.txt}"
+# Same matrix with the code-generation flags of the submission packages
+# (no -fwrapv; the vectorized packages are linked with -flto), so the
+# binaries that are shipped are covered too.
+exec python3 tools/ct_taint.py --submission-flags \
+  --backends "$TB" \
+  --modes "$MODES" \
+  --ccs "${CT_CCS:-gcc clang}" \
+  --opts="${CT_OPTS:--O2 -O3 -Os}" \
+  --xofs "${CT_XOFS:-ngcc sha3}" \
+  --report "${CT_TAINT_SUBMISSION_REPORT:-test/ct_taint_submission_matrix.txt}"

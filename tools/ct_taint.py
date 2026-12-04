@@ -26,8 +26,8 @@ gate.  Each allowlist entry names the innermost frame's function and file;
 an entry may also require a specific caller to keep the match narrow.
 
 The avx512 backend cannot run under Valgrind (no AVX-512 decoder); its
-secret selects are covered by the static branch-region check in
-tools/ct_branch_regions.py.
+secret selects are covered by the static branch class of tools/ct_scan.py
+(lines marked `ct: no branch`).
 
 Usage:
     python3 tools/ct_taint.py                      # full matrix
@@ -49,6 +49,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 QSETS = {128: "q15361n256", 256: "q61441n512", 512: "q59393n1024"}
 HARNESS = ROOT / "tools" / "dudect" / "timecop_smoke.c"
+SUBMISSION_FLAGS = False
 SPINE = ["sign.c", "polyvec.c", "sampler.c", "sampler_u.c", "irs.c",
          "rounding.c", "packing.c", "poly.c", "poly_ntt.c", "reduce.c",
          "rans.c", "approx_exp.c", "approx_log.c"]
@@ -85,6 +86,27 @@ ALLOW = [
      None,
      "sampler accept bit / output counter: the accepted values are "
      "independent of the rejection pattern"),
+    # The same reviewed sites as they appear in link-time-optimized builds,
+    # where the callee is inlined across translation units and Memcheck
+    # reports the innermost frame without a function name.  They are keyed
+    # on the statement text instead of the function.
+    ("BRANCH", r".*", r"packing\.c", r"return fail \? -1 : 0;",
+     r"sign_internal",
+     "sk range check inlined into Sign (fails only on a malformed key)"),
+    ("ANY", r".*", r"polyvec\.c",
+     r"while \(j > \(uint32_t\)i\);|c->coeffs\[i\] = c->coeffs\[j\];|"
+     r"c->coeffs\[j\] = 1;",
+     r"sign_internal|crypto_sign_verify",
+     "SampleC inlined: the challenge c is public"),
+    ("BRANCH", r"keygen_from_xi\w*|crypto_sign_keypair_xi", r"sign\.c",
+     r"ok = keygen_norm_ok\(", None,
+     "keygen restart decision with the norm test inlined"),
+    ("BRANCH", r".*", r"rounding\.c", r"return ge_lo & le_hi;", None,
+     "keygen norm window test merged with the restart decision"),
+    ("BRANCH", r"main", r"(?:.*/)?timecop_smoke\.c", r"crypto_sign_keypair_xi\(",
+     None,
+     "keygen fully inlined into the harness: the norm window result feeds "
+     "the restart loop and the return code (attempt count is public)"),
 ]
 
 ALLOW_RE = [(k, re.compile(f"^(?:{f})$"), re.compile(f"^(?:{s})$"),
@@ -112,8 +134,17 @@ def source_line(path, line):
 
 def backend_cflags(backend, mode, opt, xof):
     qs = QSETS[mode]
-    base = [opt, "-gdwarf-4", "-std=c99", "-fwrapv", "-DDISABLE_NAMESPACE=1",
+    base = [opt, "-gdwarf-4", "-std=c99", "-DDISABLE_NAMESPACE=1",
             f"-DSHUTTLE_MODE={mode}", "-I../tools"]
+    # The submission flag strings carry neither -fwrapv nor (for ref) LTO;
+    # the vectorized packages are linked with -flto.  SUBMISSION_FLAGS
+    # selects exactly those code-generation flags so that the gate also
+    # covers the binaries that are shipped; the default keeps -fwrapv.
+    if SUBMISSION_FLAGS:
+        if backend != "ref":
+            base += ["-flto", "-fomit-frame-pointer"]
+    else:
+        base.append("-fwrapv")
     if xof == "sha3":
         base.append("-DSHA3_MODE")
     if backend == "ref":
@@ -200,12 +231,20 @@ def classify(kind, frames, binp):
         hit = objdump_line(binp, ip)
         if hit:
             path, line = hit
+    if line in ("0", "?") and len(frames) > 1:
+        # An inlined callee without line information: classify the report
+        # by the call site, which is the statement it was inlined into.
+        fn, src, line, d, ip = frames[1]
+        path = str(Path(d) / src)
     text = source_line(path, line)
     names = [f[0].split(".")[0] for f in frames]
+    inlined = fn == "UnknownInlinedFun"
     for k, fre, sre, tre, cre, why in ALLOW_RE:
         if k != "ANY" and k != kind:
             continue
-        if not (fre.match(fn.split(".")[0]) and sre.match(src)):
+        if not ((inlined or fre.match(fn.split(".")[0])) and sre.match(src)):
+            continue
+        if inlined and tre is None and cre is None:
             continue
         if tre is not None and not tre.search(text):
             continue
@@ -261,9 +300,14 @@ def main():
         "CT_TAINT_WORKDIR", "/var/tmp/shuttle-ct-taint"))
     ap.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
     ap.add_argument("--report", default=str(ROOT / "test" / "ct_taint_matrix.txt"))
+    ap.add_argument("--submission-flags", action="store_true",
+                    help="build with the submission code-generation flags "
+                         "(no -fwrapv; -flto -fomit-frame-pointer on avx2)")
     ap.add_argument("--list", action="store_true",
                     help="also print allowlisted sites")
     a = ap.parse_args()
+    global SUBMISSION_FLAGS
+    SUBMISSION_FLAGS = a.submission_flags
     vg = shutil.which(a.valgrind)
     if not vg:
         print("ct_taint: valgrind not found", file=sys.stderr)
