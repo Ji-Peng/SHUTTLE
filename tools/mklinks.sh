@@ -11,7 +11,7 @@
 #                      NOT symlinked)
 #   - the AVX-only / N-way XOF files: fips202x4/x8.*, f1600x4.S,
 #     keccakf1600x8.c, symmetric_avx2/512.c, the SM3 N-way auxfunc_avx2/512.* +
-#     drng_avx2/512.*, sm3_const.h / gen_sm3_const.py
+#     drng_avx2/512.*, sm3_const.h / gen_sm3_const.py, sm3_lanes.h
 #   - the per-qset vendored NTT asm dirs (q15361n256/, q61441n512/,
 #     q59393n1024/ -- handled as directories, never file-by-file)
 #
@@ -83,6 +83,8 @@ is_fork() {
     symmetric_avx2.* | symmetric_avx512.*) return 0 ;;
     auxfunc_avx2.* | auxfunc_avx512.* | drng_avx2.* | drng_avx512.*) return 0 ;;
     sm3_const.h | gen_sm3_const.py) return 0 ;;
+    # Per-backend lane kernel of the scalar SM3 XOF (ref: none).
+    sm3_lanes.h) return 0 ;;
     # build/dir artifacts and the test dir are not symlinked file-by-file
     # (the per-qset NTT asm dirs q15361n256/ etc. are directories, skipped by
     # the `-f` regular-file test in link_into).
