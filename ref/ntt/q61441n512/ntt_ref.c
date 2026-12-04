@@ -14,6 +14,12 @@
  * test harness checks (round-trip + convolution).
  */
 #include "ntt_ref.h"
+#include "ct.h"
+
+#define NTT_LOGN 9 /* log2(NTT_N): one butterfly level per bit */
+#if (1 << NTT_LOGN) != NTT_N
+#error "NTT_LOGN does not match NTT_N"
+#endif
 
 /* SHUTTLE namespacing: the bare `R` macro is renamed per config so two
  * configs' ntt_ref.c never collide if ever pulled into one TU.  The public
@@ -46,11 +52,27 @@ static uint32_t prim_root(uint32_t order){
 }
 static int brv9(int x){ int r=0; for(int i=0;i<9;i++) r|=((x>>i)&1)<<(8-i); return r; }
 
-uint16_t ntt_ref_fqmul(uint16_t a, uint16_t b){
-    return (uint16_t)((uint64_t)a*b%NTT_Q*RINV%NTT_Q);
+/* x mod q for any 32-bit x, with neither a division nor a branch (the
+ * transform runs on secret data).  With m = floor(2^32/q) the Barrett
+ * quotient floor(x*m/2^32) is floor(x/q) or one less, so x - t*q lies in
+ * [0, 2q) and a single masked subtraction finishes the reduction. */
+#define NTT_BARRETT_M ((uint32_t)(((uint64_t)1 << 32) / NTT_Q))
+static uint32_t modq32(uint32_t x){
+    uint32_t t = (uint32_t)(((uint64_t)x * NTT_BARRETT_M) >> 32);
+    return ct_csub_u32(x - t * NTT_Q, NTT_Q); /* ct: no branch */
 }
-static uint16_t addm(uint16_t a, uint16_t b){ uint32_t s=(uint32_t)a+b; return (uint16_t)(s>=NTT_Q?s-NTT_Q:s); }
-static uint16_t subm(uint16_t a, uint16_t b){ return (uint16_t)(a>=b?a-b:a+NTT_Q-b); }
+
+uint16_t ntt_ref_fqmul(uint16_t a, uint16_t b){
+    return (uint16_t)modq32(modq32((uint32_t)a*b)*RINV);
+}
+/* Modular add/sub with masked corrections under a value barrier (ct.h):
+ * written as ternaries, gcc -O3/-Os compiles them to secret-dependent
+ * jumps. */
+static uint16_t addm(uint16_t a, uint16_t b){ return (uint16_t)ct_csub_u32((uint32_t)a+b, NTT_Q); } /* ct: no branch */
+static uint16_t subm(uint16_t a, uint16_t b){
+    uint32_t d = (uint32_t)a - b;                      /* negative iff a < b */
+    return (uint16_t)(d + (ct_barrier_u32((uint32_t)0u - (d >> 31)) & NTT_Q)); /* ct: no branch */
+}
 
 void ntt_ref_init(void){
     RINV = powmod(R%NTT_Q, NTT_Q-2);
@@ -62,15 +84,17 @@ void ntt_ref_init(void){
 
 void ntt_ref(uint16_t r[NTT_N]){
     int k=1;
-    for(int len=NTT_N/2; len>=1; len>>=1)
+    /* len = 2^lg: a power-of-two stride lets the compiler count the
+     * butterfly groups with a shift instead of a division. */
+    for(int lg=NTT_LOGN-1; lg>=0; lg--){ const int len=1<<lg;
         for(int s=0; s<NTT_N; s+=2*len){ uint16_t z=ZMONT[k++];
-            for(int j=s;j<s+len;j++){ uint16_t t=ntt_ref_fqmul(z,r[j+len]); r[j+len]=subm(r[j],t); r[j]=addm(r[j],t); } }
+            for(int j=s;j<s+len;j++){ uint16_t t=ntt_ref_fqmul(z,r[j+len]); r[j+len]=subm(r[j],t); r[j]=addm(r[j],t); } } }
 }
 void invntt_tomont_ref(uint16_t r[NTT_N]){
     int k=NTT_N-1;
-    for(int len=1; len<=NTT_N/2; len<<=1)
+    for(int lg=0; lg<NTT_LOGN; lg++){ const int len=1<<lg;
         for(int s=0; s<NTT_N; s+=2*len){ uint16_t z=ZMONT[k--];
-            for(int j=s;j<s+len;j++){ uint16_t t=r[j]; r[j]=addm(t,r[j+len]); r[j+len]=ntt_ref_fqmul(z,subm(r[j+len],t)); } }
+            for(int j=s;j<s+len;j++){ uint16_t t=r[j]; r[j]=addm(t,r[j+len]); r[j+len]=ntt_ref_fqmul(z,subm(r[j+len],t)); } } }
     for(int j=0;j<NTT_N;j++) r[j]=ntt_ref_fqmul(r[j],NINVTOMONT);
 }
 void pointwise_ref(const uint16_t a[NTT_N], const uint16_t b[NTT_N], uint16_t c[NTT_N]){
@@ -78,6 +102,6 @@ void pointwise_ref(const uint16_t a[NTT_N], const uint16_t b[NTT_N], uint16_t c[
 }
 void polymul_schoolbook(const uint16_t a[NTT_N], const uint16_t b[NTT_N], uint16_t c[NTT_N]){
     for(int i=0;i<NTT_N;i++) c[i]=0;
-    for(int i=0;i<NTT_N;i++) for(int j=0;j<NTT_N;j++){ uint16_t p=(uint16_t)((uint32_t)a[i]*b[j]%NTT_Q); int k=i+j;
+    for(int i=0;i<NTT_N;i++) for(int j=0;j<NTT_N;j++){ uint16_t p=(uint16_t)modq32((uint32_t)a[i]*b[j]); int k=i+j;
         if(k<NTT_N) c[k]=addm(c[k],p); else c[k-NTT_N]=subm(c[k-NTT_N],p); }
 }
