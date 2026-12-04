@@ -57,11 +57,10 @@ void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len)
     shake256_squeeze(out, out_len, ctx);
 }
 
-#else /* NGCC_MODE (default): scheme-owned SM3 Hash_DRBG XOF \
-       * (sm3xof.{c,h}). xof128_* are byte-exact aliases of xof256_*                 \
-       * implemented as separate function bodies so all four namespaced                      \
-       * symbols exist for the linker.                       \
-       */
+#else
+/* NGCC_MODE (default): scheme-owned SM3 Hash_DRBG XOF (sm3xof.{c,h}).
+ * xof128_* are byte-exact aliases of xof256_* implemented as separate
+ * function bodies so all four namespaced symbols exist for the linker. */
 
 void xof256_init(xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
 {

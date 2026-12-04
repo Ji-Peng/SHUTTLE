@@ -40,41 +40,41 @@
  * constant-time scanner (tools/ct_scan.py) clean now that this TU sits on
  * the secret-seeded ExpandS/SampleY path via the N-way batched refill
  * (USE_AVX512_XOF_NWAY). */
-#    define SHAKEX8_SQUEEZE_BODY(out, out_len, st, RATE, SQBLK)         \
-        do {                                                            \
-            /* Division-free nblocks/off (out_len is the PUBLIC squeeze \
-             * length): gcc -Os re-emits a hardware `div` for           \
-             * `out_len/RATE` even with RATE a compile-time constant (the                            \
-             * KyberSlash class), which tools/ct_scan.py forbids.  This                                  \
-             * accumulator loop avoids any divide under every                                                 \
-             * compiler/opt; the loop count is public. */               \
-            size_t off_ = 0, nblocks_ = 0;                              \
-            while (off_ + (RATE) <= (out_len)) {                        \
-                off_ += (RATE);                                         \
-                ++nblocks_;                                             \
-            }                                                           \
-            size_t tail_ = (out_len)-off_;                              \
-            uint8_t b0_[RATE], b1_[RATE], b2_[RATE], b3_[RATE],         \
-                b4_[RATE], b5_[RATE], b6_[RATE], b7_[RATE];             \
-            if (nblocks_)                                               \
-                SQBLK((out)[0], (out)[1], (out)[2], (out)[3], (out)[4], \
-                      (out)[5], (out)[6], (out)[7], nblocks_, (st));    \
-            if (tail_) {                                                \
-                size_t k_;                                              \
-                uint8_t *bp_[8];                                        \
-                bp_[0] = b0_;                                           \
-                bp_[1] = b1_;                                           \
-                bp_[2] = b2_;                                           \
-                bp_[3] = b3_;                                           \
-                bp_[4] = b4_;                                           \
-                bp_[5] = b5_;                                           \
-                bp_[6] = b6_;                                           \
-                bp_[7] = b7_;                                           \
-                SQBLK(bp_[0], bp_[1], bp_[2], bp_[3], bp_[4], bp_[5],   \
-                      bp_[6], bp_[7], 1, (st));                         \
-                for (k_ = 0; k_ < 8; k_++)                              \
-                    memcpy((out)[k_] + off_, bp_[k_], tail_);           \
-            }                                                           \
+#    define SHAKEX8_SQUEEZE_BODY(out, out_len, st, RATE, SQBLK)           \
+        do {                                                              \
+            /* Division-free nblocks/off (out_len is the PUBLIC squeeze   \
+             * length): gcc -Os re-emits a hardware `div` for             \
+             * `out_len/RATE` even with RATE a compile-time constant (the \
+             * KyberSlash class), which tools/ct_scan.py forbids.  This   \
+             * accumulator loop avoids any divide under every             \
+             * compiler/opt; the loop count is public. */                 \
+            size_t off_ = 0, nblocks_ = 0;                                \
+            while (off_ + (RATE) <= (out_len)) {                          \
+                off_ += (RATE);                                           \
+                ++nblocks_;                                               \
+            }                                                             \
+            size_t tail_ = (out_len)-off_;                                \
+            uint8_t b0_[RATE], b1_[RATE], b2_[RATE], b3_[RATE],           \
+                b4_[RATE], b5_[RATE], b6_[RATE], b7_[RATE];               \
+            if (nblocks_)                                                 \
+                SQBLK((out)[0], (out)[1], (out)[2], (out)[3], (out)[4],   \
+                      (out)[5], (out)[6], (out)[7], nblocks_, (st));      \
+            if (tail_) {                                                  \
+                size_t k_;                                                \
+                uint8_t *bp_[8];                                          \
+                bp_[0] = b0_;                                             \
+                bp_[1] = b1_;                                             \
+                bp_[2] = b2_;                                             \
+                bp_[3] = b3_;                                             \
+                bp_[4] = b4_;                                             \
+                bp_[5] = b5_;                                             \
+                bp_[6] = b6_;                                             \
+                bp_[7] = b7_;                                             \
+                SQBLK(bp_[0], bp_[1], bp_[2], bp_[3], bp_[4], bp_[5],     \
+                      bp_[6], bp_[7], 1, (st));                           \
+                for (k_ = 0; k_ < 8; k_++)                                \
+                    memcpy((out)[k_] + off_, bp_[k_], tail_);             \
+            }                                                             \
         } while (0)
 
 void xof128_avx512_init(xof_ctx_avx512 *ctx,
