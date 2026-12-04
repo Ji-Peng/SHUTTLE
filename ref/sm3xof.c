@@ -10,6 +10,7 @@
 
 #include <string.h>
 
+#include "sm3_lanes.h"
 #include "zeroize.h"
 
 typedef struct {
@@ -48,24 +49,65 @@ static inline void sm3_store_be32(uint8_t p[4], uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/* SM3 round constant T_j rotated left by j mod 32 (GB/T 32905-2016),
+ * as a constant expression. */
+#define SM3_TJ(j)                                             \
+    ((((j) < 16 ? 0x79CC4519U : 0x7A879D8AU) << ((j) % 32)) | \
+     (((j) < 16 ? 0x79CC4519U : 0x7A879D8AU) >> ((32 - (j) % 32) % 32)))
+
+#define SM3_FF0(x, y, z) ((x) ^ (y) ^ (z))
+#define SM3_FF1(x, y, z) (((x) & (y)) | (((x) | (y)) & (z)))
+#define SM3_GG0(x, y, z) ((x) ^ (y) ^ (z))
+#define SM3_GG1(x, y, z) ((((y) ^ (z)) & (x)) ^ (z))
+
+/* One SM3 round on the rotating register names (A..H). The variables that
+ * the textbook round shifts (D <- C, C <- B <<< 9, ...) are renamed by the
+ * caller instead of moved, so only B, D, F, H are written here. */
+#define SM3_ROUND(A, B, C, D, E, F, G, H, FF, GG, j, wj, wj4)    \
+    do {                                                         \
+        uint32_t a12_ = sm3_rotl32(A, 12u);                      \
+        uint32_t ss1_ = sm3_rotl32(a12_ + (E + SM3_TJ(j)), 7u);  \
+        uint32_t ss2_ = ss1_ ^ a12_;                             \
+        uint32_t tt1_ = FF(A, B, C) + D + ((wj) ^ (wj4)) + ss2_; \
+        uint32_t tt2_ = GG(E, F, G) + H + (wj) + ss1_;           \
+        B = sm3_rotl32(B, 9u);                                   \
+        F = sm3_rotl32(F, 19u);                                  \
+        D = tt1_;                                                \
+        H = sm3_p0(tt2_);                                        \
+    } while (0)
+
+/* Message expansion on a 16-word ring: W[i mod 16] <- W_i for i >= 16. */
+#define SM3_EXPAND(i)                                          \
+    (w[(i)&15] = sm3_p1(w[(i)&15] ^ w[((i) + 7) & 15] ^        \
+                        sm3_rotl32(w[((i) + 13) & 15], 15u)) ^ \
+                 sm3_rotl32(w[((i) + 3) & 15], 7u) ^ w[((i) + 10) & 15])
+#define SM3_WJ4(j) \
+    (((j) + 4 < 16) ? w[((j) + 4) & 15] : SM3_EXPAND((j) + 4))
+
+/* Four rounds j..j+3; after them the register names are back in order. */
+#define SM3_ROUND4(FF, GG, j)                                             \
+    SM3_ROUND(a, b, c, d, e, f, g, h, FF, GG, (j), w[(j)&15],             \
+              SM3_WJ4(j));                                                \
+    SM3_ROUND(d, a, b, c, h, e, f, g, FF, GG, (j) + 1, w[((j) + 1) & 15], \
+              SM3_WJ4((j) + 1));                                          \
+    SM3_ROUND(c, d, a, b, g, h, e, f, FF, GG, (j) + 2, w[((j) + 2) & 15], \
+              SM3_WJ4((j) + 2));                                          \
+    SM3_ROUND(b, c, d, a, f, g, h, e, FF, GG, (j) + 3, w[((j) + 3) & 15], \
+              SM3_WJ4((j) + 3))
+
+/* SM3 compression, fully unrolled. W_{j+4} is expanded just before round j
+ * reads it, so the ring holds W_j .. W_{j+4} when round j runs. */
 static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
                          size_t blocks)
 {
-    uint32_t w[68];
+    uint32_t w[16];
     uint32_t a, b, c, d, e, f, g, h;
-    uint32_t ss1, ss2, tt1, tt2, tj;
     unsigned int i;
 
     while (blocks-- > 0) {
         for (i = 0; i < 16u; i++) {
             w[i] = sm3_load_be32(msg + 4u * i);
         }
-        for (; i < 68u; i++) {
-            w[i] = sm3_p1(w[i - 16u] ^ w[i - 9u] ^
-                          sm3_rotl32(w[i - 3u], 15u)) ^
-                   sm3_rotl32(w[i - 13u], 7u) ^ w[i - 6u];
-        }
-
         a = dgst[0];
         b = dgst[1];
         c = dgst[2];
@@ -75,27 +117,22 @@ static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
         g = dgst[6];
         h = dgst[7];
 
-        for (i = 0; i < 64u; i++) {
-            tj = sm3_rotl32((i < 16u) ? 0x79CC4519U : 0x7A879D8AU, i);
-            ss1 = sm3_rotl32(sm3_rotl32(a, 12u) + e + tj, 7u);
-            ss2 = ss1 ^ sm3_rotl32(a, 12u);
-            if (i < 16u) {
-                tt1 = (a ^ b ^ c) + d + ss2 + (w[i] ^ w[i + 4u]);
-                tt2 = (e ^ f ^ g) + h + ss1 + w[i];
-            } else {
-                tt1 = ((a & b) | (a & c) | (b & c)) + d + ss2 +
-                      (w[i] ^ w[i + 4u]);
-                tt2 = (((f ^ g) & e) ^ g) + h + ss1 + w[i];
-            }
-            d = c;
-            c = sm3_rotl32(b, 9u);
-            b = a;
-            a = tt1;
-            h = g;
-            g = sm3_rotl32(f, 19u);
-            f = e;
-            e = sm3_p0(tt2);
-        }
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 0);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 4);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 8);
+        SM3_ROUND4(SM3_FF0, SM3_GG0, 12);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 16);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 20);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 24);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 28);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 32);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 36);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 40);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 44);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 48);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 52);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 56);
+        SM3_ROUND4(SM3_FF1, SM3_GG1, 60);
 
         dgst[0] ^= a;
         dgst[1] ^= b;
@@ -107,6 +144,7 @@ static void sm3_compress(uint32_t dgst[8], const uint8_t *msg,
         dgst[7] ^= h;
         msg += 64;
     }
+    shuttle_zeroize(w, sizeof(w));
 }
 
 static void sm3_init(sm3_state *st)
@@ -180,6 +218,115 @@ static void sm3_oneshot(uint8_t out[SM3XOF_OUTLEN], const uint8_t *in,
     shuttle_zeroize(&st, sizeof(st));
 }
 
+#if SM3L_LANES >= 2
+/* Point every lane of a lane-kernel call at m0, except lane 1 at m1. */
+static void sm3l_two_chains(sm3l_state *st, const uint8_t *m0,
+                            const uint8_t *m1, size_t nblk)
+{
+    const uint8_t *m[SM3L_LANES];
+    unsigned int k;
+
+    for (k = 0; k < SM3L_LANES; k++) {
+        m[k] = m0;
+    }
+    m[1] = m1;
+    sm3l_compress(st, m, nblk);
+}
+
+/* Hash_df deriving SM3XOF_SEEDLEN (55) bytes = first 55 bytes of two SM3
+ * digests over (counter || u32_be(440) || parts[0] || ... || parts[n-1])
+ * for counter = 1, 2.
+ *
+ * The two chains hash the same bytes except the counter byte, which lies
+ * in the first block. They run as lanes 0 and 1 of the lane kernel: the
+ * first block is staged once per chain (buf[0], buf[1]); every later
+ * block is read by both lanes from the same buffer or straight from the
+ * input. */
+static void sm3xof_df_parts(uint8_t out[SM3XOF_SEEDLEN],
+                            const uint8_t *const parts[],
+                            const size_t lens[], size_t nparts)
+{
+    uint8_t buf[2][64];
+    uint8_t dg[SM3L_LANES][SM3XOF_OUTLEN];
+    sm3l_state st;
+    uint64_t nbytes = 5u;
+    size_t pos = 5u;
+    /* 1 while the first block (which differs per chain) is staged. */
+    unsigned int first = 1u;
+    size_t i;
+
+    buf[0][0] = 0x01u;
+    buf[1][0] = 0x02u;
+    sm3_store_be32(buf[0] + 1, (uint32_t)(8u * SM3XOF_SEEDLEN));
+    sm3_store_be32(buf[1] + 1, (uint32_t)(8u * SM3XOF_SEEDLEN));
+    sm3l_init(&st);
+
+    for (i = 0; i < nparts; i++) {
+        const uint8_t *in = parts[i];
+        size_t len = lens[i];
+
+        nbytes += (uint64_t)len;
+        while (len > 0) {
+            if (pos == 0 && len >= 64u) {
+                size_t nblk = len >> 6;
+                sm3l_two_chains(&st, in, in, nblk);
+                in += nblk << 6;
+                len &= 63u;
+            } else {
+                size_t take = 64u - pos;
+                if (take > len) {
+                    take = len;
+                }
+                memcpy(buf[0] + pos, in, take);
+                if (first) {
+                    memcpy(buf[1] + pos, in, take);
+                }
+                pos += take;
+                in += take;
+                len -= take;
+                if (pos == 64u) {
+                    sm3l_two_chains(&st, buf[0], buf[first], 1u);
+                    first = 0u;
+                    pos = 0;
+                }
+            }
+        }
+    }
+
+    /* Padding: 0x80, zeros, 64-bit big-endian bit length; one or two
+     * blocks. */
+    {
+        uint64_t bitlen = nbytes << 3;
+        size_t k;
+
+        buf[0][pos] = 0x80u;
+        for (k = pos + 1u; k < 64u; k++) {
+            buf[0][k] = 0;
+        }
+        if (first) {
+            memcpy(buf[1] + pos, buf[0] + pos, 64u - pos);
+        }
+        if (pos + 1u > 56u) {
+            sm3l_two_chains(&st, buf[0], buf[first], 1u);
+            first = 0u;
+            memset(buf[0], 0, 56u);
+        }
+        sm3_store_be32(buf[0] + 56, (uint32_t)(bitlen >> 32));
+        sm3_store_be32(buf[0] + 60, (uint32_t)bitlen);
+        if (first) {
+            memcpy(buf[1] + 56, buf[0] + 56, 8u);
+        }
+        sm3l_two_chains(&st, buf[0], buf[first], 1u);
+    }
+
+    sm3l_store(&st, dg);
+    memcpy(out, dg[0], SM3XOF_OUTLEN);
+    memcpy(out + SM3XOF_OUTLEN, dg[1], SM3XOF_SEEDLEN - SM3XOF_OUTLEN);
+    shuttle_zeroize(buf, sizeof(buf));
+    shuttle_zeroize(dg, sizeof(dg));
+    shuttle_zeroize(&st, sizeof(st));
+}
+#else
 /* Hash_df deriving SM3XOF_SEEDLEN (55) bytes = first 55 bytes of two SM3
  * blocks over (counter || u32_be(440) || parts[0] || ... || parts[n-1])
  * for counter = 1, 2. */
@@ -209,6 +356,8 @@ static void sm3xof_df_parts(uint8_t out[SM3XOF_SEEDLEN],
     shuttle_zeroize(temp, sizeof(temp));
     shuttle_zeroize(&st, sizeof(st));
 }
+
+#endif /* SM3L_LANES */
 
 void sm3xof_init_parts(sm3xof_ctx *ctx, const uint8_t *const parts[],
                        const size_t lens[], size_t nparts)
@@ -261,6 +410,61 @@ void sm3xof_prepare_squeeze(sm3xof_ctx *ctx)
     }
 }
 
+#if SM3L_LANES >= 2
+/* Squeeze out_len bytes: block i of the output is SM3(V + i), a one-block
+ * message (55 bytes, 0x80, length 440). Up to SM3L_LANES blocks run as
+ * lanes of one kernel call; a single-block squeeze stays scalar. */
+void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
+{
+    uint8_t data[SM3XOF_SEEDLEN];
+    uint8_t blk[SM3L_LANES][64];
+    uint8_t dg[SM3L_LANES][SM3XOF_OUTLEN];
+    const uint8_t *m[SM3L_LANES];
+    sm3l_state st;
+    size_t rem = out_len;
+    size_t off = 0;
+    unsigned int k;
+
+    sm3xof_prepare_squeeze(ctx);
+    memcpy(data, ctx->V, SM3XOF_SEEDLEN);
+
+    if (out_len <= SM3XOF_OUTLEN) {
+        if (out_len > 0) {
+            sm3_oneshot(dg[0], data, SM3XOF_SEEDLEN);
+            memcpy(out, dg[0], out_len);
+        }
+    } else {
+        for (k = 0; k < SM3L_LANES; k++) {
+            memset(blk[k], 0, sizeof(blk[k]));
+            blk[k][SM3XOF_SEEDLEN] = 0x80u;
+            sm3_store_be32(blk[k] + 60, (uint32_t)(8u * SM3XOF_SEEDLEN));
+            m[k] = blk[k];
+        }
+        while (rem > 0) {
+            /* Lanes beyond the remaining output hash spare counter
+             * values; their digests are discarded. */
+            for (k = 0; k < SM3L_LANES; k++) {
+                memcpy(blk[k], data, SM3XOF_SEEDLEN);
+                sm3xof_inc_bn55(data);
+            }
+            sm3l_init(&st);
+            sm3l_compress(&st, m, 1u);
+            sm3l_store(&st, dg);
+            for (k = 0; k < SM3L_LANES && rem > 0; k++) {
+                size_t take = (rem >= SM3XOF_OUTLEN) ? SM3XOF_OUTLEN : rem;
+                memcpy(out + off, dg[k], take);
+                off += take;
+                rem -= take;
+            }
+        }
+        shuttle_zeroize(&st, sizeof(st));
+    }
+
+    shuttle_zeroize(data, sizeof(data));
+    shuttle_zeroize(blk, sizeof(blk));
+    shuttle_zeroize(dg, sizeof(dg));
+}
+#else
 void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
 {
     uint8_t data[SM3XOF_SEEDLEN];
@@ -285,3 +489,4 @@ void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
     shuttle_zeroize(data, sizeof(data));
     shuttle_zeroize(w, sizeof(w));
 }
+#endif /* SM3L_LANES */

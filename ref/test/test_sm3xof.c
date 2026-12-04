@@ -335,6 +335,47 @@ static int run_schedule(size_t seed_len, const size_t *chunks,
     return 1;
 }
 
+/* sm3xof_init_parts over a random split of a long seed must give the V of
+ * drng.c's Hash_df over the whole seed (covers every block offset of the
+ * part boundaries and inputs of many blocks). */
+static int run_parts(size_t seed_len)
+{
+    static uint8_t seed[4200];
+    const uint8_t *parts[6];
+    size_t lens[6];
+    size_t nparts = 0;
+    size_t off = 0;
+    sm3xof_ctx sx;
+    DRNG_ctx dr;
+
+    fill_rand(seed, seed_len);
+    while (off < seed_len && nparts < 5u) {
+        size_t take = (size_t)(next_u32() % 200u);
+        if (take > seed_len - off) {
+            take = seed_len - off;
+        }
+        parts[nparts] = seed + off;
+        lens[nparts] = take;
+        nparts++;
+        off += take;
+    }
+    parts[nparts] = seed + off;
+    lens[nparts] = seed_len - off;
+    nparts++;
+
+    sm3xof_init_parts(&sx, parts, lens, nparts);
+    if (init_random_number(&dr, seed, (unsigned long long)seed_len) != 0) {
+        printf("  [FAIL] drng init failed at seed_len=%zu\n", seed_len);
+        return 0;
+    }
+    if (memcmp(sx.V, dr.V, SM3XOF_SEEDLEN) != 0) {
+        printf("  [FAIL] init_parts V mismatch at seed_len=%zu\n",
+               seed_len);
+        return 0;
+    }
+    return 1;
+}
+
 int main(void)
 {
     static const size_t fixed_sched[] = {0,   1,   2,   7,   16,  31, 32,
@@ -378,6 +419,15 @@ int main(void)
         }
         cases++;
         if (!run_schedule(s, chunks, 12u)) {
+            fails++;
+        }
+    }
+
+    /* Long seeds (up to the SHUTTLE-512 public key) split into parts. */
+    for (r = 0; r < 200u; r++) {
+        size_t s = (r < 70u) ? r : (size_t)(next_u32() % 4200u);
+        cases++;
+        if (!run_parts(s)) {
             fails++;
         }
     }

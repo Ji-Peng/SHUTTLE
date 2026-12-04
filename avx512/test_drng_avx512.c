@@ -103,6 +103,51 @@ static int run_case(size_t seed_len, const size_t *gens, int ngen)
     return ok;
 }
 
+/* Output blocks SM3(V), SM3(V+1), ... when V ends in long runs of 0xFF:
+ * lane k sets the last (k * 7) % 56 bytes of V to 0xFF and the byte
+ * before the run to 0xFF - (k % 4), so the 440-bit increment carries
+ * across every word boundary, at different block indices, and wraps
+ * mod 2^440 for the all-0xFF value. */
+static int run_carry_case(unsigned int variant)
+{
+    sm3xof_ctx_avx512 avx;
+    uint8_t out_avx[NWAY][320];
+    uint8_t out_ref[320];
+    uint8_t *op[NWAY];
+    int k, ok = 1;
+
+    memset(&avx, 0, sizeof(avx));
+    for (k = 0; k < NWAY; k++) {
+        size_t run = ((size_t)k * 7u + variant) % (SM3XOF_SEEDLEN + 1u);
+        size_t i;
+        for (i = 0; i < SM3XOF_SEEDLEN; i++) {
+            avx.V[k][i] = rb();
+        }
+        for (i = SM3XOF_SEEDLEN - run; i < SM3XOF_SEEDLEN; i++) {
+            avx.V[k][i] = 0xFFu;
+        }
+        if (run < SM3XOF_SEEDLEN) {
+            avx.V[k][SM3XOF_SEEDLEN - 1u - run] =
+                (uint8_t)(0xFFu - (unsigned int)(k % 4));
+        }
+        op[k] = out_avx[k];
+    }
+    avx.state = 0u;
+    sm3xof_avx512_squeeze(&avx, op, sizeof(out_ref) - variant);
+    for (k = 0; k < NWAY && ok; k++) {
+        sm3xof_ctx ref;
+        memset(&ref, 0, sizeof(ref));
+        memcpy(ref.V, avx.V[k], SM3XOF_SEEDLEN);
+        ref.state = 0u;
+        sm3xof_squeeze(&ref, out_ref, sizeof(out_ref) - variant);
+        if (memcmp(out_ref, out_avx[k], sizeof(out_ref) - variant) != 0) {
+            printf("  [FAIL] carry case variant=%u lane=%d\n", variant, k);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 int main(void)
 {
     int pass = 0, total = 0;
@@ -122,6 +167,11 @@ int main(void)
             total++;
             pass += run_case(seed_lens[s], &gens[g], 1);
         }
+    }
+
+    for (s = 0; s < 64; s++) {
+        total++;
+        pass += run_carry_case((unsigned int)s);
     }
 
     printf("16-way sm3xof correctness: %d/%d scenarios passed\n", pass,

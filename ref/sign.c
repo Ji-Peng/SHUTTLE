@@ -191,13 +191,22 @@ static void build_cached_matrix(poly16 bhat[EM], poly16 Ahat[EM * ELL],
 {
     int i;
     unsigned k;
+    /* b = b1 * alpha_b with b1 < 2^DB_BITS (pkDecode also checks b < q;
+     * skDecode does not), agen in [0,q): d = b - agen lies in (-q, 3q).
+     * One conditional add and two conditional subtracts of q map d to
+     * d mod q in [0,q), i.e. freeze(d), on that whole range; the loop is
+     * branch-free and vectorizes. */
+    _Static_assert(
+        (((int64_t)1 << DB_BITS) - 1) * (int64_t)ALPHA_B < 3 * (int64_t)Q,
+        "b - agen must lie in (-q, 3q)");
     for (i = 0; i < EM; ++i) {
         poly16 col;
         for (k = 0; k < N; ++k) {
-            /* b in [0,q), agen in [0,q): difference in (-q,q); freeze to
-             * [0,q).  freeze() takes a signed int32 and returns [0,q). */
             int32_t d = b[i].coeffs[k] - (int32_t)agen[i].coeffs[k];
-            col.coeffs[k] = (uint16_t)freeze(d);
+            uint32_t r = (uint32_t)(d + (Q & (d >> 31)));
+            r -= (uint32_t)Q & (0u - (uint32_t)(r >= (uint32_t)Q));
+            r -= (uint32_t)Q & (0u - (uint32_t)(r >= (uint32_t)Q));
+            col.coeffs[k] = (uint16_t)r;
         }
         poly_ntt_cache(&col);
         bhat[i] = col;

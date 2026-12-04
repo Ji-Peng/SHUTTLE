@@ -35,6 +35,7 @@ software is used for any other purposes.
 #include <string.h>
 
 #include "sm3_const.h"
+#include "zeroize.h"
 
 /* off/n below are 64-bit but funnel through size_t; pin the x86-64
  * assumption. */
@@ -101,6 +102,79 @@ static inline void transpose8x8(__m256i v[8])
     v[7] = _mm256_permute2x128_si256(s3, s7, 0x31);
 }
 
+/* Majority of (a, b, c) in four operations. */
+#define MAJ8(a, b, c) OR8(ND8((a), (b)), ND8(OR8((a), (b)), (c)))
+
+/* ------------------------------------------------------------------ */
+/* 8-way compression of one block, fully unrolled.                    */
+/* ------------------------------------------------------------------ */
+/* One round on rotating register names: the textbook moves D <- C,
+ * C <- B <<< 9, B <- A, A <- TT1 (and likewise for E..H) become a renaming
+ * by the caller, so only B, D, F, H are written. */
+#define R8(A, B, C, D, E, F, G, H, FF, GG, j, wj, wj4)                    \
+    do {                                                                  \
+        __m256i a12_ = ROL8(A, 12);                                       \
+        __m256i ss1_ =                                                    \
+            ROL8(A8(a12_, A8(E, _mm256_set1_epi32((int)SM3_T[j]))), 7);   \
+        __m256i ss2_ = X8(ss1_, a12_);                                    \
+        __m256i tt1_ = A8(A8(A8(FF(A, B, C), D), X8((wj), (wj4))), ss2_); \
+        __m256i tt2_ = A8(A8(A8(GG(E, F, G), H), (wj)), ss1_);            \
+        B = ROL8(B, 9);                                                   \
+        F = ROL8(F, 19);                                                  \
+        D = tt1_;                                                         \
+        H = P0_8(tt2_);                                                   \
+    } while (0)
+
+/* Message expansion on a 16-word ring: w[i mod 16] <- W_i for i >= 16. */
+#define EXP8(i)                                                  \
+    (w[(i)&15] = X8(X8(P1_8(X8(X8(w[(i)&15], w[((i) + 7) & 15]), \
+                               ROL8(w[((i) + 13) & 15], 15))),   \
+                       ROL8(w[((i) + 3) & 15], 7)),              \
+                    w[((i) + 10) & 15]))
+#define WJ4_8(j) (((j) + 4 < 16) ? w[((j) + 4) & 15] : EXP8((j) + 4))
+#define R8x4(FF, GG, j)                                            \
+    R8(a, b, c, d, e, f, g, h, FF, GG, (j), w[(j)&15], WJ4_8(j));  \
+    R8(d, a, b, c, h, e, f, g, FF, GG, (j) + 1, w[((j) + 1) & 15], \
+       WJ4_8((j) + 1));                                            \
+    R8(c, d, a, b, g, h, e, f, FF, GG, (j) + 2, w[((j) + 2) & 15], \
+       WJ4_8((j) + 2));                                            \
+    R8(b, c, d, a, f, g, h, e, FF, GG, (j) + 3, w[((j) + 3) & 15], \
+       WJ4_8((j) + 3))
+
+/* state <- CF(state, block) for 8 lanes; w[j] holds message word j of
+ * every lane and is overwritten by the expansion. */
+static inline void sm3_avx2_block8(__m256i state[8], __m256i w[16])
+{
+    __m256i a = state[0], b = state[1], c = state[2], d = state[3];
+    __m256i e = state[4], f = state[5], g = state[6], h = state[7];
+
+    R8x4(FF1_8, GG1_8, 0);
+    R8x4(FF1_8, GG1_8, 4);
+    R8x4(FF1_8, GG1_8, 8);
+    R8x4(FF1_8, GG1_8, 12);
+    R8x4(MAJ8, GG2_8, 16);
+    R8x4(MAJ8, GG2_8, 20);
+    R8x4(MAJ8, GG2_8, 24);
+    R8x4(MAJ8, GG2_8, 28);
+    R8x4(MAJ8, GG2_8, 32);
+    R8x4(MAJ8, GG2_8, 36);
+    R8x4(MAJ8, GG2_8, 40);
+    R8x4(MAJ8, GG2_8, 44);
+    R8x4(MAJ8, GG2_8, 48);
+    R8x4(MAJ8, GG2_8, 52);
+    R8x4(MAJ8, GG2_8, 56);
+    R8x4(MAJ8, GG2_8, 60);
+
+    state[0] = X8(state[0], a);
+    state[1] = X8(state[1], b);
+    state[2] = X8(state[2], c);
+    state[3] = X8(state[3], d);
+    state[4] = X8(state[4], e);
+    state[5] = X8(state[5], f);
+    state[6] = X8(state[6], g);
+    state[7] = X8(state[7], h);
+}
+
 /* ------------------------------------------------------------------ */
 /* 8-way compression: absorb `nblk` 64-byte blocks of 8 messages.     */
 /* lane[k] points at message k; block b of lane k is lane[k] + b*64.  */
@@ -114,74 +188,18 @@ static void sm3_avx2_compress8(__m256i state[8],
         7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 
     for (size_t b = 0; b < nblk; b++) {
-        __m256i W[68];
-        __m256i lo[8], hi[8];
+        __m256i W[16];
         for (int k = 0; k < 8; k++) {
             const unsigned char *p = lane[k] + (size_t)b * 64;
-            lo[k] = _mm256_loadu_si256((const __m256i *)(p));
-            hi[k] = _mm256_loadu_si256((const __m256i *)(p + 32));
+            W[k] = _mm256_loadu_si256((const __m256i *)(p));
+            W[8 + k] = _mm256_loadu_si256((const __m256i *)(p + 32));
         }
-        transpose8x8(
-            lo); /* lo[j] = word j (little-endian bytes) across lanes */
-        transpose8x8(hi); /* hi[j] = word 8+j */
-        for (int j = 0; j < 8; j++) {
-            W[j] = _mm256_shuffle_epi8(lo[j], bswap);
-            W[8 + j] = _mm256_shuffle_epi8(hi[j], bswap);
-        }
-        /* message expansion W[16..67] */
-        for (int i = 16; i < 68; i++) {
-            __m256i tmp = X8(X8(W[i - 16], W[i - 9]), ROL8(W[i - 3], 15));
-            W[i] = X8(X8(P1_8(tmp), ROL8(W[i - 13], 7)), W[i - 6]);
-        }
-
-        __m256i A = state[0], B = state[1], C = state[2], D = state[3];
-        __m256i E = state[4], F = state[5], G = state[6], H = state[7];
-
-        /* rounds 0..15 use FF1/GG1 */
-        for (int i = 0; i < 16; i++) {
-            __m256i kt = _mm256_set1_epi32((int)SM3_T[i]);
-            __m256i rotA12 = ROL8(A, 12);
-            __m256i SS1 = ROL8(A8(A8(rotA12, E), kt), 7);
-            __m256i SS2 = X8(SS1, rotA12);
-            __m256i Wp = X8(W[i], W[i + 4]);
-            __m256i TT1 = A8(A8(A8(FF1_8(A, B, C), D), SS2), Wp);
-            __m256i TT2 = A8(A8(A8(GG1_8(E, F, G), H), SS1), W[i]);
-            D = C;
-            C = ROL8(B, 9);
-            B = A;
-            A = TT1;
-            H = G;
-            G = ROL8(F, 19);
-            F = E;
-            E = P0_8(TT2);
-        }
-        /* rounds 16..63 use FF2/GG2 */
-        for (int i = 16; i < 64; i++) {
-            __m256i kt = _mm256_set1_epi32((int)SM3_T[i]);
-            __m256i rotA12 = ROL8(A, 12);
-            __m256i SS1 = ROL8(A8(A8(rotA12, E), kt), 7);
-            __m256i SS2 = X8(SS1, rotA12);
-            __m256i Wp = X8(W[i], W[i + 4]);
-            __m256i TT1 = A8(A8(A8(FF2_8(A, B, C), D), SS2), Wp);
-            __m256i TT2 = A8(A8(A8(GG2_8(E, F, G), H), SS1), W[i]);
-            D = C;
-            C = ROL8(B, 9);
-            B = A;
-            A = TT1;
-            H = G;
-            G = ROL8(F, 19);
-            F = E;
-            E = P0_8(TT2);
-        }
-
-        state[0] = X8(state[0], A);
-        state[1] = X8(state[1], B);
-        state[2] = X8(state[2], C);
-        state[3] = X8(state[3], D);
-        state[4] = X8(state[4], E);
-        state[5] = X8(state[5], F);
-        state[6] = X8(state[6], G);
-        state[7] = X8(state[7], H);
+        /* W[j] = word j (little-endian bytes) across lanes */
+        transpose8x8(W);
+        transpose8x8(W + 8);
+        for (int j = 0; j < 16; j++)
+            W[j] = _mm256_shuffle_epi8(W[j], bswap);
+        sm3_avx2_block8(state, W);
     }
 }
 
@@ -336,6 +354,79 @@ int sm3hash_avx2(const unsigned char *const msg[8],
     for (int k = 0; k < 8; k++)
         memcpy(digest[k], dg[k], 32);
     return XOF_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public: 8-way Hash_DRBG output blocks.                             */
+/* ------------------------------------------------------------------ */
+/* Each output block SM3(V + i) is a one-block message: the 55 bytes of
+ * V + i, the 0x80 pad byte, four zero bytes and the 32-bit length 440.
+ * In big-endian words, word 13 is (V bytes 52..54) << 8 | 0x80, words
+ * 0..12 are V bytes 0..51, word 14 is 0 and word 15 is 440. The words are
+ * transposed once; V + 1 is then a lane-wise carry chain from word 13
+ * (in steps of 2^8) up to word 0, with the carry out of word 0 dropped
+ * (arithmetic mod 2^440). Carries are all-ones masks; branch-free in the
+ * values of V. */
+void sm3_ctr_blocks_avx2(const unsigned char *const v[8],
+                         unsigned char *const out[8], size_t out_len)
+{
+    const __m256i bswap = _mm256_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0,
+        7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i step = _mm256_set1_epi32(0x100);
+    const __m256i pad = _mm256_set1_epi32(0x80);
+    unsigned char blk[8][64];
+    unsigned char dg[8][32];
+    __m256i m[16], w[16], st[8];
+    size_t off = 0;
+    int j, k;
+
+    for (k = 0; k < 8; k++) {
+        memcpy(blk[k], v[k], 55);
+        memset(blk[k] + 55, 0, 9);
+        blk[k][55] = 0x80;
+        blk[k][62] = 0x01;
+        blk[k][63] = 0xB8;
+        m[k] = _mm256_loadu_si256((const __m256i *)blk[k]);
+        m[8 + k] = _mm256_loadu_si256((const __m256i *)(blk[k] + 32));
+    }
+    transpose8x8(m);
+    transpose8x8(m + 8);
+    for (j = 0; j < 16; j++)
+        m[j] = _mm256_shuffle_epi8(m[j], bswap);
+
+    while (off < out_len) {
+        size_t take = out_len - off;
+        __m256i carry;
+
+        if (take > 32)
+            take = 32;
+        for (j = 0; j < 8; j++)
+            st[j] = _mm256_set1_epi32((int)SM3_IV[j]);
+        for (j = 0; j < 16; j++)
+            w[j] = m[j];
+        sm3_avx2_block8(st, w);
+        sm3_avx2_store_digests(st, dg);
+        for (k = 0; k < 8; k++)
+            memcpy(out[k] + off, dg[k], take);
+        off += take;
+
+        /* m <- encoding of V + 1. The top 24 bits of word 13 wrap to zero
+         * exactly when the new word equals 0x80. */
+        m[13] = A8(m[13], step);
+        carry = _mm256_cmpeq_epi32(m[13], pad);
+        for (j = 12; j >= 0; j--) {
+            m[j] = _mm256_sub_epi32(m[j], carry);
+            carry = ND8(carry, _mm256_cmpeq_epi32(m[j], zero));
+        }
+    }
+
+    shuttle_zeroize(blk, sizeof(blk));
+    shuttle_zeroize(dg, sizeof(dg));
+    shuttle_zeroize(m, sizeof(m));
+    shuttle_zeroize(w, sizeof(w));
+    shuttle_zeroize(st, sizeof(st));
 }
 
 /* ------------------------------------------------------------------ */

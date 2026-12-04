@@ -32,6 +32,8 @@ software is used for any other purposes.
 #ifndef AUXFUNC_AVX2_H
 #define AUXFUNC_AVX2_H
 
+#include <stddef.h>
+
 #define SM3_WAY_AVX2 8
 
 #ifdef __cplusplus
@@ -66,6 +68,18 @@ int pseudoXOF_avx2(unsigned long long output_len_bits,
                    const unsigned char *const msg[SM3_WAY_AVX2],
                    unsigned long long msg_len_bits,
                    unsigned char *const output[SM3_WAY_AVX2]);
+
+/// @brief 8-way SM3 Hash_DRBG output blocks. For k in 0..7, out[k]
+///        receives the first out_len bytes of SM3(V_k) || SM3(V_k + 1) ||
+///        ..., where V_k is the 55-byte big-endian value v[k] and V_k + i
+///        is taken mod 2^440. Byte-identical to hashing each V_k + i with
+///        sm3hash_avx2; branch-free in the bytes of v[].
+/// @param[in]  v       8 pointers to 55-byte values (one per lane)
+/// @param[out] out     8 output base addresses (out_len bytes each)
+/// @param[in]  out_len output bytes per lane (shared)
+void sm3_ctr_blocks_avx2(const unsigned char *const v[SM3_WAY_AVX2],
+                         unsigned char *const out[SM3_WAY_AVX2],
+                         size_t out_len);
 
 #ifdef __cplusplus
 }

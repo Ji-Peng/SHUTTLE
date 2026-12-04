@@ -87,12 +87,9 @@ void sm3xof_avx512_init(sm3xof_ctx_avx512 *ctx,
 void sm3xof_avx512_squeeze(sm3xof_ctx_avx512 *ctx, uint8_t *const out[NW],
                            size_t out_len)
 {
-    uint8_t data[NW][SM3XOF_SEEDLEN];
     uint8_t w[NW][SM3XOF_OUTLEN];
     const unsigned char *mp[NW];
     unsigned char *dg[NW];
-    size_t rem = out_len;
-    size_t off = 0;
     int k;
 
     if (ctx->state != 0u) {
@@ -132,25 +129,13 @@ void sm3xof_avx512_squeeze(sm3xof_ctx_avx512 *ctx, uint8_t *const out[NW],
         ctx->state = 1u;
     }
 
-    for (k = 0; k < NW; k++) {
-        memcpy(data[k], ctx->V[k], SM3XOF_SEEDLEN);
-        mp[k] = data[k];
-        dg[k] = w[k];
-    }
-
-    while (rem > 0) {
-        size_t take = (rem >= SM3XOF_OUTLEN) ? SM3XOF_OUTLEN : rem;
-        sm3hash_avx512(mp, (unsigned long long)SM3XOF_SEEDLEN * 8u, dg);
-        rem -= take;
+    {
+        const unsigned char *vp[NW];
         for (k = 0; k < NW; k++) {
-            memcpy(out[k] + off, w[k], take);
-            if (rem > 0) {
-                sm3xof_inc_bn55(data[k]);
-            }
+            vp[k] = ctx->V[k];
         }
-        off += take;
+        sm3_ctr_blocks_avx512(vp, out, out_len);
     }
 
-    shuttle_zeroize(data, sizeof(data));
     shuttle_zeroize(w, sizeof(w));
 }
