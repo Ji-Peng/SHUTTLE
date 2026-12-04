@@ -3,40 +3,20 @@
 
 Emits, per param set, into @@AUTOGEN:rans_meta@@ of ref/rans.h:
   * RANS_B0, RANS_BS  -- the low-bit split widths (size-optimization sweep)
-  * RANS_RESERVED_BYTES -- the per-stream overflow reserve at 2^-35
+  * RANS_RESERVED_BYTES -- the per-stream overflow reserve
 
-THE RESERVE.  The merged rANS stream has n_b = n*(1 + lenS + lenE)
-symbols.  Per symbol the COST is ell(s) = -log2(f_s/M) using the QUANTIZED
-table; the DISTRIBUTION averaging that cost is the TRUE emission PMF (rounded-
-Gaussian peel for Q0/Qs incl. tails, full bucket-crossing for the hint).  With
-
-    mu_b    = (sum_i n_i * E_{p_i}[ell_i]) / 8 + FLUSH      (FLUSH = 4*RANS_N = 8)
-    sigma_b = sqrt(sum_i n_i * Var_{p_i}[ell_i]) / 8
-    R       = ceil( mu_b + max( Phi^{-1}(1-2^-35) * sigma_b , Bernstein(2^-35) ) )
-
-Phi^{-1}(1-2^-35) ~ 6.86 (vs 11.489 = Phi^{-1}(1-2^-100) at a 2^-100 target).  The
-Bernstein delta bounds the heavy upper tail of the bounded per-symbol cost
-ell(s) in [0, prob_bits].  R is the size of the fixed reserved `com` region; a
-stream that exceeds R triggers an out-of-support-style Sign restart (probability
-<= 2^-35 per stream).
-
-THE SIZE.  The realized compact signature length is
-    sig = challengeSeedBytes + (2 + R) + Rlow,
-    Rlow = ceil(n*b0/8) + ceil(lenS*n*bs/8)          (per-block ceil; b0 != bs)
-We also report the EXPECTED length (using mu_b instead of R) and the Shannon
-entropy FLOOR (using H(.) instead of the quantized cost) so the gap to the
-spec targets 1005/2155/4552 is fully attributed.
-
-THE SWEEP.  We sweep (b0, bs) and pick the pair minimizing `sig`; that pinned
-optimum is asserted equal to rans_model.PINNED_SPLIT (the cached value the
-table generator already used -- the two MUST agree or the tables are stale).
-
-Tables are read from the generated @@AUTOGEN:rans_tables@@ block in ref/rans.h
-(single source of truth) for the PINNED widths; the sweep re-derives the model
-PMFs/quantization for the candidate widths from rans_model.
-
-Run:  python3 SigSize.py
+Supports both:
+  1. Legacy defaults (no args): prob_bits=10, 2^-35 Bernstein bound, 2-byte
+     rlen header -- byte-identical to the committed 10-bit ref/rans.h.
+  2. Parameterized b3 mode, e.g.:
+       python3 SigSize.py --prob-bits 12 --overflow-exp 10 \
+                          --tail-method exact --no-rlen --dry-run
+     Computes the exact per-attempt overflow quantile via Fourier-domain
+     convolution of the per-coefficient code-length distributions (Gil-Pelaez
+     inversion, cross-checked against Lugannani-Rice saddlepoint) and sweeps
+     (b0, bs) per mode.
 """
+import argparse
 import math
 import os
 import re
@@ -49,13 +29,13 @@ PROB_SCALE = rans_model.PROB_SCALE
 RANS_N = rans_model.RANS_N
 FLUSH = rans_model.RANS_FLUSH_BYTES
 
-# Phi^{-1}(1 - 2^-35): the CLT quantile for a 2^-35 per-stream overflow.
+# Phi^{-1}(1 - 2^-35): legacy CLT quantile for a 2^-35 per-stream overflow.
 PHI_INV = 6.86
 
 
 def parse_tables(path):
-    """Read the FREQ arrays for the PINNED widths out of the generated
-    @@AUTOGEN:rans_tables@@ region (single source of truth)."""
+    """Read the FREQ arrays out of the generated @@AUTOGEN:rans_tables@@
+    region (single source of truth)."""
     txt = autogen.read_region(path, "rans_tables")
     out = {}
     for sec in rans_model.SETS:
@@ -76,83 +56,33 @@ def parse_tables(path):
 
 
 def bernstein_delta(V, p=2.0 ** -35, ell_max=PROB_BITS):
-    """Bernstein-style upper-tail bound for a sum of bounded costs.  Returns
-    the byte-delta x/8 with x = 8*Delta_bits.  Mirrors Lithium's form with the
-    p swapped to 2^-35."""
-    tgt = -math.log(p)
-    b = tgt * (2.0 / 3.0) * ell_max
-    c = tgt * 2.0 * V
-    x = (b + math.sqrt(b * b + 4 * c)) / 2.0
-    return x / 8.0
+    return rans_model.bernstein_delta(V, p=p, ell_max=ell_max)
 
 
-def model_for(P, b0, bs):
-    """Build (q0, qs, h) PMFs + quantized freqs for candidate widths."""
-    q0 = rans_model.q0_pmf(P["r"], P["a1"], b0)
-    qs = rans_model.qs_pmf(P["r"], P["asec"], bs)
-    h = rans_model.hint_pmf(P["r"], P["ae"], P["ah"], P["Hh"])
-    l0, h0 = rans_model.support(q0)
-    ls, hs = rans_model.support(qs)
-    if (h0 - l0 + 1) > 256 or (hs - ls + 1) > 256:
-        return None
-    try:
-        q0syms, q0freq = rans_model.quantize(q0, l0, h0)
-        qssyms, qsfreq = rans_model.quantize(qs, ls, hs)
-        hsyms, hfreq = rans_model.quantize(h, 0, P["Hh"] - 1)
-    except ValueError:
-        return None
-    return dict(q0=q0, qs=qs, h=h, q0syms=q0syms, q0freq=q0freq,
-                qssyms=qssyms, qsfreq=qsfreq, hsyms=hsyms, hfreq=hfreq)
+def model_for(P, b0, bs, prob_bits=PROB_BITS):
+    return rans_model.model_for(P, b0, bs, prob_bits=prob_bits)
 
 
-def size_model(P, b0, bs, m):
-    """Compute (R, mu_b, sigma_b, sig, exp_sig, ent_floor, Rlow) for widths."""
-    n, lenS, lenE, lam = P["n"], P["lenS"], P["lenE"], P["lam"]
-    mu0, v0 = rans_model.cost_moments(
-        m["q0freq"], [m["q0"].get(s, 0.0) for s in m["q0syms"]])
-    mus, vs = rans_model.cost_moments(
-        m["qsfreq"], [m["qs"].get(s, 0.0) for s in m["qssyms"]])
-    muh, vh = rans_model.cost_moments(
-        m["hfreq"], [m["h"].get(s, 0.0) for s in m["hsyms"]])
-    n0, ns, nh = n * 1, n * lenS, n * lenE
-    mean_bits = n0 * mu0 + ns * mus + nh * muh
-    var_bits = n0 * v0 + ns * vs + nh * vh
-    mu_b = mean_bits / 8.0 + FLUSH
-    sigma_b = math.sqrt(var_bits) / 8.0
-    d_clt = PHI_INV * sigma_b
-    d_bern = bernstein_delta(var_bits)
-    R = math.ceil(mu_b + max(d_clt, d_bern))
-    Rlow = (n * b0 + 7) // 8 + (lenS * n * bs + 7) // 8
-    cseed = lam // 4
-    sig = cseed + (2 + R) + Rlow
-    exp_sig = cseed + 2 + mu_b + Rlow
-    # entropy floor (ideal, unquantized, no reserve): seed + H(Q) com bits +
-    # the raw low-bit body Rlow (the low bits ARE part of the signature, so
-    # the fair floor includes them).
-    ent_bits = (n0 * rans_model.entropy(m["q0"])
-                + ns * rans_model.entropy(m["qs"])
-                + nh * rans_model.entropy(m["h"]))
-    ent_floor = cseed + ent_bits / 8.0 + Rlow
-    return dict(R=R, mu_b=mu_b, sigma_b=sigma_b, d_clt=d_clt, d_bern=d_bern,
-                sig=sig, exp_sig=exp_sig, ent_floor=ent_floor, Rlow=Rlow,
-                var_bits=var_bits)
+def size_model(P, b0, bs, m, prob_bits=PROB_BITS, overflow_exp=35.0,
+               tail_method="bernstein", with_rlen=True,
+               include_renorm_drift=False):
+    return rans_model.size_model(
+        P, b0, bs, m, prob_bits=prob_bits, overflow_exp=overflow_exp,
+        tail_method=tail_method, with_rlen=with_rlen,
+        include_renorm_drift=include_renorm_drift)
 
 
-def sweep(P):
-    """Return (best_b0, best_b1, best_sig) minimizing sig over (b0, bs)."""
-    best = None
-    for b0 in range(0, 5):
-        for bs in range(0, 10):
-            m = model_for(P, b0, bs)
-            if m is None:
-                continue
-            sm = size_model(P, b0, bs, m)
-            if best is None or sm["sig"] < best[2]:
-                best = (b0, bs, sm["sig"])
-    return best
+def sweep(P, prob_bits=PROB_BITS, overflow_exp=35.0,
+          tail_method="bernstein", with_rlen=True,
+          include_renorm_drift=False, tie_break="exp"):
+    b0, bs, sm = rans_model.sweep(
+        P, prob_bits=prob_bits, overflow_exp=overflow_exp,
+        tail_method=tail_method, with_rlen=with_rlen,
+        include_renorm_drift=include_renorm_drift, tie_break=tie_break)
+    return (b0, bs, sm["sig"])
 
 
-BODY_HEAD = (
+LEGACY_BODY_HEAD = (
     "/* Per-set rANS low-bit split widths + overflow reserve "
     "(tools/SigSize.py).\n"
     " * RANS_RESERVED_BYTES sized for a 2^-35 per-stream overflow over the "
@@ -164,94 +94,242 @@ BODY_HEAD = (
     " */\n")
 
 
-def main():
+def _build_parser():
+    ap = argparse.ArgumentParser(
+        description="SHUTTLE rANS overflow reserve and CRYPTO_BYTES model.")
+    ap.add_argument("--prob-bits", type=int, default=rans_model.PROB_BITS,
+                    help="Frequency quantization precision in bits (default: 10).")
+    ap.add_argument("--overflow-exp", type=float, default=35.0,
+                    help="Target overflow exponent k for p=2^-k (default: 35).")
+    ap.add_argument("--tail-method", choices=("bernstein", "exact"),
+                    default="bernstein",
+                    help="Tail sizing method: 'bernstein' (legacy) or 'exact' "
+                         "(Fourier convolution, Gil-Pelaez).")
+    rlen_grp = ap.add_mutually_exclusive_group()
+    rlen_grp.add_argument("--with-rlen", dest="with_rlen", action="store_true",
+                          help="Include 2-byte rlen field (default).")
+    rlen_grp.add_argument("--no-rlen", dest="with_rlen", action="store_false",
+                          help="Omit 2-byte rlen field (self-delimiting rANS).")
+    ap.set_defaults(with_rlen=True)
+    ap.add_argument("--include-renorm-drift", action="store_true",
+                    help="Add worst-case deterministic renorm drift "
+                         "T*log2(1+M/L) bits when sizing R.")
+    ap.add_argument("--split", action="append", default=[],
+                    help="Override split for a mode as MODE:b0,bs (repeatable).")
+    ap.add_argument("--tie-break", choices=("exp", "first"), default="exp",
+                    help="Sweep tie-break on equal CRYPTO_BYTES: 'exp' (smaller "
+                         "expected size / lower tail prob, default) or 'first'.")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Print sizing report without patching ref/rans.h or "
+                         "tools/log/sigsize.txt.")
+    ap.add_argument("--skip-table-check", action="store_true",
+                    help="Skip cross-checking against committed ref/rans.h "
+                         "tables (implied by --dry-run).")
+    return ap
+
+
+def _is_legacy(args):
+    return (args.prob_bits == 10
+            and abs(args.overflow_exp - 35.0) < 1e-12
+            and args.tail_method == "bernstein"
+            and args.with_rlen
+            and not args.include_renorm_drift
+            and not args.split)
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
+    legacy = _is_legacy(args)
+    overrides = rans_model.parse_split_overrides(args.split)
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.path.normpath(os.path.join(here, "..", "ref", "rans.h"))
-    tabs = parse_tables(path)
-    print("SigSize.py -- SHUTTLE rANS reservation (2^-35 overflow, true "
-          "PMFs)\n")
+    check_tables = (not args.dry_run) and (not args.skip_table_check)
+    tabs = parse_tables(path) if check_tables else None
+
+    exp_str = ("%d" % int(args.overflow_exp)
+               if args.overflow_exp == int(args.overflow_exp)
+               else "%.2f" % args.overflow_exp)
+    rlen_str = "with 2B rlen" if args.with_rlen else "no rlen (self-delimiting)"
+    print("SigSize.py -- SHUTTLE rANS reservation (prob_bits=%d, 2^-%s %s, "
+          "%s, true PMFs)\n" % (args.prob_bits, exp_str, args.tail_method,
+                                rlen_str))
+
     log = []
     log.append("SigSize.py -- SHUTTLE rANS reserve + sig-size model "
                "(reproducible)")
     log.append("")
-    log.append("Reserve R sized for 2^-35 per-stream overflow "
-               "(Phi^{-1}(1-2^-35)~6.86,")
-    log.append("Bernstein p=2^-35).  Sizes are APPROXIMATE (theoretical PMFs); "
-               "re-validated empirically")
-    log.append("against empirical Sign output and re-pinned.")
+    if legacy:
+        log.append("Reserve R sized for 2^-35 per-stream overflow "
+                   "(Phi^{-1}(1-2^-35)~6.86,")
+        log.append("Bernstein p=2^-35).  Sizes are APPROXIMATE (theoretical "
+                   "PMFs); re-validated empirically")
+        log.append("against empirical Sign output and re-pinned.")
+    else:
+        log.append("Config: prob_bits=%d (M=%d), target p=2^-%s, "
+                   "tail_method=%s, %s, include_renorm_drift=%s, tie_break=%s" %
+                   (args.prob_bits, 1 << args.prob_bits, exp_str,
+                    args.tail_method, rlen_str, args.include_renorm_drift,
+                    args.tie_break))
     log.append("")
+
     blocks = []
     summary = []
     for sec, P in rans_model.SETS.items():
-        b0 = rans_model.PINNED_SPLIT[sec]["b0"]
-        bs = rans_model.PINNED_SPLIT[sec]["bs"]
-        # Sweep cross-check: the size-optimal pair MUST equal the pinned one
-        # the table generator already used (else the committed tables are
-        # stale for the sweep optimum).
-        sb0, sbs, ssig = sweep(P)
-        assert (sb0, sbs) == (b0, bs), (
-            "SHUTTLE-%s sweep optimum (b0=%d,bs=%d) != PINNED_SPLIT "
-            "(b0=%d,bs=%d); regenerate tables for the new optimum" %
-            (sec, sb0, sbs, b0, bs))
-        # Build the model at the pinned widths and CROSS-CHECK the FREQ arrays
-        # against the committed tables (single source of truth).
-        m = model_for(P, b0, bs)
-        T = tabs[sec]
-        assert m["q0syms"][0] == T["zlo"] and m["q0freq"] == T["zf"], sec
-        assert m["qssyms"][0] == T["slo"] and m["qsfreq"] == T["sf"], sec
-        assert m["hsyms"][0] == T["hlo"] and m["hfreq"] == T["hf"], sec
-        sm = size_model(P, b0, bs, m)
+        sb0, sbs, ssig = sweep(
+            P, prob_bits=args.prob_bits, overflow_exp=args.overflow_exp,
+            tail_method=args.tail_method, with_rlen=args.with_rlen,
+            include_renorm_drift=args.include_renorm_drift,
+            tie_break=args.tie_break)
+        if sec in overrides:
+            b0 = overrides[sec]["b0"]
+            bs = overrides[sec]["bs"]
+        elif legacy:
+            b0 = rans_model.PINNED_SPLIT[sec]["b0"]
+            bs = rans_model.PINNED_SPLIT[sec]["bs"]
+            assert (sb0, sbs) == (b0, bs), (
+                "SHUTTLE-%s sweep optimum (b0=%d,bs=%d) != PINNED_SPLIT "
+                "(b0=%d,bs=%d); regenerate tables for the new optimum" %
+                (sec, sb0, sbs, b0, bs))
+        else:
+            b0, bs = sb0, sbs
+
+        m = model_for(P, b0, bs, prob_bits=args.prob_bits)
+        assert m is not None, "invalid split (%d,%d) for SHUTTLE-%s" % (
+            b0, bs, sec)
+        if check_tables:
+            T = tabs[sec]
+            assert m["q0syms"][0] == T["zlo"] and m["q0freq"] == T["zf"], sec
+            assert m["qssyms"][0] == T["slo"] and m["qsfreq"] == T["sf"], sec
+            assert m["hsyms"][0] == T["hlo"] and m["hfreq"] == T["hf"], sec
+
+        sm = size_model(
+            P, b0, bs, m, prob_bits=args.prob_bits,
+            overflow_exp=args.overflow_exp, tail_method=args.tail_method,
+            with_rlen=args.with_rlen,
+            include_renorm_drift=args.include_renorm_drift)
         tgt = P["target"]
-        # Bernstein overflow bound at R (sanity report).
-        tail_bits = max(sm["d_clt"], sm["d_bern"])
-        bnd = math.exp(-((tail_bits * 8) ** 2) /
-                       (2 * sm["var_bits"]
-                        + (2.0 / 3.0) * PROB_BITS * tail_bits * 8))
-        print("--- SHUTTLE-%s (b0=%d bs=%d) ---" % (sec, b0, bs))
-        print("  n_b=%d  mu_b=%.1fB sigma_b=%.2fB  Delta_CLT=%.1f "
-              "Delta_Bern=%.1f -> R=%d" %
-              (P["n"] * (1 + P["lenS"] + P["lenE"]), sm["mu_b"], sm["sigma_b"],
-               sm["d_clt"], sm["d_bern"], sm["R"]))
-        print("  overflow at R: Pr[len > R] <= 2^%.1f" % math.log2(bnd))
-        print("  Rlow=%dB  est sig=%dB (target %d, delta %+d)" %
-              (sm["Rlow"], sm["sig"], tgt, sm["sig"] - tgt))
-        print("  [expected sig ~%.0fB (mu_b); entropy floor ~%.0fB; both "
-              "exceed the target -> targets are aspirational]" %
-              (sm["exp_sig"], sm["ent_floor"]))
+        nb = P["n"] * (1 + P["lenS"] + P["lenE"])
+
+        # Coding-support injectivity check (matches _Static_assert in rans.h).
+        assert len(m["q0syms"]) * (1 << b0) < P["q"], (sec, "Q0 support")
+        assert len(m["qssyms"]) * (1 << bs) < P["q"], (sec, "Qs support")
+
+        print("--- SHUTTLE-%s (b0=%d bs=%d)%s ---" %
+              (sec, b0, bs,
+               "" if (b0, bs) == (sb0, sbs)
+               else " [override; sweep=(%d,%d)]" % (sb0, sbs)))
+        if args.tail_method == "exact":
+            p_log2 = math.log2(sm["tail_p"]) if sm["tail_p"] > 0 else -999.0
+            sp_log2 = (math.log2(sm["tail_p_saddle"])
+                       if sm["tail_p_saddle"] and sm["tail_p_saddle"] > 0
+                       else -999.0)
+            print("  n_b=%d  mu_b=%.2fB sigma_b=%.3fB  q_exact=%.2fb (%.2fB+8)"
+                  "  drift=%.2fb -> R=%d (w/drift=%d)" %
+                  (nb, sm["mu_b"], sm["sigma_b"], sm["q_bits"],
+                   sm["q_bits"] / 8.0, sm["drift_bits"], sm["R"],
+                   sm["R_with_drift"]))
+            print("  exact tail at R: Pr[sum ell > (R-8)*8] = %.5e (2^%.2f) "
+                  "[saddlepoint %.5e (2^%.2f)]" %
+                  (sm["tail_p"], p_log2, sm["tail_p_saddle"], sp_log2))
+            print("  cseed=%dB  rlen=%dB  R=%dB  Rlow=%dB -> CRYPTO_BYTES=%dB "
+                  "(w/drift=%dB, expected=%.1fB, entropy floor=%.1fB)" %
+                  (sm["cseed"], sm["rlen_bytes"], sm["R"], sm["Rlow"],
+                   sm["sig"], sm["sig_with_drift"], sm["exp_sig"],
+                   sm["ent_floor"]))
+            print("  alphabets: |Q0|=%d [%d,%d] (span %d<%d), "
+                  "|Qs|=%d [%d,%d] (span %d<%d), |H|=%d" %
+                  (len(m["q0syms"]), m["q0syms"][0], m["q0syms"][-1],
+                   len(m["q0syms"]) << b0, P["q"],
+                   len(m["qssyms"]), m["qssyms"][0], m["qssyms"][-1],
+                   len(m["qssyms"]) << bs, P["q"],
+                   len(m["hsyms"])))
+        else:
+            p_log2 = math.log2(sm["tail_p"]) if sm["tail_p"] > 0 else -999.0
+            print("  n_b=%d  mu_b=%.1fB sigma_b=%.2fB  Delta_CLT=%.1f "
+                  "Delta_Bern=%.1f -> R=%d" %
+                  (nb, sm["mu_b"], sm["sigma_b"], sm["d_clt"], sm["d_bern"],
+                   sm["R"]))
+            print("  overflow at R: Pr[len > R] <= 2^%.1f" % p_log2)
+            print("  Rlow=%dB  est sig=%dB (target %d, delta %+d)" %
+                  (sm["Rlow"], sm["sig"], tgt, sm["sig"] - tgt))
+            print("  [expected sig ~%.0fB (mu_b); entropy floor ~%.0fB; both "
+                  "exceed the target -> targets are aspirational]" %
+                  (sm["exp_sig"], sm["ent_floor"]))
+
         log.append("=== SHUTTLE-%s (b0=%d bs=%d) ===" % (sec, b0, bs))
-        log.append("  sweep optimum == PINNED_SPLIT (b0=%d,bs=%d): OK" %
-                   (b0, bs))
-        log.append("  mu_b=%.2fB sigma_b=%.3fB Delta_CLT=%.2f Delta_Bern=%.2f "
-                   "-> R=%d" % (sm["mu_b"], sm["sigma_b"], sm["d_clt"],
-                                sm["d_bern"], sm["R"]))
-        log.append("  Pr[com_len > R] <= 2^%.1f  (target 2^-35)" %
-                   math.log2(bnd))
-        log.append("  Rlow=%dB  realized sig=%dB (target %d, delta %+d)" %
-                   (sm["Rlow"], sm["sig"], tgt, sm["sig"] - tgt))
-        log.append("  expected sig ~%.0fB (mu_b), entropy floor ~%.0fB; "
-                   "floor alone exceeds target by %.0fB" %
-                   (sm["exp_sig"], sm["ent_floor"], sm["ent_floor"] - tgt))
+        if legacy:
+            log.append("  sweep optimum == PINNED_SPLIT (b0=%d,bs=%d): OK" %
+                       (b0, bs))
+            log.append("  mu_b=%.2fB sigma_b=%.3fB Delta_CLT=%.2f "
+                       "Delta_Bern=%.2f -> R=%d" %
+                       (sm["mu_b"], sm["sigma_b"], sm["d_clt"], sm["d_bern"],
+                        sm["R"]))
+            log.append("  Pr[com_len > R] <= 2^%.1f  (target 2^-35)" %
+                       math.log2(sm["tail_p"]))
+            log.append("  Rlow=%dB  realized sig=%dB (target %d, delta %+d)" %
+                       (sm["Rlow"], sm["sig"], tgt, sm["sig"] - tgt))
+            log.append("  expected sig ~%.0fB (mu_b), entropy floor ~%.0fB; "
+                       "floor alone exceeds target by %.0fB" %
+                       (sm["exp_sig"], sm["ent_floor"], sm["ent_floor"] - tgt))
+        else:
+            log.append("  mu_b=%.2fB sigma_b=%.3fB q_exact=%.3fb drift=%.3fb "
+                       "-> R=%d (w/drift=%d)" %
+                       (sm["mu_b"], sm["sigma_b"], sm["q_bits"],
+                        sm["drift_bits"], sm["R"], sm["R_with_drift"]))
+            log.append("  Pr[sum ell > (R-8)*8] = %.6e (2^%.2f, target 2^-%s)" %
+                       (sm["tail_p"], math.log2(sm["tail_p"]), exp_str))
+            log.append("  cseed=%dB rlen=%dB R=%dB Rlow=%dB -> CRYPTO_BYTES=%dB" %
+                       (sm["cseed"], sm["rlen_bytes"], sm["R"], sm["Rlow"],
+                        sm["sig"]))
         log.append("")
-        summary.append(" *   SHUTTLE-%s: b0=%d bs=%d R=%d (mu_b=%.0f, "
-                       "sigma_b=%.1f); est sig=%dB (target %d, %+d)" %
-                       (sec, b0, bs, sm["R"], sm["mu_b"], sm["sigma_b"],
-                        sm["sig"], tgt, sm["sig"] - tgt))
+
+        if legacy:
+            summary.append(" *   SHUTTLE-%s: b0=%d bs=%d R=%d (mu_b=%.0f, "
+                           "sigma_b=%.1f); est sig=%dB (target %d, %+d)" %
+                           (sec, b0, bs, sm["R"], sm["mu_b"], sm["sigma_b"],
+                            sm["sig"], tgt, sm["sig"] - tgt))
+        else:
+            summary.append(" *   SHUTTLE-%s: b0=%d bs=%d R=%d (mu_b=%.1f, "
+                           "sigma_b=%.2f, p=2^%.2f); CRYPTO_BYTES=%dB" %
+                           (sec, b0, bs, sm["R"], sm["mu_b"], sm["sigma_b"],
+                            math.log2(sm["tail_p"]), sm["sig"]))
         blocks.append("#if SHUTTLE_MODE == %s\n"
                       "#define RANS_B0 %d\n"
                       "#define RANS_BS %d\n"
                       "#define RANS_RESERVED_BYTES %d\n"
                       "#endif" % (sec, b0, bs, sm["R"]))
-    body = (BODY_HEAD % ("\n".join(summary) + "\n") + "\n".join(blocks))
+
+    if legacy:
+        body = (LEGACY_BODY_HEAD % ("\n".join(summary) + "\n")
+                + "\n".join(blocks))
+    else:
+        head = (
+            "/* Per-set rANS low-bit split widths + overflow reserve "
+            "(tools/SigSize.py).\n"
+            " * prob_bits=%d (M=%d); RANS_RESERVED_BYTES sized for 2^-%s "
+            "per-attempt\n"
+            " * overflow (%s tail, %s).\n"
+            "%s"
+            " */\n" % (args.prob_bits, 1 << args.prob_bits, exp_str,
+                       args.tail_method, rlen_str, "\n".join(summary) + "\n"))
+        body = head + "\n".join(blocks)
+
+    if args.dry_run:
+        print("\n[dry-run] Generated @@AUTOGEN:rans_meta@@ (not written):\n")
+        print(body)
+        return 0
+
     autogen.patch_region(path, "rans_meta", body)
     logdir = os.path.join(here, "log")
     os.makedirs(logdir, exist_ok=True)
     with open(os.path.join(logdir, "sigsize.txt"), "w") as f:
         f.write("\n".join(log) + "\n")
     print("\nPatched @@AUTOGEN:rans_meta@@ in %s" % path)
-    print("  NOTE: sizes are approximate (theoretical PMFs); the entropy "
-          "floor exceeds")
-    print("  the spec targets -> targets flagged aspirational (re-validated "
-          "empirically).")
+    if legacy:
+        print("  NOTE: sizes are approximate (theoretical PMFs); the entropy "
+              "floor exceeds")
+        print("  the spec targets -> targets flagged aspirational "
+              "(re-validated empirically).")
     print("  audit log: tools/log/sigsize.txt")
     return 0
 

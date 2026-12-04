@@ -3,20 +3,27 @@
 into @@AUTOGEN:rans_tables@@ of ref/rans.h and the compile-time static const
 packed decoder tables into @@AUTOGEN:rans_dsym@@ of ref/rans.c.
 
-Three tables per set (prob_bits=10, each FREQ sums to 1024):
+Three tables per set (each FREQ sums to M = 2^prob_bits):
   * RANS_Q0   : retained quotient Q0 = floor(z0 / 2^b0), z0 = round(y/alpha_1)
   * RANS_QS   : retained quotient Qs = floor(z_s / 2^bs), z_s = round(y/alpha_s)
   * RANS_HINT : the whole hint h in [0, H_h) (no split), bucket-crossing law
 
-Quantization (deterministic): f(s) = max(1, round(PMF(s)*1024)); the
-single largest-`raw` bucket (lowest index on a tie) is adjusted so each table
-sums to exactly 1024.  Per slot we also emit the Granlund-Montgomery
-multiply-by-reciprocal (RCP/RSH/BIAS) for the division-free encoder and a
-1024-entry val->slot SLOT lookup for the O(1) decoder; verify_sym brute-checks
+Quantization (deterministic): f(s) = max(1, round(PMF(s)*M)); the single
+largest-`raw` bucket (lowest index on a tie) is adjusted so each table sums
+to exactly M.  Per slot we also emit the Granlund-Montgomery
+multiply-by-reciprocal (RCP/RSH/BIAS) for the division-free encoder and an
+M-entry val->slot SLOT lookup for the O(1) decoder; verify_sym checks
 RCP == plain divide over the encoder's x range.
 
-Run:  python3 gen_rans_tables.py          # regenerate + write tools/log/...
+Examples:
+  # Legacy 10-bit (byte-identical to committed ref/rans.{h,c}):
+  python3 gen_rans_tables.py
+
+  # 12-bit + exact-tail 2^-10 + no-rlen (dry-run + print frequency tables):
+  python3 gen_rans_tables.py --prob-bits 12 --overflow-exp 10 \
+      --tail-method exact --no-rlen --dry-run --print-tables
 """
+import argparse
 import os
 import random
 
@@ -25,7 +32,7 @@ import rans_model
 
 PROB_BITS = rans_model.PROB_BITS
 PROB_SCALE = rans_model.PROB_SCALE
-RANS_L = 1 << 23                 # encoder lower bound (matches rans.h)
+RANS_L = rans_model.RANS_L       # encoder lower bound 2^23 (matches rans.h)
 
 
 # ---- Granlund-Montgomery reciprocal for the encoder's x/freq -------------
@@ -33,13 +40,13 @@ RANS_L = 1 << 23                 # encoder lower bound (matches rans.h)
 #   q = (x*RCP >> 32) >> RSH ;  x_new = x + BIAS + q*(PSCALE - freq).
 # With shift = ceil(log2 freq), RCP = ceil(2^(shift+31)/freq), RSH = shift-1,
 # q == floor(x/freq) EXACTLY for all x in [0, 2^31).  The encoder's x is
-# always < x_max = (RANS_L>>PB<<8)*freq <= 2^31, so the byte stream (hence the
-# KAT) is unchanged.  freq==1 is the special case (RCP=~0, RSH=0,
-# BIAS=start+M-1).  Verified per slot by verify_sym below.
-def rans_sym_init(start, freq):
-    assert 1 <= freq <= PROB_SCALE
+# always < x_max = (RANS_L>>PB<<8)*freq <= 2^31 (for PB <= 15 and freq <= M),
+# so the byte stream is unchanged.  freq==1 is the special case (RCP=~0,
+# RSH=0, BIAS=start+M-1).  Verified per slot by verify_sym below.
+def rans_sym_init(start, freq, prob_scale=PROB_SCALE):
+    assert 1 <= freq <= prob_scale
     if freq < 2:
-        return 0xFFFFFFFF, 0, start + PROB_SCALE - 1
+        return 0xFFFFFFFF, 0, start + prob_scale - 1
     shift = 0
     while freq > (1 << shift):
         shift += 1                                  # ceil(log2 freq)
@@ -48,21 +55,24 @@ def rans_sym_init(start, freq):
     return rcp, shift - 1, start
 
 
-def _enc_ref(x, start, freq):                       # plain-division reference
-    return ((x // freq) << PROB_BITS) + (x % freq) + start
+def _enc_ref(x, start, freq, prob_bits=PROB_BITS):  # plain-division reference
+    return ((x // freq) << prob_bits) + (x % freq) + start
 
 
-def _enc_rcp(x, start, freq, rcp, rsh, bias):       # reciprocal (mirrors C u32)
+def _enc_rcp(x, start, freq, rcp, rsh, bias, prob_scale=PROB_SCALE):
     q = (((x * rcp) >> 32) & 0xFFFFFFFF) >> rsh
-    return (x + bias + q * (PROB_SCALE - freq)) & 0xFFFFFFFF
+    return (x + bias + q * (prob_scale - freq)) & 0xFFFFFFFF
 
 
-def verify_sym(start, freq, rcp, rsh, bias):
+def verify_sym(start, freq, rcp, rsh, bias, prob_bits=PROB_BITS):
     """Double-check the reciprocal state-update equals the plain divide over a
     thorough sample of the encoder's x range [1, x_max).  GM proves
     exactness; this guards against any transcription/formula error."""
-    x_max = ((RANS_L >> PROB_BITS) << 8) * freq     # == 2^21 * freq
-    kmax = x_max // freq                            # == 2^21
+    prob_scale = 1 << prob_bits
+    assert prob_scale * 256 <= RANS_L, "byte-renorm invariant M*256 <= L"
+    x_max = ((RANS_L >> prob_bits) << 8) * freq
+    assert x_max <= (1 << 31), "x_max exceeds GM 31-bit bound"
+    kmax = x_max // freq
     rng = random.Random(0x9E3779B9 ^ (freq << 8) ^ (start & 0xFFFF))
     ks = set(range(0, min(kmax, 2048) + 1)) | {kmax}
     ks |= {rng.randrange(0, kmax + 1) for _ in range(4000)}
@@ -73,7 +83,8 @@ def verify_sym(start, freq, rcp, rsh, bias):
                 xs.add(x)
     xs |= {rng.randrange(1, x_max) for _ in range(4000)}
     for x in xs:
-        if _enc_rcp(x, start, freq, rcp, rsh, bias) != _enc_ref(x, start, freq):
+        if (_enc_rcp(x, start, freq, rcp, rsh, bias, prob_scale)
+                != _enc_ref(x, start, freq, prob_bits)):
             raise SystemExit("rcp verify FAIL: freq=%d start=%d x=%d" %
                              (freq, start, x))
 
@@ -85,32 +96,30 @@ def _fmt_rows(vals, per=32):
     return "\n".join(lines)
 
 
-def emit_table(name, syms, freqs):
+def emit_table(name, syms, freqs, prob_bits=PROB_BITS):
     """Render the C declarations for one table.  syms is the contiguous
-    alphabet (syms[0] = LO); freqs sum to 1024."""
+    alphabet (syms[0] = LO); freqs sum to 2^prob_bits."""
+    prob_scale = 1 << prob_bits
     lo = syms[0]
     n = len(syms)
     cdf = [0]
     for f in freqs:
         cdf.append(cdf[-1] + f)
-    assert cdf[-1] == PROB_SCALE, "%s: freqs sum %d != %d" % (name, cdf[-1],
-                                                              PROB_SCALE)
+    assert cdf[-1] == prob_scale, "%s: freqs sum %d != %d" % (name, cdf[-1],
+                                                              prob_scale)
     rcp, rsh, bias = [], [], []
     for start, f in zip(cdf, freqs):                # start[slot] = cdf[slot]
-        rc, sh, bi = rans_sym_init(start, f)
-        verify_sym(start, f, rc, sh, bi)
+        rc, sh, bi = rans_sym_init(start, f, prob_scale=prob_scale)
+        verify_sym(start, f, rc, sh, bi, prob_bits=prob_bits)
         rcp.append(rc)
         rsh.append(sh)
         bias.append(bi)
     # Decoder slot lookup: SLOT[v] = the slot s with CDF[s] <= v < CDF[s+1],
-    # for every v in [0, 1024).  Replaces the O(n) linear scan with one load.
-    # n <= 256 so uint8 suffices.  CDF[0]=0, CDF[N]=1024 -> full coverage, no
-    # CDF hole (every v maps to a valid slot; the support check is done at the
-    # pack_sig/unpack_sig wrapper level on the decoded symbol value).
+    # for every v in [0, M).  n <= 256 so uint8 suffices.
     assert n <= 256, "%s: alphabet %d > 256, SLOT needs a wider type" % (name, n)
     slot = []
     s = 0
-    for v in range(PROB_SCALE):
+    for v in range(prob_scale):
         while not (cdf[s] <= v < cdf[s + 1]):
             s += 1
         slot.append(s)
@@ -138,20 +147,22 @@ def emit_table(name, syms, freqs):
              name, n, rb,
              name, n, sb,
              name, n, bb,
-             PROB_SCALE,
-             name, PROB_SCALE, _fmt_rows(slot)))
+             prob_scale,
+             name, prob_scale, _fmt_rows(slot)))
 
 
-def emit_dsym(var_name, syms, freqs):
-    """Render compile-time static const rans_dsym[1024] for ref/rans.c."""
+def emit_dsym(var_name, syms, freqs, prob_bits=PROB_BITS):
+    """Render compile-time static const rans_dsym[M] for ref/rans.c."""
+    prob_scale = 1 << prob_bits
+    assert prob_scale <= 65536, "freq/bias pack in 16 bits requires M <= 65536"
     lo = syms[0]
     cdf = [0]
     for f in freqs:
         cdf.append(cdf[-1] + f)
-    assert cdf[-1] == PROB_SCALE
+    assert cdf[-1] == prob_scale
     entries = []
     s = 0
-    for v in range(PROB_SCALE):
+    for v in range(prob_scale):
         while not (cdf[s] <= v < cdf[s + 1]):
             s += 1
         fb = (freqs[s] << 16) | (v - cdf[s])
@@ -161,30 +172,85 @@ def emit_dsym(var_name, syms, freqs):
     for i in range(0, len(entries), 4):
         rows.append("    " + ", ".join(entries[i:i + 4]) + ",")
     return ("static const rans_dsym %s[%d] = {\n%s\n};\n" %
-            (var_name, PROB_SCALE, "\n".join(rows)))
+            (var_name, prob_scale, "\n".join(rows)))
 
 
-BODY_HEAD = (
-    "/* THREE rANS frequency tables per set (prob_bits=10, FREQ sum=1024; "
-    "see tools/gen_rans_tables.py):\n"
-    " *   RANS_Q0_*  : retained quotient Q0 = floor(z0/2^b0), z0=round(y/a1)\n"
-    " *   RANS_QS_*  : retained quotient Qs = floor(z_s/2^bs), z_s=round(y/as)\n"
-    " *   RANS_HINT_*: the whole hint h in [0,H_h) (no split)\n"
-    " * Q0/Qs alphabets are contiguous [LO, LO+N-1]; the hint alphabet is the\n"
-    " * full [0,H_h) (mod-wrap makes it bimodal near 0 and H_h).  CDF has N+1\n"
-    " * prefix sums (CDF[0]=0, CDF[N]=1024).\n"
-    "%s"
-    " */\n")
+def _body_head(prob_bits, summary_lines):
+    prob_scale = 1 << prob_bits
+    return (
+        "/* THREE rANS frequency tables per set (prob_bits=%d, FREQ sum=%d; "
+        "see tools/gen_rans_tables.py):\n"
+        " *   RANS_Q0_*  : retained quotient Q0 = floor(z0/2^b0), "
+        "z0=round(y/a1)\n"
+        " *   RANS_QS_*  : retained quotient Qs = floor(z_s/2^bs), "
+        "z_s=round(y/as)\n"
+        " *   RANS_HINT_*: the whole hint h in [0,H_h) (no split)\n"
+        " * Q0/Qs alphabets are contiguous [LO, LO+N-1]; the hint alphabet is "
+        "the\n"
+        " * full [0,H_h) (mod-wrap makes it bimodal near 0 and H_h).  CDF has "
+        "N+1\n"
+        " * prefix sums (CDF[0]=0, CDF[N]=%d).\n"
+        "%s"
+        " */\n" % (prob_bits, prob_scale, prob_scale,
+                   "\n".join(summary_lines) + "\n"))
 
 
-def main():
-    print("gen_rans_tables.py -- SHUTTLE three-table rANS frequency tables\n")
+def _build_parser():
+    ap = argparse.ArgumentParser(
+        description="Emit SHUTTLE three-table rANS frequency/decode tables.")
+    ap.add_argument("--prob-bits", type=int, default=rans_model.PROB_BITS,
+                    help="Frequency quantization precision in bits (default: 10).")
+    ap.add_argument("--overflow-exp", type=float, default=35.0,
+                    help="Target overflow exponent k for p=2^-k when sweeping "
+                         "splits (default: 35).")
+    ap.add_argument("--tail-method", choices=("bernstein", "exact"),
+                    default="bernstein",
+                    help="Tail sizing method used to select (b0, bs) when "
+                         "running outside legacy defaults.")
+    rlen_grp = ap.add_mutually_exclusive_group()
+    rlen_grp.add_argument("--with-rlen", dest="with_rlen", action="store_true",
+                          help="Include 2-byte rlen field in sweep (default).")
+    rlen_grp.add_argument("--no-rlen", dest="with_rlen", action="store_false",
+                          help="Omit 2-byte rlen field in sweep.")
+    ap.set_defaults(with_rlen=True)
+    ap.add_argument("--include-renorm-drift", action="store_true",
+                    help="Include worst-case renorm drift in sweep.")
+    ap.add_argument("--split", action="append", default=[],
+                    help="Override split for a mode as MODE:b0,bs (repeatable).")
+    ap.add_argument("--tie-break", choices=("exp", "first"), default="exp",
+                    help="Sweep tie-break on equal CRYPTO_BYTES (default: exp).")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Compute and verify tables without patching ref/rans.{h,c} "
+                         "or tools/log/rans_tables.txt.")
+    ap.add_argument("--print-tables", action="store_true",
+                    help="Print the full LO/N/FREQ arrays per mode to stdout.")
+    return ap
+
+
+def _is_legacy(args):
+    return (args.prob_bits == 10
+            and abs(args.overflow_exp - 35.0) < 1e-12
+            and args.tail_method == "bernstein"
+            and args.with_rlen
+            and not args.include_renorm_drift
+            and not args.split)
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
+    prob_bits = args.prob_bits
+    prob_scale = 1 << prob_bits
+    legacy = _is_legacy(args)
+    overrides = rans_model.parse_split_overrides(args.split)
+
+    print("gen_rans_tables.py -- SHUTTLE three-table rANS frequency tables "
+          "(prob_bits=%d, M=%d)\n" % (prob_bits, prob_scale))
     log = []
     log.append("gen_rans_tables.py -- SHUTTLE rANS frequency tables "
                "(reproducible)")
     log.append("")
     log.append("Three static models per set (prob_bits=%d, M=%d), quantized "
-               "with the" % (PROB_BITS, PROB_SCALE))
+               "with the" % (prob_bits, prob_scale))
     log.append("deterministic largest-`raw` (lowest-index) tie-break so each "
                "FREQ sums to M.")
     log.append("Q0/Qs are the retained quotients floor(z/2^b) of the rounded "
@@ -198,17 +264,31 @@ def main():
     dsym_blocks = []
     summary = []
     for sec, P in rans_model.SETS.items():
-        b0 = rans_model.PINNED_SPLIT[sec]["b0"]
-        bs = rans_model.PINNED_SPLIT[sec]["bs"]
+        if sec in overrides:
+            b0 = overrides[sec]["b0"]
+            bs = overrides[sec]["bs"]
+        elif legacy:
+            b0 = rans_model.PINNED_SPLIT[sec]["b0"]
+            bs = rans_model.PINNED_SPLIT[sec]["bs"]
+        else:
+            b0, bs, _sm = rans_model.sweep(
+                P, prob_bits=prob_bits, overflow_exp=args.overflow_exp,
+                tail_method=args.tail_method, with_rlen=args.with_rlen,
+                include_renorm_drift=args.include_renorm_drift,
+                tie_break=args.tie_break)
         q0 = rans_model.q0_pmf(P["r"], P["a1"], b0)
         qs = rans_model.qs_pmf(P["r"], P["asec"], bs)
         h = rans_model.hint_pmf(P["r"], P["ae"], P["ah"], P["Hh"])
         l0, h0 = rans_model.support(q0)
         ls, hs = rans_model.support(qs)
-        q0syms, q0freq = rans_model.quantize(q0, l0, h0)
-        qssyms, qsfreq = rans_model.quantize(qs, ls, hs)
+        q0syms, q0freq = rans_model.quantize(q0, l0, h0, prob_bits=prob_bits)
+        qssyms, qsfreq = rans_model.quantize(qs, ls, hs, prob_bits=prob_bits)
         # hint coded over the FULL [0, H_h) range (every symbol f_s >= 1)
-        hsyms, hfreq = rans_model.quantize(h, 0, P["Hh"] - 1)
+        hsyms, hfreq = rans_model.quantize(h, 0, P["Hh"] - 1,
+                                           prob_bits=prob_bits)
+        # Coding-support injectivity invariant (matches rans.h _Static_assert).
+        assert len(q0syms) * (1 << b0) < P["q"], (sec, "Q0 span >= q")
+        assert len(qssyms) * (1 << bs) < P["q"], (sec, "Qs span >= q")
         Hq0 = rans_model.entropy(q0)
         Hqs = rans_model.entropy(qs)
         Hh = rans_model.entropy(h)
@@ -219,6 +299,13 @@ def main():
               (ls, hs, hs - ls + 1, Hqs))
         print("  hint: range [0,%d) (%d syms)  H=%.3f bit/coef" %
               (P["Hh"], P["Hh"], Hh))
+        if args.print_tables:
+            print("  RANS_Q0_LO=%d RANS_Q0_N=%d FREQ=%s" %
+                  (q0syms[0], len(q0syms), q0freq))
+            print("  RANS_QS_LO=%d RANS_QS_N=%d FREQ=%s" %
+                  (qssyms[0], len(qssyms), qsfreq))
+            print("  RANS_HINT_LO=%d RANS_HINT_N=%d FREQ=%s" %
+                  (hsyms[0], len(hsyms), hfreq))
         log.append("=== SHUTTLE-%s (b0=%d bs=%d) ===" % (sec, b0, bs))
         log.append("  Q0  : support [%d,%d] (%d syms)  H=%.4f bit/coef" %
                    (l0, h0, h0 - l0 + 1, Hq0))
@@ -227,28 +314,32 @@ def main():
         log.append("  hint: range [0,%d) (%d syms)  H=%.4f bit/coef" %
                    (P["Hh"], P["Hh"], Hh))
         log.append("  quantizer: all FREQ sum == %d, min freq >= 1; "
-                   "GM reciprocals verify_sym-PASS" % PROB_SCALE)
+                   "GM reciprocals verify_sym-PASS" % prob_scale)
         log.append("")
         summary.append(" *   SHUTTLE-%s: Q0 |%d| H=%.2f; Qs |%d| H=%.2f; "
                        "hint |%d| H=%.2f" %
                        (sec, h0 - l0 + 1, Hq0, hs - ls + 1, Hqs, P["Hh"], Hh))
         block = ("#if SHUTTLE_MODE == %s\n" % sec
-                 + emit_table("RANS_Q0", q0syms, q0freq)
-                 + emit_table("RANS_QS", qssyms, qsfreq)
-                 + emit_table("RANS_HINT", hsyms, hfreq)
+                 + emit_table("RANS_Q0", q0syms, q0freq, prob_bits=prob_bits)
+                 + emit_table("RANS_QS", qssyms, qsfreq, prob_bits=prob_bits)
+                 + emit_table("RANS_HINT", hsyms, hfreq, prob_bits=prob_bits)
                  + "#endif\n")
         blocks.append(block)
         dhead = "#if" if not dsym_blocks else "#elif"
         dsym_blocks.append(
             "%s SHUTTLE_MODE == %s\n" % (dhead, sec)
-            + emit_dsym("rans_q0_dsym", q0syms, q0freq)
-            + emit_dsym("rans_qs_dsym", qssyms, qsfreq)
-            + emit_dsym("rans_hint_dsym", hsyms, hfreq))
+            + emit_dsym("rans_q0_dsym", q0syms, q0freq, prob_bits=prob_bits)
+            + emit_dsym("rans_qs_dsym", qssyms, qsfreq, prob_bits=prob_bits)
+            + emit_dsym("rans_hint_dsym", hsyms, hfreq, prob_bits=prob_bits))
     dsym_body = (
         "/* Precomputed per-val decode tables (tools/gen_rans_tables.py).\n"
         " * Static const in .rodata: thread-safe with zero runtime init. */\n"
         + "".join(dsym_blocks) + "#endif\n")
-    body = (BODY_HEAD % ("\n".join(summary) + "\n") + "\n" + "\n".join(blocks))
+    body = (_body_head(prob_bits, summary) + "\n" + "\n".join(blocks))
+    if args.dry_run:
+        print("\n[dry-run] Verified all tables + GM reciprocals (no files "
+              "modified; dsym entries=%d/table)." % prob_scale)
+        return 0
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.path.normpath(os.path.join(here, "..", "ref", "rans.h"))
     rans_c_path = os.path.normpath(os.path.join(here, "..", "ref", "rans.c"))

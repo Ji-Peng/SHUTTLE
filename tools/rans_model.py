@@ -55,13 +55,26 @@ EMPIRICAL re-validation hook: every PMF builder accepts an optional
 theoretical PMF (normalized), so the generators can be re-run against real
 Sign output without code changes -- see q0_pmf/qs_pmf/hint_pmf.
 """
+import cmath
 import math
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
 # ---- engine-wide constants (pinned; see rans.h) --------------------------
-PROB_BITS = 10                 # M = 2^PROB_BITS = 1024 (denominator)
+PROB_BITS = 10                 # M = 2^PROB_BITS = 1024 (legacy default)
 PROB_SCALE = 1 << PROB_BITS
+RANS_L = 1 << 23               # encoder state lower bound (matches rans.h)
 RANS_N = 2                     # interleaved streams (latency hiding)
 RANS_FLUSH_BYTES = 4 * RANS_N  # 4 bytes per state flushed at encode end = 8
+
+# Candidate 12-bit / exact-tail 2^-10 / no-rlen configuration (b3 target).
+B3_PROB_BITS = 12
+B3_OVERFLOW_EXP = 10.0
+B3_TAIL_METHOD = "exact"
+B3_WITH_RLEN = False
 
 # Tail-cut sigma multiple.  ~11 sigma: the per-coordinate truncation failure
 # probability is erfc(11/sqrt2) ~ 2^-87.5, far below the 2^-35 overflow
@@ -191,26 +204,27 @@ def hint_pmf(r, ae, ah, Hh, hist=None):
 
 # ---- deterministic quantizer (tie-break) ---------------------------------
 
-def quantize(pmf, lo, hi):
+def quantize(pmf, lo, hi, prob_bits=PROB_BITS):
     """Quantize a PMF on the contiguous alphabet [lo, hi] to integer
-    frequencies summing to exactly PROB_SCALE (= M), every entry >= 1.
+    frequencies summing to exactly M = 2^prob_bits, every entry >= 1.
 
     Tie-break (DETERMINISTIC): f(s) = max(1, round(PMF(s)*M));
     add the residual M - sum(f) to the SINGLE largest-`raw` bucket; on a tie
     take the LOWEST index (Python max(range, key=...) returns the first max).
     Returns (syms, freqs) or raises if the alphabet starves (sum of forced
-    minima already exceeds M) -- the caller bumps PROB_BITS if that happens.
+    minima already exceeds M) -- the caller bumps prob_bits if that happens.
     """
+    prob_scale = 1 << prob_bits
     syms = list(range(lo, hi + 1))
     n = len(syms)
-    if n > PROB_SCALE:
-        raise ValueError("alphabet %d > M=%d: bump PROB_BITS" % (n, PROB_SCALE))
-    raw = [max(1, round(pmf.get(s, 0.0) * PROB_SCALE)) for s in syms]
+    if n > prob_scale:
+        raise ValueError("alphabet %d > M=%d: bump prob_bits" % (n, prob_scale))
+    raw = [max(1, round(pmf.get(s, 0.0) * prob_scale)) for s in syms]
     imax = max(range(n), key=lambda i: raw[i])
-    raw[imax] += PROB_SCALE - sum(raw)
-    if raw[imax] < 1 or sum(raw) != PROB_SCALE:
-        raise ValueError("alphabet %d starves at M=%d: bump PROB_BITS" %
-                         (n, PROB_SCALE))
+    raw[imax] += prob_scale - sum(raw)
+    if raw[imax] < 1 or sum(raw) != prob_scale:
+        raise ValueError("alphabet %d starves at M=%d: bump prob_bits" %
+                         (n, prob_scale))
     return syms, raw
 
 
@@ -224,29 +238,370 @@ def entropy(pmf):
     return -sum(p * math.log2(p) for p in pmf.values() if p > 0)
 
 
-def cost_moments(freqs, pmf_vals):
+def cost_moments(freqs, pmf_vals, prob_bits=PROB_BITS):
     """(mu, Var) of the per-symbol rANS cost ell(s) = -log2(f_s/M), where the
     cost uses the QUANTIZED table `freqs` but the averaging distribution is the
     TRUE emission PMF `pmf_vals` (aligned index-for-index with `freqs`)."""
+    prob_scale = 1 << prob_bits
     mu = m2 = 0.0
     for g, p in zip(freqs, pmf_vals):
-        ell = -math.log2(g / PROB_SCALE)
+        ell = -math.log2(g / prob_scale)
         mu += p * ell
         m2 += p * ell * ell
     return mu, m2 - mu * mu
 
 
+def rans_drift_bits(total_syms, prob_bits=PROB_BITS, rans_l=RANS_L):
+    """Deterministic upper bound on per-symbol rANS renormalization drift:
+    each step multiplies x by at most (M/f)*(1 + M/L), adding <= log2(1 + M/L)
+    bits per symbol.  In practice the flushed final states absorb ~1 byte
+    (mean), so actual rANS byte length sits below sum(ell)/8 + FLUSH."""
+    return total_syms * math.log2(1.0 + (1 << prob_bits) / float(rans_l))
+
+
+# ---- exact-tail convolution & sizing helpers -----------------------------
+
+def bernstein_delta(V, p=2.0 ** -35, ell_max=PROB_BITS):
+    """Bernstein-style upper-tail bound for a sum of bounded costs.  Returns
+    the byte-delta x/8 with x = 8*Delta_bits."""
+    tgt = -math.log(p)
+    b = tgt * (2.0 / 3.0) * ell_max
+    c = tgt * 2.0 * V
+    x = (b + math.sqrt(b * b + 4.0 * c)) / 2.0
+    return x / 8.0
+
+
+def clt_quantile(p):
+    """Inverse standard-normal upper-tail quantile Phi^{-1}(1 - p)."""
+    # Preserve the exact historical constant 6.86 for p = 2^-35 so legacy
+    # regression checks stay byte-identical.
+    if abs(p - 2.0 ** -35) < 1e-18:
+        return 6.86
+    lo, hi = 0.0, 20.0
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if 0.5 * math.erfc(mid * inv_sqrt2) > p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _blocks_moments(blocks, prob_bits):
+    mu = var = 0.0
+    for count, pmf, syms, freqs in blocks:
+        m1, v1 = cost_moments(freqs, [pmf.get(s, 0.0) for s in syms],
+                              prob_bits=prob_bits)
+        mu += count * m1
+        var += count * v1
+    return mu, var
+
+
+def _gil_pelaez_cache(blocks, prob_bits):
+    """Precompute the exact characteristic function of the convolved bit-cost
+    sum S = sum_k sum_{j=1}^{n_k} ell_k(S_{k,j}):
+        phi_S(t) = prod_k (sum_s p_k(s) exp(i * t * ell_k(s)))^{n_k}.
+    Uses the exact continuous symbol costs ell(s) = -log2(f_s / 2^prob_bits),
+    avoiding grid-rounding bias across thousands of symbols."""
+    prob_scale = 1 << prob_bits
+    mu, var = _blocks_moments(blocks, prob_bits)
+    sigma = math.sqrt(var)
+    # |phi(t)| ~ exp(-0.5 * var * t^2); at t = 12/sigma, |phi| < 1e-31.
+    tmax = min(2.0, 12.0 / sigma)
+    # Aliasing period 2*pi/dt must comfortably exceed the +/-12*sigma support.
+    npts = max(1024, int(math.ceil(tmax * 24.0 * sigma / (2.0 * math.pi))) * 2)
+    dt = tmax / npts
+    if _np is not None:
+        t = (_np.arange(npts, dtype=_np.float64) + 0.5) * dt
+        log_phi = _np.zeros(npts, dtype=_np.complex128)
+        for count, pmf, syms, freqs in blocks:
+            ells = _np.array([-math.log2(f / prob_scale) for f in freqs],
+                             dtype=_np.float64)
+            probs = _np.array([pmf.get(s, 0.0) for s in syms],
+                              dtype=_np.float64)
+            cf = (probs[:, None]
+                  * _np.exp(1j * ells[:, None] * t[None, :])).sum(axis=0)
+            log_phi += count * _np.log(cf)
+        phi = _np.exp(log_phi)
+        if abs(phi[-1]) >= 1e-12:
+            raise ValueError("characteristic function did not decay: %g" %
+                             abs(phi[-1]))
+        return t, dt, phi, mu, var
+    # Pure-Python fallback (no numpy dependency).
+    t = [(i + 0.5) * dt for i in range(npts)]
+    block_data = []
+    for count, pmf, syms, freqs in blocks:
+        pairs = [(-math.log2(f / prob_scale), pmf.get(s, 0.0))
+                 for s, f in zip(syms, freqs) if pmf.get(s, 0.0) > 0.0]
+        block_data.append((count, pairs))
+    phi = []
+    for tv in t:
+        lp = 0j
+        for count, pairs in block_data:
+            cf = 0j
+            for ell, p in pairs:
+                cf += p * cmath.exp(1j * ell * tv)
+            lp += count * cmath.log(cf)
+        phi.append(cmath.exp(lp))
+    if abs(phi[-1]) >= 1e-12:
+        raise ValueError("characteristic function did not decay: %g" %
+                         abs(phi[-1]))
+    return t, dt, phi, mu, var
+
+
+def _gil_pelaez_tail_from_cache(t, dt, phi, x_bits):
+    """Evaluate exact Pr[S > x_bits] via Gil-Pelaez inversion."""
+    if _np is not None:
+        integ = _np.imag(_np.exp(-1j * t * x_bits) * phi / t)
+        val = 0.5 + (1.0 / math.pi) * float(_np.sum(integ)) * dt
+    else:
+        acc = 0.0
+        for tv, pv in zip(t, phi):
+            acc += (cmath.exp(-1j * tv * x_bits) * pv / tv).imag
+        val = 0.5 + (1.0 / math.pi) * acc * dt
+    return max(0.0, min(1.0, val))
+
+
+def exact_tail_prob(blocks, x_bits, prob_bits=PROB_BITS):
+    """Exact upper-tail probability Pr[sum ell(S_t) > x_bits] computed by
+    Fourier-domain convolution (exact characteristic function + Gil-Pelaez
+    inversion)."""
+    t, dt, phi, _mu, _var = _gil_pelaez_cache(blocks, prob_bits)
+    return _gil_pelaez_tail_from_cache(t, dt, phi, x_bits)
+
+
+def exact_tail_quantile(blocks, target_p, prob_bits=PROB_BITS):
+    """Smallest x_bits such that Pr[sum ell(S_t) > x_bits] <= target_p,
+    computed by exact Fourier-domain convolution of the per-coefficient
+    code-length distributions.  Returns (q_bits, tail_at_q)."""
+    t, dt, phi, mu, var = _gil_pelaez_cache(blocks, prob_bits)
+    sigma = math.sqrt(var)
+    lo = mu
+    hi = mu + max(4.0, clt_quantile(target_p) + 2.0) * sigma
+    while _gil_pelaez_tail_from_cache(t, dt, phi, hi) > target_p:
+        hi += 4.0 * sigma
+    for _ in range(56):
+        mid = 0.5 * (lo + hi)
+        if _gil_pelaez_tail_from_cache(t, dt, phi, mid) > target_p:
+            lo = mid
+        else:
+            hi = mid
+    return hi, _gil_pelaez_tail_from_cache(t, dt, phi, hi)
+
+
+def saddlepoint_tail_prob(blocks, x_bits, prob_bits=PROB_BITS):
+    """Independent Lugannani-Rice saddlepoint approximation to
+    Pr[sum ell(S_t) > x_bits] (pure stdlib math, used as a cross-check)."""
+    prob_scale = 1 << prob_bits
+    block_data = []
+    for count, pmf, syms, freqs in blocks:
+        pairs = [(-math.log2(f / prob_scale), pmf.get(s, 0.0))
+                 for s, f in zip(syms, freqs) if pmf.get(s, 0.0) > 0.0]
+        block_data.append((count, pairs))
+
+    def cgf_and_derivs(lam):
+        K = Kp = Kpp = 0.0
+        for count, pairs in block_data:
+            mx = max(lam * ell for ell, _ in pairs)
+            z0 = z1 = z2 = 0.0
+            for ell, p in pairs:
+                w = p * math.exp(lam * ell - mx)
+                z0 += w
+                z1 += w * ell
+                z2 += w * ell * ell
+            m1 = z1 / z0
+            K += count * (mx + math.log(z0))
+            Kp += count * m1
+            Kpp += count * (z2 / z0 - m1 * m1)
+        return K, Kp, Kpp
+
+    lo, hi = 0.0, 2.0
+    while cgf_and_derivs(hi)[1] < x_bits and hi < 64.0:
+        hi *= 2.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if cgf_and_derivs(mid)[1] < x_bits:
+            lo = mid
+        else:
+            hi = mid
+    lam_s = 0.5 * (lo + hi)
+    K, _Kp, Kpp = cgf_and_derivs(lam_s)
+    disc = 2.0 * (lam_s * x_bits - K)
+    if disc <= 0.0 or lam_s <= 0.0 or Kpp <= 0.0:
+        return 0.5
+    w = math.sqrt(disc)
+    u = lam_s * math.sqrt(Kpp)
+    phi_w = math.exp(-0.5 * w * w) / math.sqrt(2.0 * math.pi)
+    Phi_tail = 0.5 * math.erfc(w / math.sqrt(2.0))
+    return max(0.0, min(1.0, Phi_tail + phi_w * (1.0 / u - 1.0 / w)))
+
+
+def model_for(P, b0, bs, prob_bits=PROB_BITS):
+    """Build (q0, qs, h) PMFs + quantized freqs for candidate widths."""
+    q0 = q0_pmf(P["r"], P["a1"], b0)
+    qs = qs_pmf(P["r"], P["asec"], bs)
+    h = hint_pmf(P["r"], P["ae"], P["ah"], P["Hh"])
+    l0, h0 = support(q0)
+    ls, hs = support(qs)
+    if (h0 - l0 + 1) > 256 or (hs - ls + 1) > 256:
+        return None
+    try:
+        q0syms, q0freq = quantize(q0, l0, h0, prob_bits=prob_bits)
+        qssyms, qsfreq = quantize(qs, ls, hs, prob_bits=prob_bits)
+        hsyms, hfreq = quantize(h, 0, P["Hh"] - 1, prob_bits=prob_bits)
+    except ValueError:
+        return None
+    return dict(q0=q0, qs=qs, h=h, q0syms=q0syms, q0freq=q0freq,
+                qssyms=qssyms, qsfreq=qsfreq, hsyms=hsyms, hfreq=hfreq)
+
+
+def size_model(P, b0, bs, m, prob_bits=PROB_BITS, overflow_exp=35.0,
+               tail_method="bernstein", with_rlen=True,
+               include_renorm_drift=False, compute_saddlepoint=True):
+    """Compute reserve R and compact signature size CRYPTO_BYTES for widths.
+
+    tail_method:
+      - 'bernstein': legacy max(CLT, Bernstein) bound at p = 2^-overflow_exp
+      - 'exact'    : exact tail quantile via Fourier-domain convolution of
+                     the per-coefficient code-length distributions
+    with_rlen:
+      - True : 2-byte LE rlen header before the rANS com region (legacy)
+      - False: self-delimiting rANS com region without a 2-byte rlen field
+    """
+    n, lenS, lenE, lam = P["n"], P["lenS"], P["lenE"], P["lam"]
+    n0, ns, nh = n * 1, n * lenS, n * lenE
+    blocks = [
+        (n0, m["q0"], m["q0syms"], m["q0freq"]),
+        (ns, m["qs"], m["qssyms"], m["qsfreq"]),
+        (nh, m["h"], m["hsyms"], m["hfreq"]),
+    ]
+    mu0, v0 = cost_moments(
+        m["q0freq"], [m["q0"].get(s, 0.0) for s in m["q0syms"]],
+        prob_bits=prob_bits)
+    mus, vs = cost_moments(
+        m["qsfreq"], [m["qs"].get(s, 0.0) for s in m["qssyms"]],
+        prob_bits=prob_bits)
+    muh, vh = cost_moments(
+        m["hfreq"], [m["h"].get(s, 0.0) for s in m["hsyms"]],
+        prob_bits=prob_bits)
+    mean_bits = n0 * mu0 + ns * mus + nh * muh
+    var_bits = n0 * v0 + ns * vs + nh * vh
+    mu_b = mean_bits / 8.0 + RANS_FLUSH_BYTES
+    sigma_b = math.sqrt(var_bits) / 8.0
+    target_p = 2.0 ** (-overflow_exp)
+    phi_inv = clt_quantile(target_p)
+    d_clt = phi_inv * sigma_b
+    d_bern = bernstein_delta(var_bits, p=target_p, ell_max=prob_bits)
+    drift_bits = rans_drift_bits(n0 + ns + nh, prob_bits=prob_bits)
+    rlen_bytes = 2 if with_rlen else 0
+    Rlow = (n * b0 + 7) // 8 + (lenS * n * bs + 7) // 8
+    cseed = lam // 4
+
+    if tail_method == "bernstein":
+        R = math.ceil(mu_b + max(d_clt, d_bern))
+        q_bits = mean_bits + max(d_clt, d_bern) * 8.0
+        tail_bits = max(d_clt, d_bern) * 8.0
+        tail_p = math.exp(-(tail_bits ** 2) /
+                          (2.0 * var_bits + (2.0 / 3.0) * prob_bits * tail_bits))
+        tail_p_saddle = None
+        R_with_drift = R
+    elif tail_method == "exact":
+        t, dt, phi, _mu, _var = _gil_pelaez_cache(blocks, prob_bits)
+        sigma = math.sqrt(var_bits)
+        lo = mean_bits
+        hi = mean_bits + max(4.0, phi_inv + 2.0) * sigma
+        while _gil_pelaez_tail_from_cache(t, dt, phi, hi) > target_p:
+            hi += 4.0 * sigma
+        for _ in range(56):
+            mid = 0.5 * (lo + hi)
+            if _gil_pelaez_tail_from_cache(t, dt, phi, mid) > target_p:
+                lo = mid
+            else:
+                hi = mid
+        q_bits = hi
+        R_ideal = math.ceil(q_bits / 8.0) + RANS_FLUSH_BYTES
+        R_with_drift = math.ceil((q_bits + drift_bits) / 8.0) + RANS_FLUSH_BYTES
+        R = R_with_drift if include_renorm_drift else R_ideal
+        cap_bits = (R - RANS_FLUSH_BYTES) * 8.0
+        tail_p = _gil_pelaez_tail_from_cache(t, dt, phi, cap_bits)
+        tail_p_saddle = (saddlepoint_tail_prob(blocks, cap_bits,
+                                               prob_bits=prob_bits)
+                         if compute_saddlepoint else None)
+    else:
+        raise ValueError("unknown tail_method %r" % (tail_method,))
+
+    sig = cseed + rlen_bytes + R + Rlow
+    sig_with_drift = cseed + rlen_bytes + R_with_drift + Rlow
+    exp_sig = cseed + rlen_bytes + mu_b + Rlow
+    ent_bits = (n0 * entropy(m["q0"])
+                + ns * entropy(m["qs"])
+                + nh * entropy(m["h"]))
+    ent_floor = cseed + ent_bits / 8.0 + Rlow
+    return dict(R=R, R_with_drift=R_with_drift, mu_b=mu_b, sigma_b=sigma_b,
+                d_clt=d_clt, d_bern=d_bern, q_bits=q_bits,
+                drift_bits=drift_bits, tail_p=tail_p,
+                tail_p_saddle=tail_p_saddle, rlen_bytes=rlen_bytes,
+                sig=sig, sig_with_drift=sig_with_drift, exp_sig=exp_sig,
+                ent_floor=ent_floor, Rlow=Rlow, cseed=cseed,
+                var_bits=var_bits, mean_bits=mean_bits)
+
+
+def sweep(P, prob_bits=PROB_BITS, overflow_exp=35.0,
+          tail_method="bernstein", with_rlen=True,
+          include_renorm_drift=False, tie_break="exp"):
+    """Return (best_b0, best_bs, best_sm) minimizing sig over (b0, bs).
+    tie_break='exp' breaks equal-sig ties by smaller expected signature size
+    (equivalently lower overflow probability and smaller table); 'first' keeps
+    the first visited (b0, bs) in ascending loop order."""
+    best = None
+    best_key = None
+    for b0 in range(0, 5):
+        for bs in range(0, 10):
+            m = model_for(P, b0, bs, prob_bits=prob_bits)
+            if m is None:
+                continue
+            sm = size_model(P, b0, bs, m, prob_bits=prob_bits,
+                            overflow_exp=overflow_exp,
+                            tail_method=tail_method,
+                            with_rlen=with_rlen,
+                            include_renorm_drift=include_renorm_drift,
+                            compute_saddlepoint=False)
+            key = (sm["sig"], sm["exp_sig"]) if tie_break == "exp" else (sm["sig"],)
+            if best is None or key < best_key:
+                best = (b0, bs, sm)
+                best_key = key
+    return best
+
+
+def parse_split_overrides(split_args):
+    """Parse ['128:1,5', '256:1,6'] into {'128': {'b0': 1, 'bs': 5}, ...}."""
+    out = {}
+    for item in (split_args or []):
+        if ":" not in item or "," not in item:
+            raise ValueError("invalid --split %r (expected MODE:b0,bs)" % item)
+        sec, pair = item.split(":", 1)
+        if sec not in SETS:
+            raise ValueError("unknown mode %r in --split %r" % (sec, item))
+        b0_s, bs_s = pair.split(",", 1)
+        out[sec] = dict(b0=int(b0_s), bs=int(bs_s))
+    return out
+
+
 # ---- pinned split widths (size-optimization sweep result) ----------------
-# Chosen by the (b0, bs) sweep in SigSize.py to MINIMIZE the realized sig size
-# (= challengeSeedBytes + 2 + R + raw-low-bits).  The heuristic
-# b ~ floor(log2 sigma) - 1 gives b0 = {2,1,1}, bs = {5,6,7}; the realized
-# optimum lands at b0 = 2 (all sets), bs = {6,7,7} -- recorded here and
-# re-derived/asserted by SigSize.py (the single source of truth is the sweep;
-# these are the cached result for the C macro emit and a sanity anchor).
+# Legacy 10-bit / 2^-35 Bernstein / +rlen sweep optimum (matches current C).
 PINNED_SPLIT = {
     "128": dict(b0=2, bs=6),
     "256": dict(b0=2, bs=7),
     "512": dict(b0=2, bs=7),
+}
+
+# Candidate b3 12-bit / 2^-10 exact-tail / no-rlen sweep optimum (tie-break
+# by smaller expected size / lower overflow rate; on 128, (1,5) ties at 1141B).
+B3_PINNED_SPLIT = {
+    "128": dict(b0=2, bs=5),
+    "256": dict(b0=1, bs=6),
+    "512": dict(b0=1, bs=7),
 }
 
 
