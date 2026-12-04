@@ -241,7 +241,43 @@ static void irs_bulk_fill(xof_ctx *ctx, uint8_t *buf, size_t L)
 _Static_assert(TWO_RSQ == 1361250L, "2 r^2 = 2*825^2 = 1361250");
 
 /* ===================================================================== *
- *  Exact integer inner products (raw signed coeffs, int64 accum)        *
+ *  Value ranges of the fused transition                                 *
+ * ===================================================================== *
+ *
+ * Every bound below follows from public parameters and from checks that
+ * run before reject_sample is reached:
+ *   - y is a SampleY output, y = +-(WIDE_K*x + lo) with the CDT index
+ *     x <= WIDE_RCDT_LEN and 0 <= lo < WIDE_K, so
+ *     |y| <= IRS_Y_MAX = WIDE_K*WIDE_RCDT_LEN + WIDE_K - 1  (9471);
+ *   - sk_tilde = StretchS([1, s, e']) and unpack_sk rejects any key with
+ *     |s| > BS_ENC or |e'| > BE_ENC.  Component 0 is ALPHA_1 times the
+ *     constant polynomial 1, so its l1 norm is ALPHA_1; the s components
+ *     have |coeff| <= ALPHA_S*BS_ENC and the e' components
+ *     |coeff| <= ALPHA_E*BE_ENC.  IRS_S_MAX bounds every coefficient and
+ *     IRS_S_L1_MAX the l1 norm of every component;
+ *   - each of the TAU transitions adds +-sk_tilde X^j to z, which moves
+ *     every coefficient by at most IRS_S_MAX, so at every step
+ *     |z| <= IRS_Z_MAX = IRS_Y_MAX + TAU*IRS_S_MAX.
+ * The per-component partial sum of <z, sk_tilde X^j> is bounded by
+ * IRS_Z_MAX * IRS_S_L1_MAX (every subset of its terms is too), which the
+ * assertion below keeps under 2^31: one component accumulates exactly in
+ * int32 and only the cross-component sum needs int64.  The SIMD forks also
+ * rely on IRS_Z_MAX < 2^15 and IRS_S_MAX < 2^15 to carry z and sk_tilde in
+ * int16 lanes.
+ */
+#define IRS_MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define IRS_Y_MAX (WIDE_K * WIDE_RCDT_LEN + WIDE_K - 1)
+#define IRS_S_MAX_SE IRS_MAX2((ALPHA_S * BS_ENC), (ALPHA_E * BE_ENC))
+#define IRS_S_MAX IRS_MAX2(ALPHA_1, IRS_S_MAX_SE)
+#define IRS_S_L1_MAX IRS_MAX2(ALPHA_1, (N * IRS_S_MAX_SE))
+#define IRS_Z_MAX (IRS_Y_MAX + TAU * IRS_S_MAX)
+_Static_assert(1LL * IRS_Z_MAX * IRS_S_L1_MAX <= 2147483647LL,
+               "per-component IRS inner product fits int32");
+_Static_assert(IRS_Z_MAX <= 32767 && IRS_S_MAX <= 32767,
+               "IRS z and sk_tilde fit int16");
+
+/* ===================================================================== *
+ *  Exact integer inner products (raw signed coeffs)                     *
  * ===================================================================== */
 
 /*
@@ -263,51 +299,41 @@ static int64_t sk_tilde_norm2(const poly sk_tilde[KVEC])
 }
 
 /*
- * t = <y, v> = sum over KVEC polys, n coeffs each.  |y| <= ~5000 (wide
- * Gaussian ~11 sigma of r=825), |v| <= ||sk_tilde||_inf <= ~26 per coeff,
- * so |t| <= KVEC*N*5000*26 ~ 2^28; int64 is safe (the V-tail term -m^2 V
- * with m<=28 dominates the boundary magnitude, still well within int64).
+ * t = <z, sk_tilde . X^j>, computed by index arithmetic without forming
+ * the rotation.  In R = Z[X]/(X^n+1) the k-th coefficient of
+ * sk_tilde . X^j is sk_tilde[k-j] for k >= j and -sk_tilde[n+k-j] for
+ * k < j.  Each component sum fits int32 (see the value ranges above); the
+ * components are summed in int64.  j is public (a challenge index), so the
+ * loop bounds leak nothing.
  */
-static int64_t inner_y_v(const poly y[KVEC], const poly v[KVEC])
+static int64_t inner_z_rot(const poly z[KVEC], const poly s[KVEC],
+                           unsigned int j)
 {
     int64_t acc = 0;
     unsigned i, k;
-    for (i = 0; i < KVEC; ++i)
-        for (k = 0; k < N; ++k)
-            acc += (int64_t)y[i].coeffs[k] * (int64_t)v[i].coeffs[k];
+    for (i = 0; i < KVEC; ++i) {
+        int32_t wrap = 0, body = 0;
+        for (k = 0; k < j; ++k)
+            wrap += z[i].coeffs[k] * s[i].coeffs[N + k - j];
+        for (k = j; k < N; ++k)
+            body += z[i].coeffs[k] * s[i].coeffs[k - j];
+        acc += (int64_t)body - (int64_t)wrap;
+    }
     return acc;
 }
 
-/*
- * v <- sk_tilde . X^j  in R = Z[X]/(X^n+1): a negacyclic right-rotation by
- * j, negating the part that wraps past degree n.  Per-component over all
- * KVEC polys: v[i].coeffs[k] = (k >= j) ?  sk_tilde[i].coeffs[k-j] :
- * -sk_tilde[i].coeffs[n + k - j]. (j is PUBLIC -- it is a challenge index
- * -- so the index arithmetic is fine; the from-scratch rotation is the KAT
- * reference, S10.)
- */
-static void poly_shift_negacyclic(poly v[KVEC], const poly src[KVEC],
-                                  unsigned int j)
+/* z <- z - e * (sk_tilde . X^j) for e in {-1,+1}, by the same index
+ * arithmetic as inner_z_rot. */
+static void axpy_rot(poly z[KVEC], const poly s[KVEC], unsigned int j,
+                     int32_t e)
 {
     unsigned i, k;
     for (i = 0; i < KVEC; ++i) {
         for (k = 0; k < j; ++k)
-            v[i].coeffs[k] = -src[i].coeffs[N + k - j];
+            z[i].coeffs[k] += e * s[i].coeffs[N + k - j];
         for (k = j; k < N; ++k)
-            v[i].coeffs[k] = src[i].coeffs[k - j];
+            z[i].coeffs[k] -= e * s[i].coeffs[k - j];
     }
-}
-
-/* z[i] -= flag * v[i]  for every coeff, flag in {-1,+1}, branchless.
- * Interval hit (flag=+1) applies y-v, matching pv(y) = Prob(return y-v).
- */
-static void poly_axpy_flag(poly z[KVEC], const poly v[KVEC], int64_t flag)
-{
-    unsigned i, k;
-    int32_t f = (int32_t)flag; /* -1 or +1 */
-    for (i = 0; i < KVEC; ++i)
-        for (k = 0; k < N; ++k)
-            z[i].coeffs[k] -= f * v[i].coeffs[k];
 }
 
 /* ===================================================================== *
@@ -337,41 +363,32 @@ static __int128 sampler_u_to_u_q44(sampler_u_res ell)
  * ===================================================================== */
 
 /*
- * R_transition: draw ell from SamplerU(ctx) (already drawn and passed in
- * by the caller so the x2 batch can be wired -- see reject_sample), form
- * u, sign-normalize v so t = <y,v> > 0, run the 15 boundary-pair interval
- * tests, and apply z <- z - flag*v.  `v` is the shift sk_tilde.X^j; it is
- * mutated (sign-normalized) in place.  z is mutated.
+ * R_decide: given t = <z, v> for the unnormalized shift v = sk_tilde.X^j,
+ * V = ||v||^2 and the SamplerU draw ell, return the signed step e in
+ * {-1,+1} such that the transition is z <- z - e*v.
+ *
+ * Algorithm alg:Ryv first sign-normalizes v to sigma*v with sigma = -1 iff
+ * t <= 0 (so that <z, sigma*v> > 0), then picks flag in {-1,+1} from the
+ * 15 boundary-pair interval tests and applies z <- z - flag*(sigma*v).
+ * Folding sigma into the returned step, e = flag*sigma, gives the same z
+ * without ever negating v.
  *
  * Branchless throughout: the t<=0 flip and the flag selection use
  * two's-complement masks; the loop runs all 15 pairs with no early exit.
  */
-static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
-                         sampler_u_res ell)
+static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
 {
     __int128 u = sampler_u_to_u_q44(ell);
-    int64_t t = inner_y_v(z, v);
     int64_t flagmask; /* sign-normalize: flip iff t <= 0 (spec uses <=) */
     int64_t flag64;
     unsigned i;
 
     /*
      * Sign-normalize so t > 0.  The spec condition is t <= 0 (inclusive at
-     * 0).  flipmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
+     * 0).  flagmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
      * (for in-range t); it MUST flip at t == 0 to match the spec's <=.
-     * Negate per-coeff via two's complement (x ^ mask) - mask, and t
-     * likewise.
      */
-    flagmask = (t - 1) >> 63; /* -1 iff t <= 0, else 0 */
-    {
-        int32_t m32 = (int32_t)flagmask; /* 0 or -1 */
-        unsigned k, ii;
-        for (ii = 0; ii < KVEC; ++ii)
-            for (k = 0; k < N; ++k) {
-                int32_t c = v[ii].coeffs[k];
-                v[ii].coeffs[k] = (c ^ m32) - m32; /* c, or -c iff mask */
-            }
-    }
+    flagmask = (t - 1) >> 63;      /* -1 iff t <= 0, else 0 */
     t = (t ^ flagmask) - flagmask; /* |t| (now t > 0) */
 
     /*
@@ -401,7 +418,8 @@ static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
         flag64 = (flag64 & ~cond) | ((int64_t)1 & cond);
     }
 
-    poly_axpy_flag(z, v, flag64);
+    /* e = flag * sigma with sigma = 1 + 2*flagmask in {+1,-1}. */
+    return (int32_t)(flag64 * (1 + 2 * flagmask));
 }
 
 /* ===================================================================== *
@@ -411,7 +429,6 @@ static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
 void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
                    const poly *c, const poly sk_tilde[KVEC])
 {
-    poly v[KVEC];
     int64_t V;
     unsigned j;
     /* ONE bulk PRNG buffer for the whole IRS (tau*18 bytes, deterministic
@@ -441,20 +458,20 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
      * branch (irs.h leakage note).  Each matching j consumes the NEXT
      * 18-byte slice of buf (10 exponent + 8 mantissa) in ascending-j
      * order, decodes it to ell via sampler_u_decode (no XOF, pure
-     * CLZ/mantissa/ApproxLog), and applies one R transition.  Exactly tau
-     * slices are consumed (rejection-free), so the cursor ends at tau*18
-     * == IRS_BULK_BYTES.
+     * CLZ/mantissa/ApproxLog), and applies one R transition as two passes
+     * over z: the inner product with sk_tilde . X^j and the update.
+     * Exactly tau slices are consumed (rejection-free), so the cursor ends
+     * at tau*18 == IRS_BULK_BYTES.
      */
     for (j = 0; j < N; ++j) {
         if (c->coeffs[j] == 1) {
             sampler_u_res ell =
                 sampler_u_decode(buf + cur, buf + cur + 10);
+            int64_t t = inner_z_rot(z, sk_tilde, j);
             cur += IRS_BLOCK_BYTES;
-            poly_shift_negacyclic(v, sk_tilde, j); /* v = sk_tilde . X^j */
-            R_transition(z, v, V, ell);
+            axpy_rot(z, sk_tilde, j, R_decide(t, V, ell));
         }
     }
-    shuttle_zeroize(v, sizeof(v));
     shuttle_zeroize(buf, sizeof(buf));
     shuttle_zeroize(ctx, sizeof(*ctx));
 }
