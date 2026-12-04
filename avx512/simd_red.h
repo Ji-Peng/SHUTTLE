@@ -53,6 +53,17 @@ static inline __m512i simd_barrett_mod_u(__m512i au, uint32_t d,
     __m512i pe = _mm512_mul_epu32(au, vrec); /* even lanes */
     __m512i ao = _mm512_srli_epi64(au, 32);
     __m512i po = _mm512_mul_epu32(ao, vrec); /* odd lanes  */
+    /* REC needs 33 bits when d < 2^14 (SHUTTLE-128: floor(2^46/15361) >
+     * 2^32), but _mm512_mul_epu32 reads only the low 32 bits of vrec, so
+     * the high part is added separately.  au <= 2^31 and REC < 2^33 keep
+     * au*REC below 2^64.  REC is a compile-time constant after inlining. */
+    if ((REC >> 32) != 0) {
+        const __m512i vrh = _mm512_set1_epi64((long long)(REC >> 32));
+        pe = _mm512_add_epi64(
+            pe, _mm512_slli_epi64(_mm512_mul_epu32(au, vrh), 32));
+        po = _mm512_add_epi64(
+            po, _mm512_slli_epi64(_mm512_mul_epu32(ao, vrh), 32));
+    }
     pe = _mm512_srli_epi64(pe, SIMD_BARRETT_SH);
     po = _mm512_srli_epi64(po, SIMD_BARRETT_SH);
     /* even quotients in lanes {0,2,...}; merge odd quotients (shifted up
