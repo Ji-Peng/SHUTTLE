@@ -21,11 +21,11 @@
 #include "params.h"
 #include "reduce.h"
 
-/* AVX2 fork: only poly_sqnorm is vectorized (the squared-norm gate that
- * dominates Sign normcheck + Verify z-reconstruction).  Every other helper
- * is identical to ref/poly.c.  The SIMD path is a lane-wise bit-exact
- * mirror of the scalar centering + square + int64 accumulate, so the avx2
- * KAT stays byte-exact to ref. */
+/* AVX2 fork: poly_sqnorm (the squared-norm gate of Sign normcheck and
+ * Verify z-reconstruction) and poly16_add (the NTT-domain accumulation of
+ * mat_mul) are vectorized.  Every other helper is identical to ref/poly.c.
+ * Both SIMD paths are lane-wise bit-exact mirrors of the scalar code, so
+ * the avx2 KAT stays byte-exact to ref. */
 #if defined(USE_AVX2_NTT) || defined(USE_AVX512_NTT)
 #    define SHUTTLE_POLY_SIMD 1
 #    include "simd_red.h"
@@ -101,8 +101,25 @@ void poly_sub(poly *c, const poly *a, const poly *b)
 void poly16_add(poly16 *c, const poly16 *a, const poly16 *b)
 {
     unsigned i;
+#ifdef SHUTTLE_POLY_SIMD
+    /* 16 coeffs / iteration, bit-exact to addm16: with c = q - b in
+     * [1, q], a + b mod q = a - c + (q if a < c). a - c is taken mod 2^16
+     * and lands in [0, q) after the masked add; a >= c iff
+     * max_u16(a, c) == a. Branch-free. */
+    const __m256i vq = _mm256_set1_epi16((short)Q);
+    for (i = 0; i < N; i += 16) {
+        __m256i va = _mm256_loadu_si256((const __m256i *)&a->coeffs[i]);
+        __m256i vb = _mm256_loadu_si256((const __m256i *)&b->coeffs[i]);
+        __m256i vc = _mm256_sub_epi16(vq, vb);
+        __m256i ge = _mm256_cmpeq_epi16(_mm256_max_epu16(va, vc), va);
+        __m256i d = _mm256_sub_epi16(va, vc);
+        d = _mm256_add_epi16(d, _mm256_andnot_si256(ge, vq));
+        _mm256_storeu_si256((__m256i *)&c->coeffs[i], d);
+    }
+#else
     for (i = 0; i < N; ++i)
         c->coeffs[i] = addm16(a->coeffs[i], b->coeffs[i]);
+#endif
 }
 
 /*************************************************

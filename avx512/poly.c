@@ -21,11 +21,11 @@
 #include "params.h"
 #include "reduce.h"
 
-/* AVX-512 fork: only poly_sqnorm is vectorized (the squared-norm gate that
- * dominates Sign normcheck + Verify z-reconstruction).  Every other helper
- * is identical to ref/poly.c.  The SIMD path is a lane-wise bit-exact
- * mirror of the scalar centering + square + int64 accumulate, so the
- * avx512 KAT stays byte-exact to ref. */
+/* AVX-512 fork: poly_sqnorm (the squared-norm gate of Sign normcheck and
+ * Verify z-reconstruction) and poly16_add (the NTT-domain accumulation of
+ * mat_mul) are vectorized.  Every other helper is identical to ref/poly.c.
+ * Both SIMD paths are lane-wise bit-exact mirrors of the scalar code, so
+ * the avx512 KAT stays byte-exact to ref. */
 #if defined(USE_AVX2_NTT) || defined(USE_AVX512_NTT)
 #    define SHUTTLE_POLY_SIMD 1
 #    include "simd_red.h"
@@ -101,8 +101,24 @@ void poly_sub(poly *c, const poly *a, const poly *b)
 void poly16_add(poly16 *c, const poly16 *a, const poly16 *b)
 {
     unsigned i;
+#ifdef SHUTTLE_POLY_SIMD
+    /* 32 coeffs / iteration, bit-exact to addm16: with c = q - b in
+     * [1, q], a + b mod q = a - c + (q if a < c). a - c is taken mod 2^16
+     * and lands in [0, q) after the masked add. Branch-free. */
+    const __m512i vq = _mm512_set1_epi16((short)Q);
+    for (i = 0; i < N; i += 32) {
+        __m512i va = _mm512_loadu_si512((const void *)&a->coeffs[i]);
+        __m512i vb = _mm512_loadu_si512((const void *)&b->coeffs[i]);
+        __m512i vc = _mm512_sub_epi16(vq, vb);
+        __mmask32 lt = _mm512_cmplt_epu16_mask(va, vc);
+        __m512i d = _mm512_sub_epi16(va, vc);
+        d = _mm512_mask_add_epi16(d, lt, d, vq);
+        _mm512_storeu_si512((void *)&c->coeffs[i], d);
+    }
+#else
     for (i = 0; i < N; ++i)
         c->coeffs[i] = addm16(a->coeffs[i], b->coeffs[i]);
+#endif
 }
 
 /*************************************************
