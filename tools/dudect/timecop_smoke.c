@@ -3,9 +3,8 @@
  * smoke. Backend-agnostic; built against each backend's signing sources via
  * -I../ref/test (run_sign_smoke.sh). The GATE is the variable-latency property
  * ONLY: FAIL iff the patched Memcheck reports "Variable-latency instruction
- * operand ...". Secret-dependent CONTROL FLOW is out of scope here (owned by
- * ct_scan + dudect-sign); its intentional constant-time cmov/select idioms
- * (Memcheck:Cond) are suppressed via tools/timecop/shuttle-ct.supp.
+ * operand ...". The same harness drives tools/ct_taint.py under stock
+ * Memcheck, which gates secret-dependent branches and memory addresses.
  *
  * Taint scope (SHUTTLE skEncode re-key): the secret region of the packed sk is
  *   seedA(SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b body, PUBLIC/declassified)

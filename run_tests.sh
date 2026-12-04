@@ -44,7 +44,7 @@ if [ "${SKIP_PYREF:-0}" = 1 ]; then
 else
     run python3 tools/pyref/run_pyref.py --sign
 fi
-run ./ct_scan_matrix.sh              # MANDATORY static CT scan (HARD gate)
+run ./ct_scan_matrix.sh              # MANDATORY CT gate: static scan + taint (HARD gate)
 run ./security_audit_matrix.sh       # fault injection + parser-negative (+ trace-KAT)
 run ./integration_audit_matrix.sh    # cross-backend diff-fuzz + perf-checklist
 
