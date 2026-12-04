@@ -47,6 +47,7 @@
 #include <string.h>
 
 #include "approx_exp.h" /* approx_exp_accept_q64_x4, approx_exp_accept_q64 */
+#include "ct.h"         /* ct_select_i32 (value-barrier select) */
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* */
 #include "test/prof.h" /* PT_G_SHAKE/BASESAMP/APPROXEXP/FINAL -- ((void)0) unless PROF_TIME */
 
@@ -967,8 +968,14 @@ static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
             uint32_t fold = (uint32_t)(foldp[j >> 3] >> (j & 7)) & 1u;
             uint32_t keep = (uint32_t)accept[j] &
                             (1u ^ ((uint32_t)z0[j] & fold));
+            /* sgn is the secret sign of the output coefficient: both
+             * candidates are loaded and combined under a barrier mask,
+             * so neither a branch nor the load address depends on it.
+             * Only the accept bit steers the store, and the accepted
+             * values are independent of the rejection pattern. */
+            int32_t v = ct_select_i32(sgn, negcand[j], cand[j]); /* ct: no branch */
             if (keep && *coefcnt < count)
-                dst[(*coefcnt)++] = sgn ? negcand[j] : cand[j];
+                dst[(*coefcnt)++] = v;
         }
     }
 #else

@@ -81,7 +81,7 @@ poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c symmetric.c fips202.
 
 # Every scheme/config header (copy the whole set -- small, and guarantees the
 # #include closure is complete under either XOF mode).
-SCHEME_H="api.h config.h namespace.h params.h poly.h poly_ntt.h polyvec.h \
+SCHEME_H="api.h config.h ct.h namespace.h params.h poly.h poly_ntt.h polyvec.h \
 reduce.h rounding.h packing.h rans.h sampler.h sampler_u.h sign.h irs.h \
 approx_exp.h approx_log.h symmetric.h xof.h fips202.h"
 
