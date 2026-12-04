@@ -51,6 +51,20 @@ void xof256_init(xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
     shake256_absorb_once(ctx, seed, seed_len);
 }
 
+void xof256_init_parts(xof_ctx *ctx, const uint8_t *const parts[],
+                       const size_t lens[], size_t nparts)
+{
+    size_t i;
+
+    shake256_init(ctx);
+    for (i = 0; i < nparts; i++) {
+        if (lens[i] > 0) {
+            shake256_absorb(ctx, parts[i], lens[i]);
+        }
+    }
+    shake256_finalize(ctx);
+}
+
 void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len)
 {
     PROF_SQ(out_len); /* randomness accounting (PROF_RAND only) */
@@ -65,6 +79,12 @@ void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len)
 void xof256_init(xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
 {
     sm3xof_init(ctx, seed, seed_len);
+}
+
+void xof256_init_parts(xof_ctx *ctx, const uint8_t *const parts[],
+                       const size_t lens[], size_t nparts)
+{
+    sm3xof_init_parts(ctx, parts, lens, nparts);
 }
 
 void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len)

@@ -84,10 +84,12 @@ typedef sm3xof_ctx xof_ctx;
 extern "C" {
 #endif
 
-/* ---- the four scalar primitives (bodies in symmetric.h) ---- */
+/* ---- the scalar primitives (bodies in symmetric.c) ---- */
 void xof128_init(xof_ctx *ctx, const uint8_t *seed, size_t seed_len);
 void xof128_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len);
 void xof256_init(xof_ctx *ctx, const uint8_t *seed, size_t seed_len);
+void xof256_init_parts(xof_ctx *ctx, const uint8_t *const parts[],
+                       const size_t lens[], size_t nparts);
 void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len);
 
 #ifdef __cplusplus

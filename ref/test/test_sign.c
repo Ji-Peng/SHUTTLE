@@ -241,16 +241,27 @@ int main(void)
             if (pk2[SEEDBYTES + 5] == saved)
                 pk2[SEEDBYTES + 5] ^= 0x02;
             v = crypto_sign_verify(sig, siglen, msg, sizeof msg, pk2);
-            /* A tampered pk must be REJECTED; the reject may surface
-             * either as -1 (commitment/hash mismatch) or as -2 (pkDecode:
-             * the flipped byte pushes a packed b coefficient out of
-             * range). Both are correct rejections -- which one fires
-             * depends on the key's concrete coefficient values, so accept
-             * either. */
-            if (v != -1 && v != -2) {
+            /* A tampered pk must be REJECTED with -1 (whether pkDecode
+             * rejects an out-of-range b coefficient or the commitment
+             * check fails). */
+            if (v != -1) {
                 printf(
                     "[e] FAIL: tampered-pk verify returned %d "
-                    "(expected -1 or -2)\n",
+                    "(expected -1)\n",
+                    v);
+                fails++;
+            }
+            /* Explicitly force unpack_pk failure (all-0xFF b body -> every
+             * b1 == 2^d_b - 1 >= ceil(q / alpha_b)) and verify it returns
+             * -1 (reject). */
+            memcpy(pk2, pk, CRYPTO_PUBLICKEYBYTES);
+            memset(pk2 + SEEDBYTES, 0xFF,
+                   CRYPTO_PUBLICKEYBYTES - SEEDBYTES);
+            v = crypto_sign_verify(sig, siglen, msg, sizeof msg, pk2);
+            if (v != -1) {
+                printf(
+                    "[e] FAIL: malformed-pk (unpack_pk fail) verify "
+                    "returned %d (expected -1)\n",
                     v);
                 fails++;
             }

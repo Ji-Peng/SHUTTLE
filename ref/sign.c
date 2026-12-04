@@ -424,12 +424,6 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
  *  Sign  (crypto_sign_signature) -- alg:sign-internal                   *
  * ===================================================================== */
 
-/* HashMsg staging cap.  The NGCC KAT signs <= 128-byte messages; the
- * reference build stages tag||tr||M for one-shot XOF absorb (the unified
- * XOF init absorbs one contiguous buffer).  Longer messages would need a
- * streaming absorb (out of scope for the NGCC harness). */
-#define MU_STAGE_CAP 8192
-
 static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                          size_t mlen, const uint8_t *sk,
                          const uint8_t rnd[RNDBYTES])
@@ -514,19 +508,20 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     }
     PROF_CTX(PC_SETUP);
 
-    /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06). */
+    /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06), streamed directly
+     * without copying M onto the stack. */
     {
-        uint8_t mustage[1 + CHALLENGESEEDBYTES + MU_STAGE_CAP];
+        uint8_t ds = DS_HASH_MSG;
+        const uint8_t *parts[3];
+        size_t lens[3];
         xof_ctx hctx;
-        if (mlen > MU_STAGE_CAP) {
-            ret = -4;
-            goto cleanup;
-        }
-        mustage[0] = DS_HASH_MSG;
-        memcpy(mustage + 1, tr, CHALLENGESEEDBYTES);
-        if (mlen > 0)
-            memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
-        xof256_init(&hctx, mustage, 1 + CHALLENGESEEDBYTES + mlen);
+        parts[0] = &ds;
+        lens[0] = 1;
+        parts[1] = tr;
+        lens[1] = CHALLENGESEEDBYTES;
+        parts[2] = m;
+        lens[2] = mlen;
+        xof256_init_parts(&hctx, parts, lens, 3);
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
 
@@ -789,16 +784,16 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     if (siglen != expected_siglen)
         return -2; /* length mismatch: usage error, not invalid-sig */
 
-    /* Step 1: (seedA, b) = pkDecode(pk); Step 3: sigDecode(sig). */
+    /* Step 1: (seedA, b) = pkDecode(pk); Step 3: sigDecode(sig).
+     * Any decode rejection (malformed pk or non-canonical sig) returns -1
+     * (reject).  Both decode stages are timed together under PT_VF_UNPACK.
+     */
     PROF_CTX(PC_OTHER);
     {
         int rc;
         PROF_START(t_up);
         rc = unpack_pk(seedA, b, pk);
         if (rc == 0) {
-            /* sigDecode: any canonical-decode rejection -> -1 (invalid
-             * signature, not a usage error).  Decoded here (after the pk
-             * unpack) so PT_VF_UNPACK covers both decode stages. */
 #if defined(SIG_RAW)
             rc = (unpack_sig_raw(seedC, z1, hint, sig) != 0) ? -1 : 0;
 #else
@@ -809,7 +804,7 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
                 return -1; /* sigDecode rejection */
         } else {
             PROF_STOP(PT_VF_UNPACK, t_up);
-            return -2; /* pkDecode failure: usage error */
+            return -1; /* pkDecode rejection */
         }
     }
 
@@ -824,17 +819,17 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
         xof256_init(&hctx, pkhash_in, 1 + CRYPTO_PUBLICKEYBYTES);
         xof256_squeeze(&hctx, tr, CHALLENGESEEDBYTES);
         {
-            uint8_t mustage[1 + CHALLENGESEEDBYTES + MU_STAGE_CAP];
+            uint8_t ds = DS_HASH_MSG;
+            const uint8_t *parts[3];
+            size_t lens[3];
             xof_ctx hctx2;
-            if (mlen > MU_STAGE_CAP) {
-                PROF_STOP(PT_VF_SETUP, t_su);
-                return -4;
-            }
-            mustage[0] = DS_HASH_MSG;
-            memcpy(mustage + 1, tr, CHALLENGESEEDBYTES);
-            if (mlen > 0)
-                memcpy(mustage + 1 + CHALLENGESEEDBYTES, m, mlen);
-            xof256_init(&hctx2, mustage, 1 + CHALLENGESEEDBYTES + mlen);
+            parts[0] = &ds;
+            lens[0] = 1;
+            parts[1] = tr;
+            lens[1] = CHALLENGESEEDBYTES;
+            parts[2] = m;
+            lens[2] = mlen;
+            xof256_init_parts(&hctx2, parts, lens, 3);
             xof256_squeeze(&hctx2, mu, CHALLENGESEEDBYTES);
         }
         PROF_STOP(PT_VF_SETUP, t_su);

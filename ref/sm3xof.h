@@ -4,8 +4,9 @@
  * Implements the deterministic SM3 Hash_DRBG construction used as
  * SHUTTLE's internal extendable-output function in the default NGCC
  * symmetric mode:
- *   - sm3xof_init    : instantiate (V, C, ctr) from an arbitrary-length
- * seed via Hash_df with SM3 (no nonce or personalization).
+ *   - sm3xof_init / sm3xof_init_parts : instantiate (V, C, ctr) from an
+ *     arbitrary-length seed (single buffer or segmented stream) via
+ *     Hash_df with SM3 (no nonce or personalization).
  *   - sm3xof_squeeze : generate out_len whole bytes from V, V+1, ... with
  * SM3 and advance V <- (V + H + C + ctr) mod 2^440, ctr++.
  *
@@ -35,6 +36,8 @@ typedef struct {
 } sm3xof_ctx;
 
 void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len);
+void sm3xof_init_parts(sm3xof_ctx *ctx, const uint8_t *const parts[],
+                       const size_t lens[], size_t nparts);
 void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len);
 
 #ifdef __cplusplus

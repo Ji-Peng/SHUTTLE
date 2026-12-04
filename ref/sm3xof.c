@@ -127,7 +127,7 @@ static void sm3_update(sm3_state *st, const uint8_t *in, size_t len)
     size_t pos = (size_t)(st->nbytes & 63u);
     st->nbytes += (uint64_t)len;
 
-    if (pos > 0 && pos + len >= 64u) {
+    if (pos > 0 && len >= 64u - pos) {
         size_t take = 64u - pos;
         memcpy(st->buf + pos, in, take);
         sm3_compress(st->dgst, st->buf, 1u);
@@ -208,22 +208,27 @@ static void sm3xof_plus_bn(uint8_t *bn1, const uint8_t *bn2,
 }
 
 /* Hash_df deriving SM3XOF_SEEDLEN (55) bytes = first 55 bytes of two SM3
- * blocks over (counter || u32_be(440) || in) for counter = 1, 2. */
-static void sm3xof_df(uint8_t out[SM3XOF_SEEDLEN], const uint8_t *in,
-                      size_t in_len)
+ * blocks over (counter || u32_be(440) || parts[0] || ... || parts[n-1])
+ * for counter = 1, 2. */
+static void sm3xof_df_parts(uint8_t out[SM3XOF_SEEDLEN],
+                            const uint8_t *const parts[],
+                            const size_t lens[], size_t nparts)
 {
     uint8_t temp[2 * SM3XOF_OUTLEN];
     uint8_t hdr[5];
     sm3_state st;
     unsigned int ctr;
+    size_t i;
 
     sm3_store_be32(hdr + 1, (uint32_t)(8u * SM3XOF_SEEDLEN));
     for (ctr = 1u; ctr <= 2u; ctr++) {
         hdr[0] = (uint8_t)ctr;
         sm3_init(&st);
         sm3_update(&st, hdr, sizeof(hdr));
-        if (in_len > 0) {
-            sm3_update(&st, in, in_len);
+        for (i = 0; i < nparts; i++) {
+            if (lens[i] > 0) {
+                sm3_update(&st, parts[i], lens[i]);
+            }
         }
         sm3_final(&st, temp + (size_t)(ctr - 1u) * SM3XOF_OUTLEN);
     }
@@ -232,19 +237,34 @@ static void sm3xof_df(uint8_t out[SM3XOF_SEEDLEN], const uint8_t *in,
     shuttle_zeroize(&st, sizeof(st));
 }
 
-void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
+void sm3xof_init_parts(sm3xof_ctx *ctx, const uint8_t *const parts[],
+                       const size_t lens[], size_t nparts)
 {
     uint8_t padded_v[1 + SM3XOF_SEEDLEN];
+    const uint8_t *c_parts[1];
+    size_t c_lens[1];
 
     memset(ctx, 0, sizeof(*ctx));
-    sm3xof_df(ctx->V, seed, seed_len);
+    sm3xof_df_parts(ctx->V, parts, lens, nparts);
 
     padded_v[0] = 0x00u;
     memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
-    sm3xof_df(ctx->C, padded_v, sizeof(padded_v));
+    c_parts[0] = padded_v;
+    c_lens[0] = sizeof(padded_v);
+    sm3xof_df_parts(ctx->C, c_parts, c_lens, 1u);
     shuttle_zeroize(padded_v, sizeof(padded_v));
 
     ctx->ctr[SM3XOF_SEEDLEN - 1] = 0x01u;
+}
+
+void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
+{
+    const uint8_t *parts[1];
+    size_t lens[1];
+
+    parts[0] = seed;
+    lens[0] = seed_len;
+    sm3xof_init_parts(ctx, parts, lens, 1u);
 }
 
 void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)

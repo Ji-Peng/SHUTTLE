@@ -173,7 +173,7 @@ int sig_verify(unsigned char *pk, unsigned long long pk_len_bytes,
     rc = crypto_sign_verify(sn, (size_t)sn_len_bytes, m,
                             (size_t)m_len_bytes, pk);
     /* Contract: 0 valid, -1 invalid, -2..-99 other error.
-     * crypto_sign_verify already returns exactly 0 / -1 / -2 / -4, so
+     * crypto_sign_verify already returns exactly 0 / -1 / -2, so
      * forward verbatim. */
     return rc;
 }
