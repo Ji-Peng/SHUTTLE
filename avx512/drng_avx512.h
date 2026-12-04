@@ -28,6 +28,7 @@ typedef struct {
     uint8_t V[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
     uint8_t C[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
     uint8_t ctr[SM3XOF_WAY_AVX512][SM3XOF_SEEDLEN];
+    uint8_t state;
 } sm3xof_ctx_avx512;
 
 void sm3xof_avx512_init(sm3xof_ctx_avx512 *ctx,

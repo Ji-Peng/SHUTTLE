@@ -634,6 +634,7 @@ static void sm3xof_copy_lane(xof_ctx *dst, const xof_ctx_avx512 *src,
     memcpy(dst->V, src->V[lane], SM3XOF_SEEDLEN);
     memcpy(dst->C, src->C[lane], SM3XOF_SEEDLEN);
     memcpy(dst->ctr, src->ctr[lane], SM3XOF_SEEDLEN);
+    dst->state = src->state;
 }
 #    endif
 

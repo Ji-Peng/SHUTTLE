@@ -180,33 +180,6 @@ static void sm3_oneshot(uint8_t out[SM3XOF_OUTLEN], const uint8_t *in,
     shuttle_zeroize(&st, sizeof(st));
 }
 
-/* Constant-time big-endian increment modulo 2^(8*len). */
-static void sm3xof_inc_bn(uint8_t *bn, size_t len)
-{
-    /* The carry runs over every byte: an early exit would make the run
-     * time depend on the secret counter value. */
-    unsigned int carry = 1u;
-    for (; len != 0; len--) {
-        unsigned int sum = (unsigned int)bn[len - 1] + carry;
-        bn[len - 1] = (uint8_t)(sum & 0xFFu);
-        carry = sum >> 8;
-    }
-}
-
-/* Constant-time four-operand big-endian addition modulo 2^(8*len). */
-static void sm3xof_plus_bn(uint8_t *bn1, const uint8_t *bn2,
-                           const uint8_t *bn3, const uint8_t *bn4,
-                           size_t len)
-{
-    unsigned int carry = 0;
-    for (; len != 0; len--) {
-        unsigned int sum = (unsigned int)bn1[len - 1] + bn2[len - 1] +
-                           bn3[len - 1] + bn4[len - 1] + carry;
-        bn1[len - 1] = (uint8_t)(sum & 0xFFu);
-        carry = sum >> 8;
-    }
-}
-
 /* Hash_df deriving SM3XOF_SEEDLEN (55) bytes = first 55 bytes of two SM3
  * blocks over (counter || u32_be(440) || parts[0] || ... || parts[n-1])
  * for counter = 1, 2. */
@@ -240,21 +213,10 @@ static void sm3xof_df_parts(uint8_t out[SM3XOF_SEEDLEN],
 void sm3xof_init_parts(sm3xof_ctx *ctx, const uint8_t *const parts[],
                        const size_t lens[], size_t nparts)
 {
-    uint8_t padded_v[1 + SM3XOF_SEEDLEN];
-    const uint8_t *c_parts[1];
-    size_t c_lens[1];
-
     memset(ctx, 0, sizeof(*ctx));
     sm3xof_df_parts(ctx->V, parts, lens, nparts);
-
-    padded_v[0] = 0x00u;
-    memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
-    c_parts[0] = padded_v;
-    c_lens[0] = sizeof(padded_v);
-    sm3xof_df_parts(ctx->C, c_parts, c_lens, 1u);
-    shuttle_zeroize(padded_v, sizeof(padded_v));
-
     ctx->ctr[SM3XOF_SEEDLEN - 1] = 0x01u;
+    ctx->state = 0u;
 }
 
 void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
@@ -267,14 +229,46 @@ void sm3xof_init(sm3xof_ctx *ctx, const uint8_t *seed, size_t seed_len)
     sm3xof_init_parts(ctx, parts, lens, 1u);
 }
 
+void sm3xof_prepare_squeeze(sm3xof_ctx *ctx)
+{
+    if (ctx->state != 0u) {
+        uint8_t padded_v[1 + SM3XOF_SEEDLEN];
+        uint8_t h[SM3XOF_SEEDLEN];
+
+        if (ctx->state == 1u) {
+            const uint8_t *c_parts[1];
+            size_t c_lens[1];
+
+            padded_v[0] = 0x00u;
+            memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
+            c_parts[0] = padded_v;
+            c_lens[0] = sizeof(padded_v);
+            sm3xof_df_parts(ctx->C, c_parts, c_lens, 1u);
+            ctx->state = 2u;
+        }
+
+        memset(h, 0, sizeof(h));
+        padded_v[0] = 0x03u;
+        memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
+        sm3_oneshot(h + (SM3XOF_SEEDLEN - SM3XOF_OUTLEN), padded_v,
+                    sizeof(padded_v));
+        sm3xof_plus_bn55(ctx->V, h, ctx->C, ctx->ctr);
+        sm3xof_inc_bn55(ctx->ctr);
+        shuttle_zeroize(padded_v, sizeof(padded_v));
+        shuttle_zeroize(h, sizeof(h));
+    } else {
+        ctx->state = 1u;
+    }
+}
+
 void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
 {
     uint8_t data[SM3XOF_SEEDLEN];
     uint8_t w[SM3XOF_OUTLEN];
-    uint8_t padded_v[1 + SM3XOF_SEEDLEN];
-    uint8_t h[SM3XOF_SEEDLEN];
     size_t rem = out_len;
     size_t off = 0;
+
+    sm3xof_prepare_squeeze(ctx);
 
     memcpy(data, ctx->V, SM3XOF_SEEDLEN);
     while (rem > 0) {
@@ -283,18 +277,11 @@ void sm3xof_squeeze(sm3xof_ctx *ctx, uint8_t *out, size_t out_len)
         memcpy(out + off, w, take);
         off += take;
         rem -= take;
-        sm3xof_inc_bn(data, SM3XOF_SEEDLEN);
+        if (rem > 0) {
+            sm3xof_inc_bn55(data);
+        }
     }
 
-    memset(h, 0, sizeof(h));
-    padded_v[0] = 0x03u;
-    memcpy(padded_v + 1, ctx->V, SM3XOF_SEEDLEN);
-    sm3_oneshot(h + (SM3XOF_SEEDLEN - SM3XOF_OUTLEN), padded_v,
-                sizeof(padded_v));
-    sm3xof_plus_bn(ctx->V, h, ctx->C, ctx->ctr, SM3XOF_SEEDLEN);
-    sm3xof_inc_bn(ctx->ctr, SM3XOF_SEEDLEN);
     shuttle_zeroize(data, sizeof(data));
     shuttle_zeroize(w, sizeof(w));
-    shuttle_zeroize(padded_v, sizeof(padded_v));
-    shuttle_zeroize(h, sizeof(h));
 }

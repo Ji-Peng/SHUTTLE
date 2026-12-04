@@ -54,6 +54,8 @@
 /* ---- unified XOF wrappers (symmetric.{c,h}, xof.h, sm3xof.{c,h}) ---- */
 #    define sm3xof_init SHUTTLE_NAMESPACE(sm3xof_init)
 #    define sm3xof_init_parts SHUTTLE_NAMESPACE(sm3xof_init_parts)
+#    define sm3xof_prepare_squeeze \
+        SHUTTLE_NAMESPACE(sm3xof_prepare_squeeze)
 #    define sm3xof_squeeze SHUTTLE_NAMESPACE(sm3xof_squeeze)
 #    define sm3xof_avx2_init SHUTTLE_NAMESPACE(sm3xof_avx2_init)
 #    define sm3xof_avx2_squeeze SHUTTLE_NAMESPACE(sm3xof_avx2_squeeze)

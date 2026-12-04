@@ -100,34 +100,6 @@ _Static_assert(IRS_BLOCK_BYTES == 18, "SamplerU block is 18 bytes");
 
 #    define IRS_SM3_OUTLEN SM3XOF_OUTLEN
 
-/* Constant-time big-endian byte-array increment, matching sm3xof.c. */
-static void irs_inc_bn(unsigned char *bn, size_t len)
-{
-    /* The carry runs over every byte: an early exit would make the run
-     * time depend on the secret counter value. */
-    unsigned int carry = 1u;
-    for (; len != 0; len--) {
-        unsigned int s = (unsigned int)bn[len - 1] + carry;
-        bn[len - 1] = (unsigned char)(s & 0xFFU);
-        carry = s >> 8;
-    }
-}
-
-/* Four-way big-number add bn1 <- bn1 + bn2 + bn3 + bn4 (mod 2^(8*len)),
- * matching sm3xof.c (the single per-squeeze state update). */
-static void irs_plus_bn(unsigned char *bn1, const unsigned char *bn2,
-                        const unsigned char *bn3, const unsigned char *bn4,
-                        size_t len)
-{
-    unsigned int carry = 0;
-    for (; len != 0; len--) {
-        unsigned int sum = (unsigned int)bn1[len - 1] + bn2[len - 1] +
-                           bn3[len - 1] + bn4[len - 1] + carry;
-        carry = sum >> 8;
-        bn1[len - 1] = (unsigned char)(sum & 0xFFU);
-    }
-}
-
 /* N-way bulk generate of L (<= IRS_BULK_BYTES) bytes off the NGCC XOF
  * ctx, byte-exact to the scalar sm3xof_squeeze(ctx, buf, L). */
 static void irs_bulk_fill_nway(xof_ctx *ctx, uint8_t *buf, size_t L)
@@ -138,15 +110,18 @@ static void irs_bulk_fill_nway(xof_ctx *ctx, uint8_t *buf, size_t L)
     unsigned char dgst[IRS_BULK_MAX_BLOCKS][IRS_SM3_OUTLEN];
     const unsigned char *mp[IRS_SM3_NWAY];
     unsigned char *dp[IRS_SM3_NWAY];
-    unsigned char padded_V[1 + SM3XOF_SEEDLEN];
-    unsigned char H[SM3XOF_SEEDLEN];
     size_t i, b, off;
+
+    /* Run any deferred state update (and lazy C derivation) before
+     * squeezing; leave the post-squeeze update deferred for the next call.
+     */
+    sm3xof_prepare_squeeze(sx);
 
     /* Build the m messages V+i (55 bytes each). */
     memcpy(data[0], sx->V, SM3XOF_SEEDLEN);
     for (i = 1; i < m; i++) {
         memcpy(data[i], data[i - 1], SM3XOF_SEEDLEN);
-        irs_inc_bn(data[i], SM3XOF_SEEDLEN);
+        sm3xof_inc_bn55(data[i]);
     }
 
     /* Hash all m blocks N-way (pad the trailing lanes with block 0). */
@@ -169,28 +144,8 @@ static void irs_bulk_fill_nway(xof_ctx *ctx, uint8_t *buf, size_t L)
         off += take;
     }
 
-    /* Single state update: V <- V + SM3(0x03||V) + C + ctr; ctr++. */
-    padded_V[0] = 0x03;
-    memcpy(padded_V + 1, sx->V, SM3XOF_SEEDLEN);
-    {
-        const unsigned char *m1[IRS_SM3_NWAY];
-        unsigned char *d1[IRS_SM3_NWAY];
-        unsigned k;
-        for (k = 0; k < IRS_SM3_NWAY; k++) {
-            m1[k] = padded_V;
-            d1[k] = dgst[k % m];
-        }
-        irs_sm3hash_nway(m1, (unsigned long long)(1 + SM3XOF_SEEDLEN) * 8,
-                         d1);
-    }
-    memset(H, 0, sizeof(H));
-    memcpy(H + (SM3XOF_SEEDLEN - IRS_SM3_OUTLEN), dgst[0], IRS_SM3_OUTLEN);
-    irs_plus_bn(sx->V, H, sx->C, sx->ctr, SM3XOF_SEEDLEN);
-    irs_inc_bn(sx->ctr, SM3XOF_SEEDLEN);
     shuttle_zeroize(data, sizeof(data));
     shuttle_zeroize(dgst, sizeof(dgst));
-    shuttle_zeroize(padded_V, sizeof(padded_V));
-    shuttle_zeroize(H, sizeof(H));
 }
 #endif /* IRS_NWAY_BULK */
 

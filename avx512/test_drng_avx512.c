@@ -24,7 +24,8 @@ static uint8_t rb(void)
 static int state_matches(const sm3xof_ctx *ref,
                          const sm3xof_ctx_avx512 *avx, int k)
 {
-    return memcmp(ref->V, avx->V[k], SM3XOF_SEEDLEN) == 0 &&
+    return ref->state == avx->state &&
+           memcmp(ref->V, avx->V[k], SM3XOF_SEEDLEN) == 0 &&
            memcmp(ref->C, avx->C[k], SM3XOF_SEEDLEN) == 0 &&
            memcmp(ref->ctr, avx->ctr[k], SM3XOF_SEEDLEN) == 0;
 }
