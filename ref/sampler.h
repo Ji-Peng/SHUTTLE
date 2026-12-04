@@ -225,7 +225,7 @@ static inline uint32_t cdt_top_ambiguous(uint32_t f, const uint32_t Z[][3],
     uint32_t a = 0;
     int i;
     for (i = 0; i < entries; i++)
-        a |= ct_is_zero_u32(f ^ Z[i][2]);
+        a |= ct_is_zero_u32(f ^ Z[i][2]); /* ct: no branch */
     return a;
 }
 
@@ -236,7 +236,7 @@ static inline uint32_t pool_take(uint32_t *cnt, uint32_t *exhausted,
                                  uint32_t amb, uint32_t words)
 {
     uint32_t idx = *cnt;
-    *exhausted |= amb & (1u ^ ct_lt_u32(idx, words));
+    *exhausted |= amb & (1u ^ ct_lt_u32(idx, words)); /* ct: no branch */
     *cnt = idx + amb;
     return idx;
 }
@@ -248,8 +248,10 @@ static inline uint32_t pool_select_u32(const uint32_t *w, uint32_t words,
                                        uint32_t idx)
 {
     uint32_t r = 0, k;
-    for (k = 0; k < words; k++)
-        r |= w[k] & ct_mask_u32(ct_is_zero_u32(idx ^ k));
+    for (k = 0; k < words; k++) {
+        uint32_t m = ct_mask_u32(ct_is_zero_u32(idx ^ k));
+        r |= w[k] & m; /* ct: no branch */
+    }
     return r;
 }
 static inline uint64_t pool_select_u64(const uint64_t *w, uint32_t words,
@@ -257,8 +259,10 @@ static inline uint64_t pool_select_u64(const uint64_t *w, uint32_t words,
 {
     uint64_t r = 0;
     uint32_t k;
-    for (k = 0; k < words; k++)
-        r |= w[k] & ct_barrier_u64((uint64_t)0 - ct_is_zero_u32(idx ^ k));
+    for (k = 0; k < words; k++) {
+        uint64_t m = ct_barrier_u64((uint64_t)0 - ct_is_zero_u32(idx ^ k));
+        r |= w[k] & m; /* ct: no branch */
+    }
     return r;
 }
 
