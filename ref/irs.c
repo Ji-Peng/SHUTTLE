@@ -387,8 +387,11 @@ static void R_transition(poly z[KVEC], poly v[KVEC], int64_t V,
         int64_t four_i = (int64_t)(4u * i);      /* 4i   */
         int64_t lo = -2 * two_i1 * t - two_i1 * two_i1 * V;
         int64_t hi = -four_i * t - (int64_t)(4u * i * i) * V;
-        __int128 lo_s = (__int128)lo << R2LN2_QSHIFT;
-        __int128 hi_s = (__int128)hi << R2LN2_QSHIFT;
+        /* Scale by 2^R2LN2_QSHIFT with a multiplication: lo and hi are
+         * negative, and left-shifting a negative signed value is undefined
+         * in C.  The product is the same two's-complement value. */
+        __int128 lo_s = (__int128)lo * ((__int128)1 << R2LN2_QSHIFT);
+        __int128 hi_s = (__int128)hi * ((__int128)1 << R2LN2_QSHIFT);
         /* cond = (lo_s < u) && (u <= hi_s), as a 0/-1 mask. */
         int64_t c_lo = (int64_t)((lo_s < u) ? 1 : 0);
         int64_t c_hi = (int64_t)((u <= hi_s) ? 1 : 0);

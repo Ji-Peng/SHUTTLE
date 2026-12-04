@@ -85,7 +85,7 @@ QSET_128 = q15361n256
 QSET_256 = q61441n512
 QSET_512 = q59393n1024
 
-.PHONY: all check tables check-consts check-warn check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
+.PHONY: all check tables check-consts check-warn check-ubsan check-ct-reduce speed speed_txt profile profile_txt ct-scan clean
 
 # Negative gate: the constant-time reduce substrate runs on SECRET NTT
 # residues, so reduce.c MUST contain no division mnemonic (the Barrett path is
@@ -237,6 +237,24 @@ check-warn:
 	  done; \
 	done
 	@echo "check-warn: ref builds clean under -Werror -Wpedantic -Wall -Wextra"
+
+# Undefined-behaviour gate: build and run the scheme-only tests (those that
+# do not link the harness-supplied drng.c) with UBSan in trap-on-first-report
+# mode.  Any undefined operation on the KeyGen/Sign/Verify, sampler, IRS,
+# rounding or rANS paths fails the run.
+UBSAN_TESTS ?= test_irs test_samplers test_rounding test_pack test_rans test_sign
+UBSAN_FLAGS ?= -fsanitize=undefined -fno-sanitize-recover=undefined
+check-ubsan:
+	@mkdir -p $(BINDIR)
+	@$(MAKE) --no-print-directory check TESTS="$(UBSAN_TESTS)" MODE=$(MODE) \
+	  MODES="$(MODES)" BINDIR=$(BINDIR)/ubsan \
+	  CFLAGS="$(CFLAGS) -g $(UBSAN_FLAGS)" > $(BINDIR)/ubsan.log 2>&1 \
+	  || { tail -n 20 $(BINDIR)/ubsan.log; echo "  FAIL: check-ubsan"; exit 1; }
+	@if grep -q "runtime error" $(BINDIR)/ubsan.log; then \
+	  grep "runtime error" $(BINDIR)/ubsan.log | sort -u | head; \
+	  echo "  FAIL: check-ubsan"; exit 1; fi
+	@rm -f $(BINDIR)/ubsan.log
+	@echo "check-ubsan: [$(UBSAN_TESTS)] x [$(MODES)] run clean under UBSan ($(MODELABEL))"
 
 # KAT regression lock.  test_kat replays the KAT_SIG.c byte protocol,
 # FNV-1a hashes the pk||sk||sn transcript, asserts verify-accept + tamper-reject,
