@@ -38,10 +38,22 @@ int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
                               const uint8_t rnd[/*RNDBYTES==SEEDBYTES*/]);
-/* keygen attempt counter (sign.c diagnostic): == kappa at acceptance. */
-extern uint32_t shuttle_last_keygen_attempts;
-/* sign attempt counter (sign.c diagnostic): Sign-loop iterations at accept. */
-extern uint32_t shuttle_last_sign_attempts;
+#ifdef SHUTTLE_BENCH
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic push
+#        pragma GCC diagnostic ignored "-Wpedantic"
+#    endif
+#    if defined(_MSC_VER)
+#        define SHUTTLE_TLS __declspec(thread)
+#    else
+#        define SHUTTLE_TLS _Thread_local
+#    endif
+extern SHUTTLE_TLS uint32_t shuttle_last_keygen_attempts;
+extern SHUTTLE_TLS uint32_t shuttle_last_sign_attempts;
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic pop
+#    endif
+#endif
 
 #if defined(SIG_RAW)
 #    define SIG_BYTES SIG_RAW_PACKED_BYTES
@@ -120,37 +132,40 @@ int main(void)
             fill_rand(xi, sizeof xi);
             if (crypto_sign_keypair_xi(pk, sk, xi) == 0) {
                 kg_ok++;
+#ifdef SHUTTLE_BENCH
                 total_attempts += shuttle_last_keygen_attempts;
+#endif
             }
         }
-        /* accept rate = #keygens / total internal kappa attempts. */
-        double accept_rate =
-            total_attempts ? (double)kg_ok / (double)total_attempts : 0.0;
-        printf(
-            "[b] keygen converged %d/%d; mean attempts=%.2f; "
-            "norm-window accept rate=%.1f%% (spec ~34/47/38%%)\n",
-            kg_ok, NKG,
-            kg_ok ? (double)total_attempts / (double)kg_ok : 0.0,
-            100.0 * accept_rate);
         if (kg_ok != NKG) {
             printf(
                 "  FAIL: keygen failed to converge -- norm window "
                 "mis-set?\n");
             fails++;
         }
-        /* Sanity band: the gate must actually trigger (rate well below
-         * 100%) yet keygen must converge (rate well above 0).  The exact
-         * per-mode figure is validated against the Python ref separately;
-         * here
-         * we only assert the gate is live and in a plausible 15-70% band.
-         */
-        if (accept_rate >= 0.95 || accept_rate <= 0.05) {
+#ifdef SHUTTLE_BENCH
+        {
+            double accept_rate =
+                total_attempts ? (double)kg_ok / (double)total_attempts
+                               : 0.0;
             printf(
-                "  FAIL: norm-window accept rate %.1f%% implausible "
-                "(gate not triggering or over-rejecting)\n",
+                "[b] keygen converged %d/%d; mean attempts=%.2f; "
+                "norm-window accept rate=%.1f%% (spec ~34/47/38%%)\n",
+                kg_ok, NKG,
+                kg_ok ? (double)total_attempts / (double)kg_ok : 0.0,
                 100.0 * accept_rate);
-            fails++;
+            if (accept_rate >= 0.95 || accept_rate <= 0.05) {
+                printf(
+                    "  FAIL: norm-window accept rate %.1f%% implausible "
+                    "(gate not triggering or over-rejecting)\n",
+                    100.0 * accept_rate);
+                fails++;
+            }
         }
+#else
+        (void)total_attempts;
+        printf("[b] keygen converged %d/%d\n", kg_ok, NKG);
+#endif
     }
 
     /* ---- (c-d) one keygen -> sign -> verify accept ---- */
@@ -225,11 +240,12 @@ int main(void)
             if (pk2[SEEDBYTES + 5] == saved)
                 pk2[SEEDBYTES + 5] ^= 0x02;
             v = crypto_sign_verify(sig, siglen, msg, sizeof msg, pk2);
-            /* A tampered pk must be REJECTED; the reject may surface either
-             * as -1 (commitment/hash mismatch) or as -2 (pkDecode: the
-             * flipped byte pushes a packed b coefficient out of range).
-             * Both are correct rejections -- which one fires depends on the
-             * key's concrete coefficient values, so accept either. */
+            /* A tampered pk must be REJECTED; the reject may surface
+             * either as -1 (commitment/hash mismatch) or as -2 (pkDecode:
+             * the flipped byte pushes a packed b coefficient out of
+             * range). Both are correct rejections -- which one fires
+             * depends on the key's concrete coefficient values, so accept
+             * either. */
             if (v != -1 && v != -2) {
                 printf(
                     "[e] FAIL: tampered-pk verify returned %d "
@@ -304,11 +320,12 @@ int main(void)
         }
     }
 
-    /* ---- (h) Sign per-iteration acceptance rate (the B_v + sigEncode gate) --
-     * One fixed key, many random messages; accumulate the Sign-loop iteration
-     * count.  per-iteration accept = #signs / total iterations.  With round-
-     * half-up CompressY the commitment-reconstruction identity holds, so this
-     * should be ~1.0 (mean iters ~1.0) at EVERY security level. */
+    /* ---- (h) Sign per-iteration acceptance rate (the B_v + sigEncode
+     * gate) -- One fixed key, many random messages; accumulate the
+     * Sign-loop iteration count.  per-iteration accept = #signs / total
+     * iterations.  With round- half-up CompressY the
+     * commitment-reconstruction identity holds, so this should be ~1.0
+     * (mean iters ~1.0) at EVERY security level. */
     {
         const int NS = 4000;
         unsigned long total_iters = 0;
@@ -319,18 +336,25 @@ int main(void)
                 size_t sl = 0;
                 fill_rand(rnd, sizeof rnd);
                 fill_rand(msg, sizeof msg);
-                if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg, sk,
-                                              rnd) == 0) {
+                if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg,
+                                              sk, rnd) == 0) {
+#ifdef SHUTTLE_BENCH
                     total_iters += shuttle_last_sign_attempts;
+#endif
                     ns_ok++;
                 }
             }
         }
-        printf("[h] sign accept: %d/%d signed; mean iters=%.4f; "
-               "per-iter accept=%.4f\n",
-               ns_ok, NS,
-               ns_ok ? (double)total_iters / (double)ns_ok : 0.0,
-               total_iters ? (double)ns_ok / (double)total_iters : 0.0);
+#ifdef SHUTTLE_BENCH
+        printf(
+            "[h] sign accept: %d/%d signed; mean iters=%.4f; "
+            "per-iter accept=%.4f\n",
+            ns_ok, NS, ns_ok ? (double)total_iters / (double)ns_ok : 0.0,
+            total_iters ? (double)ns_ok / (double)total_iters : 0.0);
+#else
+        (void)total_iters;
+        printf("[h] sign accept: %d/%d signed\n", ns_ok, NS);
+#endif
     }
 
     free(pk);

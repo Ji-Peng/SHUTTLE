@@ -48,6 +48,8 @@
 #    define crypto_sign_signature_rnd SHUTTLE_NAMESPACE(signature_rnd)
 #    define shuttle_last_keygen_attempts \
         SHUTTLE_NAMESPACE(last_keygen_attempts)
+#    define shuttle_last_sign_attempts \
+        SHUTTLE_NAMESPACE(last_sign_attempts)
 
 /* ---- unified XOF wrappers (symmetric.{c,h}, xof.h, sm3xof.{c,h}) ---- */
 #    define sm3xof_init SHUTTLE_NAMESPACE(sm3xof_init)

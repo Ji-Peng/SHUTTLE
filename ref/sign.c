@@ -196,19 +196,24 @@ static void build_cached_matrix(poly16 bhat[EM], poly16 Ahat[EM * ELL],
         Ahat[i] = hAgen[i];
 }
 
-/* Test/diagnostic instrumentation (NOT used by the protocol): the number
- * of kappa attempts the LAST keygen_from_xi consumed, i.e. the count of
- * norm-window evaluations before acceptance.  The empirical accept rate is
- * the reciprocal of the mean of this over many keygens.  A single global
- * write per attempt; no branch on secret data, no effect on output. */
-uint32_t shuttle_last_keygen_attempts = 0;
-
-/* Number of Sign-loop iterations the LAST sign_internal consumed (1 ==
- * accepted on the first try).  Public diagnostic for the per-iteration
- * B_v/sigEncode acceptance rate (1 / mean(attempts)); a single global
- * write on the accepting iteration, no branch on secret data, no effect on
- * output. */
-uint32_t shuttle_last_sign_attempts = 0;
+#ifdef SHUTTLE_BENCH
+/* Opt-in benchmark/diagnostic attempt counters (compiled only under
+ * -DSHUTTLE_BENCH and thread-local so concurrent callers never race). */
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic push
+#        pragma GCC diagnostic ignored "-Wpedantic"
+#    endif
+#    if defined(_MSC_VER)
+#        define SHUTTLE_TLS __declspec(thread)
+#    else
+#        define SHUTTLE_TLS _Thread_local
+#    endif
+SHUTTLE_TLS uint32_t shuttle_last_keygen_attempts = 0;
+SHUTTLE_TLS uint32_t shuttle_last_sign_attempts = 0;
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic pop
+#    endif
+#endif
 
 /* ===================================================================== *
  *  KeyGen  (crypto_sign_keypair) -- alg:keygen-internal                 *
@@ -324,7 +329,9 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
             pack_sk(sk, seedA, b, masterK, tr, s, ep);
             PROF_STOP(PT_KG_PACK, t_kgp);
         }
-        shuttle_last_keygen_attempts = kappa; /* attempts == final kappa */
+#ifdef SHUTTLE_BENCH
+        shuttle_last_keygen_attempts = kappa;
+#endif
         return 0;
     }
     return -3; /* defensive: window never accepted within the cap */
@@ -601,7 +608,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_STOP(PT_RANS, t_pk);
         }
         *siglen = SIG_RAW_PACKED_BYTES;
+#    ifdef SHUTTLE_BENCH
         shuttle_last_sign_attempts = (uint32_t)iter + 1;
+#    endif
         return 0;
 #else
         {
@@ -611,7 +620,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_STOP(PT_RANS, t_pk);
             if (rc == 0) {
                 *siglen = SIG_PACKED_BYTES;
+#    ifdef SHUTTLE_BENCH
                 shuttle_last_sign_attempts = (uint32_t)iter + 1;
+#    endif
                 return 0;
             }
         }

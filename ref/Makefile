@@ -113,7 +113,7 @@ all:
 	        *poly_ntt.c*|*polyvec.c*) extra="ntt/$$qs/ntt_ref.c"; inc="-Intt/$$qs";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW";; esac; \
+	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
@@ -136,10 +136,11 @@ check: all
 # the per-qset tools/ntt/<qset>/gen_ntt.py -- there is no gen_zetas.py).
 tables:
 	cd ../tools && python3 gen_params.py && python3 gen_bounds.py \
+	  && python3 gen_ntt_ref_consts.py \
 	  && python3 gen_rcdt.py && python3 gen_approx_exp_poly.py && python3 gen_approx_log_poly.py \
 	  && python3 gen_irs_consts.py && python3 gen_rounding.py \
 	  && python3 gen_rans_tables.py && python3 SigSize.py
-	@echo "tables: regenerated params + bounds + rcdt + approx + irs + rounding + rans"
+	@echo "tables: regenerated params + bounds + ntt_ref + rcdt + approx + irs + rounding + rans"
 
 # Reproducible-constants drift gate (SEPARATE from `tables`).  Back up each
 # generated header, re-run its generator, cmp against the committed bytes, FAIL
@@ -154,6 +155,18 @@ check-consts:
 	  && echo "  PASS: params.h reproducible (params + bounds drift-free)" \
 	  || { echo "  FAIL: params.h drift"; diff $(BINDIR)/params.h.bak params.h; rm -f $(BINDIR)/params.h.bak; exit 1; }
 	@rm -f $(BINDIR)/params.h.bak
+	@echo "== scalar NTT consts (gen_ntt_ref_consts.py) =="
+	@for qs in $(QSET_128) $(QSET_256) $(QSET_512); do \
+	  cp ntt/$$qs/ntt_ref.c $(BINDIR)/ntt_ref_$$qs.bak; \
+	done
+	@( cd ../tools && python3 gen_ntt_ref_consts.py >/dev/null 2>&1 ) \
+	  || { echo "  FAIL: gen_ntt_ref_consts.py error"; exit 1; }
+	@for qs in $(QSET_128) $(QSET_256) $(QSET_512); do \
+	  cmp -s ntt/$$qs/ntt_ref.c $(BINDIR)/ntt_ref_$$qs.bak \
+	    && echo "  PASS: ntt/$$qs/ntt_ref.c reproducible" \
+	    || { echo "  FAIL: ntt/$$qs/ntt_ref.c drift"; exit 1; }; \
+	  rm -f $(BINDIR)/ntt_ref_$$qs.bak; \
+	done
 	@echo "== vendored NTT (gen_ntt.py per <qset>; the AVX2/AVX512 .S + consts) =="
 	@rm -rf $(BINDIR)/ntt_regen
 	@mkdir -p $(BINDIR)/ntt_regen
@@ -187,8 +200,8 @@ check-consts:
 	  && $(BINDIR)/vlog >/dev/null 2>&1 && echo "  PASS: ApproxLog >= 57-bit + monotone + pin + CT-scan + x2==scalar" \
 	  || { echo "  FAIL: ApproxLog precision gate"; exit 1; }
 	@rm -f $(BINDIR)/vexp $(BINDIR)/vlog
-	@echo "== irs.c (gen_irs_consts.py) + rounding_consts.h (gen_rounding.py) + rans.h (gen_rans_tables.py+SigSize.py) =="
-	@cp irs.c $(BINDIR)/irs.bak; cp ../tools/rounding_consts.h $(BINDIR)/rnd.bak; cp rans.h $(BINDIR)/rans.bak
+	@echo "== irs.c (gen_irs_consts.py) + rounding_consts.h (gen_rounding.py) + rans.{h,c} (gen_rans_tables.py+SigSize.py) =="
+	@cp irs.c $(BINDIR)/irs.bak; cp ../tools/rounding_consts.h $(BINDIR)/rnd.bak; cp rans.h $(BINDIR)/rans.bak; cp rans.c $(BINDIR)/rans_c.bak
 	@( cd ../tools && python3 gen_irs_consts.py >/dev/null 2>&1 && python3 gen_rounding.py >/dev/null 2>&1 \
 	     && python3 gen_rans_tables.py >/dev/null 2>&1 && python3 SigSize.py >/dev/null 2>&1 ) \
 	  || { echo "  FAIL: irs/rounding/rans generator error"; exit 1; }
@@ -198,7 +211,9 @@ check-consts:
 	  || { echo "  FAIL: rounding_consts.h drift"; exit 1; }
 	@cmp -s rans.h $(BINDIR)/rans.bak && echo "  PASS: rans.h (rANS tables + reserve) reproducible" \
 	  || { echo "  FAIL: rans.h drift"; exit 1; }
-	@rm -f $(BINDIR)/irs.bak $(BINDIR)/rnd.bak $(BINDIR)/rans.bak
+	@cmp -s rans.c $(BINDIR)/rans_c.bak && echo "  PASS: rans.c (static const dsym tables) reproducible" \
+	  || { echo "  FAIL: rans.c drift"; exit 1; }
+	@rm -f $(BINDIR)/irs.bak $(BINDIR)/rnd.bak $(BINDIR)/rans.bak $(BINDIR)/rans_c.bak
 	@echo "check-consts: all generated constants reproducible"
 
 # Reference warning gate: the ref build MUST be clean under -Werror -Wpedantic
@@ -214,7 +229,9 @@ check-warn:
 	      case "$$srcs" in \
 	        *poly_ntt.c*|*polyvec.c*) extra="ntt/$$qs/ntt_ref.c"; inc="-Intt/$$qs";; \
 	      esac; \
-	      $(CC) $(CFLAGS) $$inc -Werror $(MODEFLAG) -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
+	      stats=""; \
+	      case "$$t" in test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; esac; \
+	      $(CC) $(CFLAGS) $$inc -Werror $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m}_warn || { echo "  FAIL: $$t mode=$$m has warnings"; exit 1; }; \
 	    done; \
 	  done; \
