@@ -33,7 +33,8 @@ SHUTTLE/
   avx2/        AVX2 build; symlinks the shared scalar files from ref/, forks only vectorized files
   avx512/      AVX-512 build; same sharing model, forks the AVX-512 kernels
   tools/       reproducible constant generators, a Python reference model, and audit/bench helpers
-  docs/        design notes (constant-time methodology, perf-review checklist)
+  docs/        design notes (constant-time methodology, perf-review checklist
+               in docs/design-notes/PERF_PATCH_REVIEW.md)
   *.sh         the security/audit harness (run_tests.sh and the audit matrices)
   BUILD.md     build-system conventions and submission-folder mapping
 ```
@@ -171,7 +172,7 @@ The audit harness has two defense families.
   ./ct_scan_matrix.sh        # -> tools/ct_scan.py
   ```
 
-  It compiles every secret-handling object across the full matrix of backend x level x compiler (gcc and clang) x optimization level (`-O3` and `-Os`) x symmetric backend, disassembles each, and flags any forbidden mnemonic -- division, gather/scatter, square root, float conversion -- unless it is explicitly allowlisted as operating on public data or a public-length count. Every allowlist entry cites a section of `SECRET_PUBLIC_AUDIT.md`. This is complemented by a statistical timing-leakage test (the dudect methodology, `./run_dudect_all.sh`) and an opt-in dynamic taint check (a patched-Valgrind run, enabled with `TIMECOP=1 ./run_tests.sh`).
+  It compiles every secret-handling object across the full matrix of backend x level x compiler (gcc and clang) x optimization level (`-O2`, `-O3` and `-Os`) x symmetric backend, disassembles each, and flags any forbidden mnemonic -- division, gather/scatter, square root, float conversion -- unless it is explicitly allowlisted as operating on public data or a public-length count. Every allowlist entry cites a section of `SECRET_PUBLIC_AUDIT.md`. It also flags any conditional jump inside code promised branch-free (`ct.h` and source lines marked `ct: no branch`). A second stage (`tools/ct_taint.py`) runs keygen, sign and verify under Valgrind Memcheck with the secrets marked undefined (ref and avx2 backends) and fails on any secret-dependent branch or memory address outside a reviewed allowlist of public decisions; `CT_TAINT=0` skips it. This is complemented by a statistical timing-leakage test (the dudect methodology, `./run_dudect_all.sh`) and an opt-in dynamic taint check (a patched-Valgrind run, enabled with `TIMECOP=1 ./run_tests.sh`).
 
 - Correctness/leakage bugs that pass functional tests (the class of divergences that are functionally clean but wrong on some input): defended by the independent Python reference model (`tools/pyref/`), whose end-to-end `pk`/`sk`/`sig` byte-exactness against the C reference is now part of `./run_tests.sh` (`python3 tools/pyref/run_pyref.py --sign`; skip it in a quick loop with `SKIP_PYREF=1`), the deterministic recorded KAT, byte-for-byte cross-backend equality, plus two matrices:
 

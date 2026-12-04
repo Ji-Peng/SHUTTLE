@@ -1010,10 +1010,10 @@ static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
             (uint32_t)ct_sel_i32(done, (int32_t)dummy, (int32_t)*coefcnt);
         uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
         uint32_t fold = (uint32_t)(foldp[j >> 3] >> (j & 7)) & 1u;
-        if (gauss_finalize(&r, x[j], yv[j], phat[j],
-                           tailp + (size_t)j * GAUSS_RAND_BYTES, sgn,
-                           fold) &&
-            *coefcnt < count)
+        int keep = gauss_finalize(&r, x[j], yv[j], phat[j],
+                                  tailp + (size_t)j * GAUSS_RAND_BYTES,
+                                  sgn, fold);
+        if (keep && *coefcnt < count)
             dst[(*coefcnt)++] = r;
     }
 #endif
