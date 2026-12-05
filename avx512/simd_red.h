@@ -38,88 +38,94 @@ typedef __m512i simdv;
 #define simdv_srli(a, n) _mm512_srli_epi32((a), (n))
 #define simdv_mullo(a, b) _mm512_mullo_epi32((a), (b))
 
-#define SIMD_BARRETT_SH 46
-#define SIMD_BARRETT_Q (((uint64_t)1 << SIMD_BARRETT_SH) / (uint64_t)Q)
-#define SIMD_BARRETT_2Q (((uint64_t)1 << SIMD_BARRETT_SH) / (uint64_t)DQ)
+#define SIMD_SBARRETT_Q_SH 44
+#define SIMD_SBARRETT_Q_M \
+    ((int32_t)(((int64_t)1 << SIMD_SBARRETT_Q_SH) / (int64_t)Q))
+#define SIMD_SBARRETT_Q_RND_M                                            \
+    ((int32_t)((((int64_t)1 << SIMD_SBARRETT_Q_SH) + (int64_t)(Q / 2)) / \
+               (int64_t)Q))
+#define SIMD_SBARRETT_2Q_SH 45
+#define SIMD_SBARRETT_2Q_M \
+    ((int32_t)(((int64_t)1 << SIMD_SBARRETT_2Q_SH) / (int64_t)DQ))
 
-/* 16x32 unsigned Barrett: au mod d in [0,d), au in [0,2^31], REC =
- * floor(2^46/d).  Mirrors barrett_mod_u.  au*REC is 32x32->64; even and
- * odd 32-bit lanes are multiplied with _mm512_mul_epu32 then the >>46
- * quotients recombined into one zmm of 16 32-bit quotients. */
-static inline __m512i simd_barrett_mod_u(__m512i au, uint32_t d,
-                                         uint64_t REC)
+/* Signed Barrett floor reduction mod d in [0, d) for all int32 a.
+ * M = floor(2^SH / d) fits in positive int32, so a*M fits in int64.
+ * For a >= 0: floor(a*M / 2^SH) in [floor(a/d)-1, floor(a/d)] -> r in [0,
+ * 2d). For a < 0:  floor(a*M / 2^SH) in [floor(a/d), floor(a/d)+1] -> r in
+ * [-d, d). One conditional add and one conditional subtract yield
+ * canonical [0, d). */
+static inline __m512i simd_sbarrett_pos(__m512i a, int32_t d, int32_t M,
+                                        int sh_hi)
 {
-    const __m512i vrec = _mm512_set1_epi64((long long)REC);
-    __m512i pe = _mm512_mul_epu32(au, vrec); /* even lanes */
-    __m512i ao = _mm512_srli_epi64(au, 32);
-    __m512i po = _mm512_mul_epu32(ao, vrec); /* odd lanes  */
-    /* REC needs 33 bits when d < 2^14 (SHUTTLE-128: floor(2^46/15361) >
-     * 2^32), but _mm512_mul_epu32 reads only the low 32 bits of vrec, so
-     * the high part is added separately.  au <= 2^31 and REC < 2^33 keep
-     * au*REC below 2^64.  REC is a compile-time constant after inlining. */
-    if ((REC >> 32) != 0) {
-        const __m512i vrh = _mm512_set1_epi64((long long)(REC >> 32));
-        pe = _mm512_add_epi64(
-            pe, _mm512_slli_epi64(_mm512_mul_epu32(au, vrh), 32));
-        po = _mm512_add_epi64(
-            po, _mm512_slli_epi64(_mm512_mul_epu32(ao, vrh), 32));
-    }
-    pe = _mm512_srli_epi64(pe, SIMD_BARRETT_SH);
-    po = _mm512_srli_epi64(po, SIMD_BARRETT_SH);
-    /* even quotients in lanes {0,2,...}; merge odd quotients (shifted up
-     * 32) via a 0xAAAA dword mask blend. */
-    __m512i qh =
-        _mm512_mask_blend_epi32(0xAAAA, pe, _mm512_slli_epi64(po, 32));
-    const __m512i vd = _mm512_set1_epi32((int)d);
-    __m512i prod = _mm512_mullo_epi32(qh, vd); /* qh*d low 32 (exact)  */
-    __m512i r = _mm512_sub_epi32(au, prod);    /* in [0, 2d)           */
-    __mmask16 ge = _mm512_cmpge_epu32_mask(r, vd);
-    return _mm512_mask_sub_epi32(r, ge, r, vd); /* r>=d ? r-d : r      */
-}
-
-/* reduce32: result in (-Q, Q) (truncate toward zero, == a%Q). */
-static inline __m512i simd_reduce32(__m512i a)
-{
-    __m512i sa = _mm512_srai_epi32(a, 31);
-    __m512i au = _mm512_sub_epi32(_mm512_xor_si512(a, sa), sa); /* |a| */
-    __m512i r = simd_barrett_mod_u(au, (uint32_t)Q, SIMD_BARRETT_Q);
-    return _mm512_sub_epi32(_mm512_xor_si512(r, sa), sa); /* sign */
-}
-
-/* caddq: a += (a<0)? Q : 0.  Output [0,Q) when input in (-Q,Q). */
-static inline __m512i simd_caddq(__m512i a)
-{
-    __mmask16 m = _mm512_cmplt_epi32_mask(a, _mm512_setzero_si512());
-    return _mm512_mask_add_epi32(a, m, a, _mm512_set1_epi32(Q));
+    const __m512i vm = _mm512_set1_epi32(M);
+    const __m512i vd = _mm512_set1_epi32(d);
+    const __m128i vsh = _mm_cvtsi32_si128(sh_hi);
+    __m512i pe = _mm512_mul_epi32(a, vm);
+    __m512i ao = _mm512_srli_epi64(a, 32);
+    __m512i po = _mm512_mul_epi32(ao, vm);
+    __m512i qe = _mm512_srli_epi64(_mm512_sra_epi32(pe, vsh), 32);
+    __m512i qo = _mm512_sra_epi32(po, vsh);
+    __m512i qh = _mm512_mask_blend_epi32(0xAAAA, qe, qo);
+    __m512i r = _mm512_sub_epi32(a, _mm512_mullo_epi32(qh, vd));
+    __mmask16 lt = _mm512_cmplt_epi32_mask(r, _mm512_setzero_si512());
+    r = _mm512_mask_add_epi32(r, lt, r, vd);
+    __mmask16 ge = _mm512_cmpge_epi32_mask(r, vd);
+    return _mm512_mask_sub_epi32(r, ge, r, vd);
 }
 
 static inline __m512i simd_freeze(__m512i a)
 {
-    return simd_caddq(simd_reduce32(a));
+    return simd_sbarrett_pos(a, (int32_t)Q, SIMD_SBARRETT_Q_M,
+                             SIMD_SBARRETT_Q_SH - 32);
 }
 
 static inline __m512i simd_reduce_mod_2q(__m512i a)
 {
-    __m512i sa = _mm512_srai_epi32(a, 31);
-    __m512i au = _mm512_sub_epi32(_mm512_xor_si512(a, sa), sa);
-    __m512i ru = simd_barrett_mod_u(au, (uint32_t)DQ, SIMD_BARRETT_2Q);
-    __m512i r = _mm512_sub_epi32(_mm512_xor_si512(ru, sa), sa); /* a%2q */
-    __mmask16 m = _mm512_cmplt_epi32_mask(r, _mm512_setzero_si512());
-    return _mm512_mask_add_epi32(r, m, r, _mm512_set1_epi32(DQ));
+    return simd_sbarrett_pos(a, (int32_t)DQ, SIMD_SBARRETT_2Q_M,
+                             SIMD_SBARRETT_2Q_SH - 32);
 }
 
 /* bmodpm_q: centered residue mod q in [-(Q-1)/2, (Q-1)/2]. */
 static inline __m512i simd_bmodpm_q(__m512i a)
 {
-    __m512i r = simd_reduce32(a);
+    const __m512i vm = _mm512_set1_epi32(SIMD_SBARRETT_Q_RND_M);
+    const __m512i vhalf =
+        _mm512_set1_epi64((long long)1 << (SIMD_SBARRETT_Q_SH - 1));
+    const __m512i vq = _mm512_set1_epi32((int)Q);
     const __m512i hi = _mm512_set1_epi32((int)((Q - 1) / 2));
     const __m512i nhi = _mm512_set1_epi32(-(int)((Q - 1) / 2));
-    const __m512i vq = _mm512_set1_epi32(Q);
+    __m512i pe = _mm512_add_epi64(_mm512_mul_epi32(a, vm), vhalf);
+    __m512i ao = _mm512_srli_epi64(a, 32);
+    __m512i po = _mm512_add_epi64(_mm512_mul_epi32(ao, vm), vhalf);
+    __m512i qe = _mm512_srli_epi64(
+        _mm512_srai_epi32(pe, SIMD_SBARRETT_Q_SH - 32), 32);
+    __m512i qo = _mm512_srai_epi32(po, SIMD_SBARRETT_Q_SH - 32);
+    __m512i qh = _mm512_mask_blend_epi32(0xAAAA, qe, qo);
+    __m512i r = _mm512_sub_epi32(a, _mm512_mullo_epi32(qh, vq));
     __mmask16 mgt = _mm512_cmpgt_epi32_mask(r, hi);
     r = _mm512_mask_sub_epi32(r, mgt, r, vq);
     __mmask16 mlt = _mm512_cmplt_epi32_mask(r, nhi);
-    r = _mm512_mask_add_epi32(r, mlt, r, vq);
-    return r;
+    return _mm512_mask_add_epi32(r, mlt, r, vq);
+}
+
+/* Round-half-up (ties toward +inf) division by alpha via magic reciprocal.
+ * Bit-exact to scalar round_div_hup over |v| < 2^20. */
+static inline __m512i simd_round_div_hup(__m512i v, int32_t rcp2,
+                                         int shift, int64_t bias,
+                                         int32_t koff)
+{
+    const __m512i vr2 = _mm512_set1_epi32(rcp2);
+    const __m512i vbias = _mm512_set1_epi64((long long)bias);
+    const __m512i vkoff = _mm512_set1_epi32(koff);
+    const __m128i vsh = _mm_cvtsi32_si128(shift);
+    __m512i pe = _mm512_add_epi64(_mm512_mul_epi32(v, vr2), vbias);
+    __m512i vo = _mm512_srli_epi64(v, 32);
+    __m512i po = _mm512_add_epi64(_mm512_mul_epi32(vo, vr2), vbias);
+    pe = _mm512_sra_epi64(pe, vsh);
+    po = _mm512_sra_epi64(po, vsh);
+    __m512i q =
+        _mm512_mask_blend_epi32(0xAAAA, pe, _mm512_slli_epi64(po, 32));
+    return _mm512_sub_epi32(q, vkoff);
 }
 
 /* highbits_reduced: round-to-nearest /alpha_h then fold into [0,H_h). */

@@ -44,100 +44,94 @@ typedef __m256i simdv;
 #define simdv_srli(a, n) _mm256_srli_epi32((a), (n))
 #define simdv_mullo(a, b) _mm256_mullo_epi32((a), (b))
 
-/* The Barrett reciprocals must agree byte-for-byte with reduce.c. */
-#define SIMD_BARRETT_SH 46
-#define SIMD_BARRETT_Q (((uint64_t)1 << SIMD_BARRETT_SH) / (uint64_t)Q)
-#define SIMD_BARRETT_2Q (((uint64_t)1 << SIMD_BARRETT_SH) / (uint64_t)DQ)
+#define SIMD_SBARRETT_Q_SH 44
+#define SIMD_SBARRETT_Q_M \
+    ((int32_t)(((int64_t)1 << SIMD_SBARRETT_Q_SH) / (int64_t)Q))
+#define SIMD_SBARRETT_Q_RND_M                                            \
+    ((int32_t)((((int64_t)1 << SIMD_SBARRETT_Q_SH) + (int64_t)(Q / 2)) / \
+               (int64_t)Q))
+#define SIMD_SBARRETT_2Q_SH 45
+#define SIMD_SBARRETT_2Q_M \
+    ((int32_t)(((int64_t)1 << SIMD_SBARRETT_2Q_SH) / (int64_t)DQ))
 
-/* ---- 8x32 unsigned Barrett: au mod d in [0,d), au in [0,2^31], REC =
- * floor(2^46/d).  Mirrors barrett_mod_u.  au*REC is a 32x33->64 product;
- * _mm256_mul_epu32 takes the even 32-bit lanes (0,2,4,6) of each operand,
- * so we run two passes (even lanes, then the >>32-shifted odd lanes) and
- * recombine the two >>46 quotients into one ymm of 8 32-bit quotients. */
-static inline __m256i simd_barrett_mod_u(__m256i au, uint32_t d,
-                                         uint64_t REC)
+/* Signed Barrett floor reduction mod d in [0, d) for all int32 a.
+ * High 32 bits of each int64 product are shifted right by (SH - 32)
+ * using 32-bit arithmetic shift, which is exact for 32 <= SH < 64. */
+static inline __m256i simd_sbarrett_pos(__m256i a, int32_t d, int32_t M,
+                                        int sh_hi)
 {
-    const __m256i vrec = _mm256_set1_epi64x((long long)REC);
-    /* even 32-bit lanes -> four 64-bit products */
-    __m256i pe = _mm256_mul_epu32(au, vrec);
-    /* odd lanes shifted into even slots -> four 64-bit products */
-    __m256i ao = _mm256_srli_epi64(au, 32);
-    __m256i po = _mm256_mul_epu32(ao, vrec);
-    /* REC needs 33 bits when d < 2^14 (SHUTTLE-128: floor(2^46/15361) >
-     * 2^32), but _mm256_mul_epu32 reads only the low 32 bits of vrec, so
-     * the high part is added separately.  au <= 2^31 and REC < 2^33 keep
-     * au*REC below 2^64.  REC is a compile-time constant after inlining. */
-    if ((REC >> 32) != 0) {
-        const __m256i vrh = _mm256_set1_epi64x((long long)(REC >> 32));
-        pe = _mm256_add_epi64(
-            pe, _mm256_slli_epi64(_mm256_mul_epu32(au, vrh), 32));
-        po = _mm256_add_epi64(
-            po, _mm256_slli_epi64(_mm256_mul_epu32(ao, vrh), 32));
-    }
-    /* quotient = product >> 46 (each fits 32 bits) */
-    pe = _mm256_srli_epi64(pe, SIMD_BARRETT_SH);
-    po = _mm256_srli_epi64(po, SIMD_BARRETT_SH);
-    /* recombine: even quotients sit in lanes {0,2,4,6}; shift odd
-     * quotients up 32 and blend so qh ends as 8x32. */
-    __m256i qh = _mm256_blend_epi32(pe, _mm256_slli_epi64(po, 32), 0xAA);
-    const __m256i vd = _mm256_set1_epi32((int)d);
-    __m256i prod = _mm256_mullo_epi32(qh, vd); /* qh*d, low 32 (exact)  */
-    __m256i r = _mm256_sub_epi32(au, prod);    /* in [0, 2d)            */
-    /* r >= d ? r - d : r  (unsigned compare via add-bias signed cmp) */
-    const __m256i bias = _mm256_set1_epi32((int)0x80000000u);
-    __m256i rge = _mm256_cmpgt_epi32(_mm256_xor_si256(vd, bias),
-                                     _mm256_xor_si256(r, bias)); /* d>r */
-    __m256i ge = _mm256_andnot_si256(rge, vd); /* !(d>r) ? d : 0 -> r>=d */
-    return _mm256_sub_epi32(r, ge);
-}
-
-/* reduce32: 8x32, result in (-Q, Q) (truncate toward zero, == a%Q). */
-static inline __m256i simd_reduce32(__m256i a)
-{
-    __m256i sa = _mm256_srai_epi32(a, 31); /* 0 or -1          */
-    __m256i au = _mm256_sub_epi32(_mm256_xor_si256(a, sa), sa); /* |a|   */
-    __m256i r = simd_barrett_mod_u(au, (uint32_t)Q, SIMD_BARRETT_Q);
-    return _mm256_sub_epi32(_mm256_xor_si256(r, sa),
-                            sa); /* reapply sign */
-}
-
-/* caddq: a += (a<0)? Q : 0.  Output [0,Q) when input in (-Q,Q). */
-static inline __m256i simd_caddq(__m256i a)
-{
-    __m256i m = _mm256_srai_epi32(a, 31); /* -1 if a<0 */
-    return _mm256_add_epi32(a, _mm256_and_si256(m, _mm256_set1_epi32(Q)));
+    const __m256i vm = _mm256_set1_epi32(M);
+    const __m256i vd = _mm256_set1_epi32(d);
+    const __m256i vdm1 = _mm256_set1_epi32(d - 1);
+    const __m128i vsh = _mm_cvtsi32_si128(sh_hi);
+    __m256i pe = _mm256_mul_epi32(a, vm);
+    __m256i ao = _mm256_srli_epi64(a, 32);
+    __m256i po = _mm256_mul_epi32(ao, vm);
+    __m256i qe = _mm256_srli_epi64(_mm256_sra_epi32(pe, vsh), 32);
+    __m256i qo = _mm256_sra_epi32(po, vsh);
+    __m256i qh = _mm256_blend_epi32(qe, qo, 0xAA);
+    __m256i r = _mm256_sub_epi32(a, _mm256_mullo_epi32(qh, vd));
+    __m256i mlt = _mm256_srai_epi32(r, 31);
+    r = _mm256_add_epi32(r, _mm256_and_si256(mlt, vd));
+    __m256i mge = _mm256_cmpgt_epi32(r, vdm1);
+    return _mm256_sub_epi32(r, _mm256_and_si256(mge, vd));
 }
 
 /* freeze: standard representative in [0,Q). */
 static inline __m256i simd_freeze(__m256i a)
 {
-    return simd_caddq(simd_reduce32(a));
+    return simd_sbarrett_pos(a, (int32_t)Q, SIMD_SBARRETT_Q_M,
+                             SIMD_SBARRETT_Q_SH - 32);
 }
 
-/* reduce_mod_2q: canonical residue in [0,2Q).  Mirrors reduce_mod_2q. */
+/* reduce_mod_2q: canonical residue in [0,2Q). */
 static inline __m256i simd_reduce_mod_2q(__m256i a)
 {
-    __m256i sa = _mm256_srai_epi32(a, 31);
-    __m256i au = _mm256_sub_epi32(_mm256_xor_si256(a, sa), sa);
-    __m256i ru = simd_barrett_mod_u(au, (uint32_t)DQ, SIMD_BARRETT_2Q);
-    __m256i r = _mm256_sub_epi32(_mm256_xor_si256(ru, sa), sa); /* a%2q */
-    __m256i m = _mm256_srai_epi32(r, 31);
-    return _mm256_add_epi32(r, _mm256_and_si256(m, _mm256_set1_epi32(DQ)));
+    return simd_sbarrett_pos(a, (int32_t)DQ, SIMD_SBARRETT_2Q_M,
+                             SIMD_SBARRETT_2Q_SH - 32);
 }
 
-/* bmodpm_q: centered residue mod q in [-(Q-1)/2, (Q-1)/2].  Mirrors the
- * rounding.c bmodpm_q (and the poly_sqnorm centering). */
+/* bmodpm_q: centered residue mod q in [-(Q-1)/2, (Q-1)/2]. */
 static inline __m256i simd_bmodpm_q(__m256i a)
 {
-    __m256i r = simd_reduce32(a); /* (-Q, Q)               */
+    const __m256i vm = _mm256_set1_epi32(SIMD_SBARRETT_Q_RND_M);
+    const __m256i vhalf =
+        _mm256_set1_epi64x((long long)1 << (SIMD_SBARRETT_Q_SH - 1));
+    const __m256i vq = _mm256_set1_epi32((int)Q);
     const __m256i hi = _mm256_set1_epi32((int)((Q - 1) / 2));
     const __m256i nhi = _mm256_set1_epi32(-(int)((Q - 1) / 2));
-    const __m256i vq = _mm256_set1_epi32(Q);
-    __m256i mgt = _mm256_cmpgt_epi32(r, hi); /* r > hi  -> -1        */
+    __m256i pe = _mm256_add_epi64(_mm256_mul_epi32(a, vm), vhalf);
+    __m256i ao = _mm256_srli_epi64(a, 32);
+    __m256i po = _mm256_add_epi64(_mm256_mul_epi32(ao, vm), vhalf);
+    __m256i qe = _mm256_srli_epi64(
+        _mm256_srai_epi32(pe, SIMD_SBARRETT_Q_SH - 32), 32);
+    __m256i qo = _mm256_srai_epi32(po, SIMD_SBARRETT_Q_SH - 32);
+    __m256i qh = _mm256_blend_epi32(qe, qo, 0xAA);
+    __m256i r = _mm256_sub_epi32(a, _mm256_mullo_epi32(qh, vq));
+    __m256i mgt = _mm256_cmpgt_epi32(r, hi);
     r = _mm256_sub_epi32(r, _mm256_and_si256(mgt, vq));
-    __m256i mlt = _mm256_cmpgt_epi32(nhi, r); /* r < -hi -> -1        */
-    r = _mm256_add_epi32(r, _mm256_and_si256(mlt, vq));
-    return r;
+    __m256i mlt = _mm256_cmpgt_epi32(nhi, r);
+    return _mm256_add_epi32(r, _mm256_and_si256(mlt, vq));
+}
+
+/* Round-half-up (ties toward +inf) division by alpha via magic reciprocal.
+ * On |v| < 2^20 the biased numerator is strictly positive, so logical
+ * right shift is identical to arithmetic right shift. */
+static inline __m256i simd_round_div_hup(__m256i v, int32_t rcp2,
+                                         int shift, int64_t bias,
+                                         int32_t koff)
+{
+    const __m256i vr2 = _mm256_set1_epi32(rcp2);
+    const __m256i vbias = _mm256_set1_epi64x((long long)bias);
+    const __m256i vkoff = _mm256_set1_epi32(koff);
+    const __m128i vsh = _mm_cvtsi32_si128(shift);
+    __m256i pe = _mm256_add_epi64(_mm256_mul_epi32(v, vr2), vbias);
+    __m256i vo = _mm256_srli_epi64(v, 32);
+    __m256i po = _mm256_add_epi64(_mm256_mul_epi32(vo, vr2), vbias);
+    pe = _mm256_srl_epi64(pe, vsh);
+    po = _mm256_srl_epi64(po, vsh);
+    __m256i q = _mm256_blend_epi32(pe, _mm256_slli_epi64(po, 32), 0xAA);
+    return _mm256_sub_epi32(q, vkoff);
 }
 
 /* highbits_reduced: round-to-nearest /alpha_h then fold into [0,H_h).

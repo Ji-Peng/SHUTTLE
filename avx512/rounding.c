@@ -137,8 +137,9 @@ void poly_ntt_simd_import(poly16 *a);
  * shift is an exact floor and NO sign mask / abs / re-sign is needed.
  * 2*v*recip+bias < 2^63 by the generator's int64-safety check, so the
  * product is computed in int64. */
-static int32_t round_div_hup(int32_t v, int64_t recip, int shift,
-                             int64_t bias, int32_t koff)
+SHUTTLE_MAYBE_UNUSED static int32_t round_div_hup(int32_t v, int64_t recip,
+                                                  int shift, int64_t bias,
+                                                  int32_t koff)
 {
     int64_t q = (2 * (int64_t)v * recip + bias) >> shift;
     return (int32_t)q - koff;
@@ -201,7 +202,8 @@ SHUTTLE_MAYBE_UNUSED static int32_t centermod_Hh(int32_t x)
 
 int32_t lsb_coeff(int32_t x)
 {
-    return reduce_mod_2q(x) & 1; /* (x mod 2q) mod 2 */
+    /* 2q is even, so (x mod 2q) mod 2 equals x & 1 for every int32 x. */
+    return x & 1;
 }
 
 int32_t lift_to_mod2q_coeff(int32_t xbar, int32_t b)
@@ -228,8 +230,9 @@ void poly_lift_to_mod2q(poly *x, const poly *xbar, const poly *bpar)
 /* The per-block divisor / multiplier is selected by the KVEC partition
  * index (compile-time: block 0 is poly index 0, block s is 1..ELL, block e
  * is 1+ELL..KVEC-1), NOT by any coefficient value. */
-static void compress_block(poly *out, const poly *in, int64_t recip,
-                           int shift, int64_t bias, int32_t koff)
+SHUTTLE_MAYBE_UNUSED static void compress_block(poly *out, const poly *in,
+                                                int64_t recip, int shift,
+                                                int64_t bias, int32_t koff)
 {
     unsigned i;
     for (i = 0; i < N; ++i)
@@ -237,9 +240,55 @@ static void compress_block(poly *out, const poly *in, int64_t recip,
             round_div_hup(in->coeffs[i], recip, shift, bias, koff);
 }
 
+#ifdef SHUTTLE_ROUNDING_SIMD
+/* Vectorized round-half-up divide by compile-time constant ALPHA.
+ * Power-of-two divisors (4 or 8) lower to add-half + arithmetic shift;
+ * general divisors use the exact magic reciprocal in int64 lanes. */
+#    define COMPRESS_POLY_SIMD(OUTP, INP, ALPHA, RCP, SH, BIAS, KOFF)  \
+        do {                                                           \
+            unsigned i_;                                               \
+            if ((ALPHA) == 4) {                                        \
+                const simdv vhalf_ = simdv_set1(2);                    \
+                for (i_ = 0; i_ < N; i_ += SIMD_W) {                   \
+                    simdv v_ = simdv_load(&(INP)->coeffs[i_]);         \
+                    simdv_store(&(OUTP)->coeffs[i_],                   \
+                                simdv_srai(simdv_add(v_, vhalf_), 2)); \
+                }                                                      \
+            } else if ((ALPHA) == 8) {                                 \
+                const simdv vhalf_ = simdv_set1(4);                    \
+                for (i_ = 0; i_ < N; i_ += SIMD_W) {                   \
+                    simdv v_ = simdv_load(&(INP)->coeffs[i_]);         \
+                    simdv_store(&(OUTP)->coeffs[i_],                   \
+                                simdv_srai(simdv_add(v_, vhalf_), 3)); \
+                }                                                      \
+            } else {                                                   \
+                for (i_ = 0; i_ < N; i_ += SIMD_W) {                   \
+                    simdv v_ = simdv_load(&(INP)->coeffs[i_]);         \
+                    simdv_store(                                       \
+                        &(OUTP)->coeffs[i_],                           \
+                        simd_round_div_hup(v_, (int32_t)(2 * (RCP)),   \
+                                           (SH), (BIAS), (KOFF)));     \
+                }                                                      \
+            }                                                          \
+        } while (0)
+#endif
+
 void compress_y(poly out[KVEC], const poly in[KVEC])
 {
     int p;
+#ifdef SHUTTLE_ROUNDING_SIMD
+    /* block 0: alpha_1 */
+    COMPRESS_POLY_SIMD(&out[0], &in[0], ALPHA_1, RCP_ALPHA_1, SH_ROUND_1,
+                       ROUND_BIAS_1, ROUND_K_1);
+    /* block s: alpha_s over polys 1..ELL */
+    for (p = 1; p < 1 + ELL; ++p)
+        COMPRESS_POLY_SIMD(&out[p], &in[p], ALPHA_S, RCP_ALPHA_S,
+                           SH_ROUND_S, ROUND_BIAS_S, ROUND_K_S);
+    /* block e: alpha_e over polys 1+ELL..KVEC-1 */
+    for (p = 1 + ELL; p < KVEC; ++p)
+        COMPRESS_POLY_SIMD(&out[p], &in[p], ALPHA_E, RCP_ALPHA_E,
+                           SH_ROUND_E, ROUND_BIAS_E, ROUND_K_E);
+#else
     /* block 0: alpha_1 */
     compress_block(&out[0], &in[0], RCP_ALPHA_1, SH_ROUND_1, ROUND_BIAS_1,
                    ROUND_K_1);
@@ -251,12 +300,29 @@ void compress_y(poly out[KVEC], const poly in[KVEC])
     for (p = 1 + ELL; p < KVEC; ++p)
         compress_block(&out[p], &in[p], RCP_ALPHA_E, SH_ROUND_E,
                        ROUND_BIAS_E, ROUND_K_E);
+#endif
 }
 
 void stretch_s(poly out[KVEC], const poly in[KVEC])
 {
     int p;
     unsigned i;
+#ifdef SHUTTLE_ROUNDING_SIMD
+    const simdv va1 = simdv_set1((int)ALPHA_1);
+    const simdv vas = simdv_set1((int)ALPHA_S);
+    const simdv vae = simdv_set1((int)ALPHA_E);
+    for (i = 0; i < N; i += SIMD_W)
+        simdv_store(&out[0].coeffs[i],
+                    simdv_mullo(simdv_load(&in[0].coeffs[i]), va1));
+    for (p = 1; p < 1 + ELL; ++p)
+        for (i = 0; i < N; i += SIMD_W)
+            simdv_store(&out[p].coeffs[i],
+                        simdv_mullo(simdv_load(&in[p].coeffs[i]), vas));
+    for (p = 1 + ELL; p < KVEC; ++p)
+        for (i = 0; i < N; i += SIMD_W)
+            simdv_store(&out[p].coeffs[i],
+                        simdv_mullo(simdv_load(&in[p].coeffs[i]), vae));
+#else
     /* Exact integer multiply, NO modular reduction (see rounding.h COMP).
      * The block multipliers are compile-time constants. */
     for (i = 0; i < N; ++i)
@@ -267,6 +333,7 @@ void stretch_s(poly out[KVEC], const poly in[KVEC])
     for (p = 1 + ELL; p < KVEC; ++p)
         for (i = 0; i < N; ++i)
             out[p].coeffs[i] = (int32_t)ALPHA_E * in[p].coeffs[i];
+#endif
 }
 
 /* ====================================================================== *
@@ -803,7 +870,6 @@ void use_hint(poly comY_h[EM], poly z2p[EM], const poly h[EM],
          * mirror of the scalar body: highbits_reduced + addmod_Hh fold,
          * then alpha_h*cyh + c0, then ((.)-wt)>>1 centered mod q.  c0 =
          * comY0p only for p==0 (j kills the rest), else 0. */
-        const simdv valpha = simdv_set1((int)ALPHA_H);
         for (i = 0; i < N; i += SIMD_W) {
             simdv wt = simdv_load(&comY_tilde[p].coeffs[i]);
             simdv c0 = (p == 0) ? simdv_load(&comY0p->coeffs[i])
@@ -812,7 +878,7 @@ void use_hint(poly comY_h[EM], poly z2p[EM], const poly h[EM],
             simdv cyh =
                 simd_addmod_Hh(simdv_add(simdv_load(&h[p].coeffs[i]), hb));
             simdv_store(&comY_h[p].coeffs[i], cyh);
-            simdv app = simdv_add(simdv_mullo(valpha, cyh), c0);
+            simdv app = simdv_add(simdv_slli(cyh, LOG2_ALPHA_H), c0);
             simdv even = simdv_sub(app, wt);
             simdv z2 = simd_bmodpm_q(simdv_srai(even, 1)); /* arith /2 */
             simdv_store(&z2p[p].coeffs[i], z2);
@@ -848,8 +914,17 @@ void recon_comY0p(poly *comY0p, const poly *z0, const poly *c)
     /* comY0p = LSB(z0 - c) * j: only the first poly slot is filled here
      * (the caller passes the first commitment-vector slot; j kills the
      * rest). */
+#ifdef SHUTTLE_ROUNDING_SIMD
+    const simdv vone = simdv_set1(1);
+    for (i = 0; i < N; i += SIMD_W) {
+        simdv d = simdv_sub(simdv_load(&z0->coeffs[i]),
+                            simdv_load(&c->coeffs[i]));
+        simdv_store(&comY0p->coeffs[i], simdv_and(d, vone));
+    }
+#else
     for (i = 0; i < N; ++i)
         comY0p->coeffs[i] = lsb_coeff(z0->coeffs[i] - c->coeffs[i]);
+#endif
 }
 
 /* ====================================================================== *
