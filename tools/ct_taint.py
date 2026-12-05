@@ -81,10 +81,10 @@ ALLOW = [
      "and the sk range check (fails only on a malformed key)"),
     ("BRANCH", r"keygen_from_xi\w*|crypto_sign_keypair_xi", r"sign\.c",
      r"if \(!ok\)", None, "keygen restart decision: attempt count is public"),
-    ("BRANCH", r"\w+", r"polyvec\.c",
-     r"if \((?:keep|take) && \*?coefcnt < count\)|"
+    ("BRANCH", r"\w+", r"(?:polyvec|sampler)\.c",
+     r"if \((?:keep|take)(?: && \*?coefcnt < count)?\)|"
      r"if \(\*cnt < want &&|"
-     r"if \(gauss_finalize\(|&& \*?coefcnt < count\)|!reject\)",
+     r"if \(gauss_finalize\(|&& \*?coefcnt < (?:count|len)\)|!reject\)",
      None,
      "sampler accept bit / output counter: the accepted values are "
      "independent of the rejection pattern"),

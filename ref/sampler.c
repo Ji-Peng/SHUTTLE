@@ -1,119 +1,30 @@
 /*
- * sampler.c -- 96-bit reverse-CDT (RCDT) discrete-Gaussian base sampler
- *              (PURE SCALAR REFERENCE; the KAT oracle).
+ * sampler.c -- 96-bit reverse-CDT discrete-Gaussian base sampler and
+ * SampleY pool-format kernels (scalar reference).
  *
- * =========================================================================
- *  What this samples
- * =========================================================================
- * A half-discrete-Gaussian magnitude centred at 0 via reverse-CDT
- * sampling. Each public threshold Z[i] is round(Pr[X >= i+1] * 2^96), a
- * 96-bit integer stored as 3x32-bit little-endian limbs (value = Z[i][0] +
- * Z[i][1]*2^32 + Z[i][2]*2^64).  For a 96-bit uniform draw v, the sample
- * is the count
+ * Implements:
+ *   - `cdt_scan96` and `noise_magnitude_batch` for ExpandS keygen noise
+ *     (grouped 12-byte full-width 96-bit borrow-fold scan).
+ *   - `gauss_pool_load`, `sampler_sigma2`, `sampler_thresh63_batch`,
+ *     `gauss_finalize`, and `gauss_finalize_batch` for SampleY's 24-bit
+ * CDT + 15-bit Q63 Bernoulli pool format.
  *
- *     z = #{ i : v <_u Z[i] }.
- *
- * Because the thresholds are monotone-decreasing, "v is below the first z
- * thresholds and not below the rest" has probability Pr[X = z]; so z
- * follows the half-Gaussian magnitude law.  The loop ALWAYS scans all
- * `entries` rows (no z-dependent early exit), which is the source of the
- * constant-time behaviour: the timing depends only on the PUBLIC table
- * length, never on the secret draw v or the secret output z.
- *
- * Two table families (tools/rcdt_tables.h, emitted by tools/gen_rcdt.py):
- *   - RCDT_Z      (sigma_s = 825/256 = 3.22265625, 36 rows): the wide
- * masking / BLISS base sampler (sampler_sigma2).  MODE-INDEPENDENT.
- *   - RCDT_NOISE_* (sigma in {0.8, 0.85, 0.9}, 9/9/10 rows): keygen
- * secret noise magnitude (noise_magnitude_batch).  Per-set selection in
- * sampler.h.
- *
- * =========================================================================
- *  The 96-bit borrow chain (the table invariant) -- why the borrow-FOLD
- * form, why INV-NOMAX
- * =========================================================================
- * A 96-bit unsigned compare v <_u Z is a borrow chain low->high limb.  The
- * textbook "less-or-(equal-and-borrow)" definition is
- *
- *     b_i = [v_i <_u Z_i]  OR  ([v_i ==_u Z_i] AND b_{i-1}),   b_{-1} = 0,
- *
- * with b_2 = [v <_u Z].  That needs an extra equality compare per limb.
- * The single-compare borrow-FOLD form folds the incoming borrow into the
- * threshold:
- *
- *     b_0 = [v_0 <_u Z_0]
- *     b_1 = [v_1 <_u Z_1 + b_0]               (*)
- *     b_2 = [v_2 <_u Z_2 + b_1]
- *
- * Equivalence: when b_{i-1} = 1, "v_i <_u Z_i + 1" is exactly "v_i <=_u
- * Z_i" (covers the "less-or-equal" branch); when b_{i-1} = 0 it
- * degenerates to "v_i <_u Z_i".  The ONLY trap is Z_i + b_{i-1} wrapping
- * the 32-bit limb: if Z_i = 0xFFFFFFFF and b_{i-1} = 1 then Z_i+1 = 0,
- * "v_i <_u 0" is always false, but the correct answer is "always true".
- * This is exactly why the 93-bit baseline's two 31-bit shortcuts -- (a)
- * signed vpcmpgtd == unsigned compare, and (b) borrow == bit 31 of (v - Z
- * - cc) -- break at full 32 bits.
- *
- * INV-NOMAX removes the trap: for EVERY row the MID and HIGH limbs satisfy
- * Z[i][1] != 0xFFFFFFFF and Z[i][2] != 0xFFFFFFFF (the LOW limb never
- * receives an incoming borrow, so it is unconstrained).  Then Z_i +
- * b_{i-1} <= 0xFFFFFFFE + 1 = 0xFFFFFFFF, never wraps, and (*) is
- * bit-exact to the textbook compare.  This constrains the PUBLIC table
- * only; it is asserted offline in tools/gen_rcdt.py (and re-asserted at
- * runtime by the test), so it is invisible to constant-time.  The hit
- * probability per limb is ~2^-32, whole table ~2^-27 -- effectively never;
- * the high limb is mass-bounded (RCDT_Z's first high limb ~0.78*2^32) so
- * it is automatically far from 0xFFFFFFFF.  If a future regeneration ever
- * hits it, the fix is a +/-1 ulp nudge (~2^-96 probability change,
- * negligible for Renyi) followed by re-running the assert.
- *
- * The scalar reference uses (*) with ct_lt_u32 (a 64-bit subtract, exact
- * at full 32 bits), NOT the 93-bit (v_i - Z_i - cc) >> 31 shift form (that
- * shift reads a garbage data bit at 32-bit width -- the true borrow is in
- * bit 32).
- *
- * =========================================================================
- *  Constant-time
- * =========================================================================
- *   - Loop count = public `entries` (table length).  No early-out on v or
- * z.
- *   - The body is pure data-independent arithmetic (subtract,
- * shift-by-const, and).  No branch, no v-indexed memory access, no
- * v-dependent shift count, no division/modulo.  ct_lt_u32 compiles to a
- * 64-bit sub + shift + and (CMOV-free, branch-free).  The accumulation `z
- * += b` is an unconditional add of a {0,1} value.
- *   - INV-NOMAX is checked offline against the public table --
- * runtime-invisible.
- *
- * GOTCHA (do NOT do this): never fold the borrow into v ("v minus borrow")
- * to save a compare -- v_i - b_{i-1} underflows to 0xFFFFFFFF when v_i =
- * 0, b_{i-1} = 1, inverting the borrow semantics.  The borrow MUST fold
- * into the THRESHOLD side (protected by INV-NOMAX); v is secret with
- * unconstrained values.
- *
- * =========================================================================
- *  SIMD design sketch (NOT built here -- this pass is scalar ref only)
- * =========================================================================
- * The avx2/avx512 forks (BaseSampler.tex sec5/sec6, demo_basesampler.c)
- * keep
- * (*) bit-identical to this scalar oracle:
- *   - AVX512: native unsigned vpcmpltud; borrow folded as a masked +1 on
- * the threshold (_mm512_mask_add_epi32(Z, m, Z, one)).  The ONLY change
- * from the 93-bit cdt_scan32 is dropping the 31-bit load mask; stores raw
- * Z. 32 lanes = two independent 16-lane streams a/b.
- *   - AVX2: no unsigned compare, so flip to signed with K = CDT96_FLIP =
- *     0x80000000.  The flip-commute lemma  (Z + b) ^ K == (Z ^ K) + b (mod
- *     2^32)  [proof: x ^ K = x + 2^31 (mod 2^32), both sides = Z + b +
- * 2^31] lets the table store the PRE-FLIPPED Zf = Z ^ K once; v is XOR'd
- * once on load; the borrow folds by _mm256_sub_epi32(Zf, b_vec) where
- * b_vec is the {0,-1} vpcmpgtd mask, and the compare is signed vpcmpgtd.
- * This deletes the 3 port-0 vpsrld $31 of the 93-bit path (~21% faster on
- * i7-11700K). 16 lanes = two independent 8-lane streams a/b. Both read the
- * SAME grouped byte layout this file reads, so ref==avx2==avx512 is
- * byte-exact over a mini-batch (lane-equivalence).
+ * Constant-time guarantees:
+ *   - All RCDT scans iterate over the public table row count `entries`
+ * with a volatile accumulator barrier preventing compiler SLP gather
+ * emission, and borrow-fold into the public threshold limb (protected by
+ * INV-NOMAX).
+ *   - Pool words are selected via full-array masked OR scans guarded by
+ *     `ct_barrier_u32` / `ct_barrier_u64` value barriers (no
+ * secret-indexed memory load or conditional branch).
+ *   - Only the isochronous Gaussian rejection progress (`keep` advancing
+ *     `*coefcnt`) steers output placement; candidate magnitudes and
+ * output- indexed signs are combined branchlessly.
  */
 #include "sampler.h"
 
-#include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* (static const) */
+#include "approx_exp.h"
+#include "rcdt_tables.h"
 
 _Static_assert(sizeof(RCDT_NOISE_S) / sizeof(RCDT_NOISE_S[0]) ==
                    RCDT_NOISE_S_ENTRIES,
@@ -122,76 +33,20 @@ _Static_assert(sizeof(RCDT_NOISE_E) / sizeof(RCDT_NOISE_E[0]) ==
                    RCDT_NOISE_E_ENTRIES,
                "RCDT_NOISE_E_ENTRIES must match the sigma_2 table");
 
-/*
- * ===================== CT-1 HARDENING (gather defense) =================
- *
- * The scans below (cdt_scan96 / noise_magnitude_batch / gauss_finalize)
- * are data-independent linear sweeps over the PUBLIC RCDT table length and
- * the SEQUENTIAL PRNG byte buffer (the loop index s is a public sample
- * counter; rand+base is a public sequential offset, never a secret-derived
- * index). They are source-level constant-time.  But the constant-time
- * policy is explicit: "do NOT rely on the compiler to preserve
- * constant-time."  Some compilers AUTO-VECTORIZE the per-sample LE32 limb
- * reads into a SIMD GATHER -- e.g.
- *
- *     clang -Os -march=skylake (and newer clang baselines under -mavx2)
- *
- * re-emits `vpgatherqd` over the rand buffer with a vectorized PUBLIC
- * sequential offset (verified: the gather index is
- * group*96+lane*4+{0,32,64} built from the public loop counter; the secret
- * limb VALUES are the loaded data, the ADDRESS is public).  So this is a
- * BENIGN public-index vectorization, NOT a secret-index leak.  But the
- * machine-code CT scanner (tools/ct_scan.py) cannot prove the index is
- * public, so it conservatively (and correctly, per the constant-time
- * policy) FLAGS any gather/scatter in a secret-handling object as a
- * VIOLATION.
- *
- * Fix: the gather is the OUTER per-sample loop being SLP-vectorized to
- * pack 8 independent samples and gather their rand reads.  We force the
- * scan to stay scalar by carrying the per-sample accumulator in a
- * `volatile` int32_t: C99 6.7.3 makes each `z += b` a real side-effecting
- * memory op the optimizer may NOT remove, reorder, or pack across lanes,
- * so the samples are no longer provably independent and NO compiler
- * (gcc/clang x -O0..-O3,-Os) emits a gather/scatter for the scan.  (A
- * volatile view of the rand *bytes* is NOT sufficient -- clang -Os
- * re-gathers the volatile bytes; the loop-carried volatile dependency is
- * what defeats it.)  This is C99 + -Wpedantic clean -- NO GNU inline
- * __asm__ (which warns under -Wpedantic and would break the Reference
- * -Werror gate); `volatile` is ISO C.  The arithmetic is unchanged -- z
- * accumulates the SAME {0,1} adds in the SAME order -- so the result is
- * bit-exact (KAT-neutral); only the instruction selection (scalar loads
- * instead of a gather) changes.  On the mandated gcc -O2/-O3 production
- * build the scan was already scalar, so the barrier costs ~0; under clang
- * -Os it is FASTER (it avoids the slow gather).
- */
-
-/*
- * cdt_scan96 -- scalar borrow-FOLD RCDT scan over an arbitrary public
- * table.
- *
- * Reads the grouped 12-byte-per-sample layout: for sample s, group = s>>3,
- * lane = s&7, and the three 32-bit limbs are at byte offsets
- * group*96 + lane*4 + {0, 32, 64}.  Each group of 8 samples occupies 96
- * bytes (8 lanes x 3 limbs x 4 bytes).  Writes `batch` int32 magnitudes to
- * `out` in sample order.  This is the exact byte schedule the SIMD forks
- * consume (byte-exact), so a scalar mini-batch is byte-identical to the
- * SIMD over the same buffer.
- */
 /* #{i < entries : v <_u Z[i]} for the 96-bit word v = v0 + 2^32 v1 + 2^64
- * v2 (borrow-FOLD compare, exact under INV-NOMAX).  The volatile
- * accumulator is the gather barrier (CT-1; see the gather-defense block at
- * the top of this file). */
+ * v2 (borrow-fold compare, exact under INV-NOMAX).  The volatile
+ * accumulator prevents auto-vectorization into SIMD gathers on sequential
+ * byte loads. */
 static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
                            const uint32_t Z[][3], int entries)
 {
     volatile int32_t z = 0;
     int i;
     for (i = 0; i < entries; i++) {
-        /* borrow-FOLD: b folds into the THRESHOLD (exact, INV-NOMAX) */
-        uint32_t b = ct_lt_u32(v0, Z[i][0]); /* b0 = [v0 <_u Z0]     */
-        b = ct_lt_u32(v1, Z[i][1] + b);      /* b1 = [v1 <_u Z1+b0]  */
-        b = ct_lt_u32(v2, Z[i][2] + b);      /* b2 = [v2 <_u Z2+b1]  */
-        z = z + (int32_t)b;                  /* unconditional += b   */
+        uint32_t b = ct_lt_u32(v0, Z[i][0]);
+        b = ct_lt_u32(v1, Z[i][1] + b);
+        b = ct_lt_u32(v2, Z[i][2] + b);
+        z = z + (int32_t)b;
     }
     return z;
 }
@@ -204,89 +59,12 @@ void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
         int group = s >> 3;
         int lane = s & 7;
         int base = group * 96 + lane * 4;
-        /* full 32-bit limb loads -- NO 31-bit mask (the 96-bit upgrade).
-         */
         out[s] = cdt_count96(load_le32(rand + base + 0),
                              load_le32(rand + base + 32),
                              load_le32(rand + base + 64), Z, entries);
     }
 }
 
-/* ===================================================================== *
- *  SampleY pool format (sampler.h): pool load, CDT and Bernoulli words   *
- * ===================================================================== */
-void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
-{
-    const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
-    const uint64_t tmask = ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
-    int k;
-    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
-        p->s_lo[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k);
-        p->s_hi[k] = load_le32(rand + SAMPLE_Y_POOL_S_WORD_BYTES * k + 4);
-    }
-    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
-        const uint8_t *w = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
-        p->t[k] = ((uint64_t)load_le32(w) | ((uint64_t)w[4] << 32) |
-                   ((uint64_t)w[5] << 40)) &
-                  tmask;
-    }
-    p->cnt_s = p->cnt_t = p->exhausted = 0;
-}
-
-/* Wide base sampler (RCDT_Z, sigma_s = 825/256) over one mini-batch: the
- * high limb is the fresh f of the candidate word, the two low limbs are
- * the CDT pool word the candidate takes (only read by the compare when f
- * ties with a row's high limb, i.e. when the candidate is ambiguous). */
-void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
-{
-    int j;
-    for (j = 0; j < GAUSS_BATCH; j++) {
-        uint32_t f = load_le32(batch + SAMPLE_Y_CAND_BYTES * j + 4);
-        uint32_t amb =
-            cdt_top_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
-        uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
-                                 SAMPLE_Y_POOL_S_WORDS);
-        uint32_t v0 =
-            pool_select_u32(pool->s_lo, SAMPLE_Y_POOL_S_WORDS, idx);
-        uint32_t v1 =
-            pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx);
-        x_out[j] = cdt_count96(v0, v1, f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
-    }
-}
-
-/* Bernoulli words: U = u_h * 2^41 + low, low = the Bernoulli pool word the
- * candidate takes; it decides U < p_hat only when u_h == p_hat >> 41. */
-void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
-                     const uint64_t *p_hat, gauss_pool *pool)
-{
-    const uint32_t hmask = ((uint32_t)1 << SAMPLE_Y_EXP_FRESH_BITS) - 1u;
-    int j;
-    for (j = 0; j < GAUSS_BATCH; j++) {
-        uint32_t uh =
-            (load_le32(batch + SAMPLE_Y_CAND_BYTES * j) >> 1) & hmask;
-        uint32_t amb = ct_is_zero_u32(
-            uh ^ (uint32_t)(p_hat[j] >> SAMPLE_Y_EXP_POOL_BITS));
-        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
-                                 SAMPLE_Y_POOL_T_WORDS);
-        u_out[j] = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
-                   pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
-    }
-}
-
-/* Keygen secret-noise magnitude scan (RCDT_NOISE_S / RCDT_NOISE_E),
- * NOISE_BATCH samples.  Returns RAW unsigned magnitudes; the caller
- * applies the sign and the 1/2 zero-fold rejection from the tail bytes.
- *
- * KEYGEN-NOISE PIPELINE CONTRACT (the caller owns the loop; this file owns
- * the magnitude + this contract).  Per candidate j, the caller reads a
- * 2-bit tail field  f = (tailp[j>>2] >> (2*(j&3))) & 3  (bit0 = sign, bit1
- * = zero-fold, LSB-first; NOISE_TAIL_BYTES = NOISE_BATCH/4 bytes consumed
- * up front, independent of the cnt==N break, so all backends advance
- * identically), then: reject   = ct_is_zero_u32(m[j]) & (f >> 1); //
- * reject z==0 w.p. 1/2 r[cnt]   = ct_sel_i32(f & 1, -m[j], m[j]);     //
- * apply sign cnt     += 1 ^ reject; The induced post-zero-fold SIGNED
- * stddev (the binding SK metric) is pinned per sigma in
- * tools/log/rcdt_tables.txt (0.85 -> -2^-15.98, the largest gap). */
 void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
                            const uint32_t Z[][3], int entries)
 {
@@ -294,46 +72,100 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
 }
 
 /* ===================================================================== *
- *  Wide-Gaussian per-candidate finalize (SampleDGauss step 5-8)         *
- * ===================================================================== *
- * See the contract in sampler.h.  Constant-time decomposition:
- *
- *   cand   = WIDE_K*x + y               (= 256x + y, the candidate |z|)
- *   u      = resolved 64-bit Bernoulli word (gauss_resolve_u)
- *   accept = ct_lt_u64(u, p_hat)        (spec step 6: keep iff u < p_hat)
- *   z0     = ct_is_zero(cand)           (the z==0 fold branch)
- *
- * Zero-fold (spec step 7): a z==0 candidate value 0 is identical for both
- * signs, so emitting it for BOTH would double its mass.  The independent
- * candidate fold bit supplies the required 1/2 decision.  For z != 0 the
- * output sign bit only chooses +/-.
- *
- *   keep   = accept & ~(z0 & fold_bit)
- *   *out   = ct_sel_i32(sign_bit, -cand, cand)
- *
- * All operations are data-independent (the only data-dependent quantity
- * that escapes is the {0,1} accept count -- the standard, whitelisted
- * BLISS/Gaussian rejection-timing leak; the value, sign and fold are
- * branchless).  No table, no division, no float.
- */
-static uint64_t ct_lt_u64(uint64_t a, uint64_t b)
+ *  SampleY pool format: pool load, 24+72-bit CDT, Q63 threshold & tail  *
+ * ===================================================================== */
+
+void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
-    /* Branchless unsigned less-than, exact for all 64-bit a,b with no
-     * 128-bit type.  Standard Hacker's-Delight identity:
-     *   a <_u b  iff  bit 63 of  ( a ^ ((a ^ b) | ((a - b) ^ b)) )  is 1.
-     * Returns 0 or 1. */
-    uint64_t t = a ^ ((a ^ b) | ((a - b) ^ b));
-    return (t >> 63) & 1u;
+    const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    int k;
+    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
+        const uint8_t *sp = rand + SAMPLE_Y_POOL_S_WORD_BYTES * k;
+        p->s_lo[k] = load_le32(sp);
+        p->s_mid[k] = load_le32(sp + 4);
+        p->s_hi[k] = (uint32_t)sp[8];
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
+        const uint8_t *wp = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
+        p->t[k] =
+            (uint64_t)load_le32(wp) | ((uint64_t)load_le16(wp + 4) << 32);
+    }
+    p->cnt_s = 0;
+    p->cnt_t = 0;
+    p->exhausted = 0;
+    gauss_pool_prepare(p);
 }
 
-int gauss_finalize(int32_t *out, int32_t x, int32_t y, uint64_t p_hat,
-                   uint64_t u, uint32_t sign_bit, uint32_t fold_bit)
+void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
+                    gauss_pool *pool)
 {
-    int32_t cand = WIDE_K * x + y;                   /* 256x + y */
-    uint32_t accept = (uint32_t)ct_lt_u64(u, p_hat); /* u < p_hat */
-    uint32_t z0 = ct_is_zero_u32((uint32_t)cand);    /* cand == 0 */
-    /* zero-fold uses the independent candidate fold bit. */
-    uint32_t keep = accept & (1u ^ (z0 & (fold_bit & 1u)));
-    *out = ct_sel_i32(sign_bit & 1u, -cand, cand);
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        uint32_t f = load_le24(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
+        uint32_t amb =
+            cdt_top24_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+        uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_S_WORDS);
+        uint32_t v0 =
+            pool_select_u32(pool->s_lo, SAMPLE_Y_POOL_S_WORDS, idx);
+        uint32_t v1 =
+            pool_select_u32(pool->s_mid, SAMPLE_Y_POOL_S_WORDS, idx);
+        uint32_t v2 =
+            pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx) |
+            (f << 8);
+        x_out[j] = cdt_count96(v0, v1, v2, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+    }
+}
+
+void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
+                            const uint8_t *y)
+{
+    int j;
+    for (j = 0; j < GAUSS_BATCH; j++) {
+        thr[j] = shuttle_exp63_thr((uint32_t)x[j], (uint32_t)y[j]);
+    }
+}
+
+int gauss_finalize(int32_t *out, uint32_t x, uint32_t y, uint64_t thr63,
+                   uint32_t w16, uint64_t tail_lo, uint32_t sign_bit)
+{
+    const uint64_t tmask = (UINT64_C(1) << SAMPLE_Y_TAIL_POOL_BITS) - 1u;
+    int32_t cand = (int32_t)((x << 8) | (y & 0xFFu));
+    uint32_t fold = w16 & 1u;
+    uint64_t u_h = (uint64_t)((w16 >> 1) & 0x7FFFu);
+    uint64_t u = (u_h << SAMPLE_Y_TAIL_POOL_BITS) | (tail_lo & tmask);
+    uint32_t accept = ct_lt_u64(u, thr63); /* ct: no branch */
+    uint32_t z0 = ct_is_zero_u32((uint32_t)cand);
+    uint32_t keep = accept & (1u ^ (z0 & fold));      /* ct: no branch */
+    *out = ct_select_i32(sign_bit & 1u, -cand, cand); /* ct: no branch */
     return (int)keep;
+}
+
+int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
+                         const int32_t *x, const uint8_t *y,
+                         const uint64_t *thr, const uint8_t *rej,
+                         const uint8_t *signs, gauss_pool *pool)
+{
+    int j;
+    if (*coefcnt >= len) {
+        return 0;
+    }
+    for (j = 0; j < GAUSS_BATCH && *coefcnt < len; j++) {
+        uint32_t w16 =
+            load_le16(rej + (size_t)SAMPLE_Y_TAIL_FRESH_BYTES * (size_t)j);
+        uint32_t amb = tail_ambiguous(w16, thr[j]);
+        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
+                                 SAMPLE_Y_POOL_T_WORDS);
+        uint64_t tail_lo =
+            pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
+        uint32_t sgn =
+            (uint32_t)(signs[*coefcnt >> 3] >> (*coefcnt & 7u)) & 1u;
+        int32_t val;
+        int keep = gauss_finalize(&val, (uint32_t)x[j], (uint32_t)y[j],
+                                  thr[j], w16, tail_lo, sgn);
+        if (keep) {
+            r[(*coefcnt)++] = val;
+        }
+    }
+    return j;
 }

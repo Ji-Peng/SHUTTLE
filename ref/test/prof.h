@@ -2,28 +2,29 @@
  * prof.h -- macro-gated profiling probes for the SHUTTLE KeyGen / Sign /
  * Verify path.
  *
- * Two independent, opt-in instrumentation systems (BOTH no-ops unless their
- * macro is defined, so a normal / KAT / CT build is byte-identical and
- * zero-cost -- this is the load-bearing invariant: the probes must never
- * perturb the production data path, and `make check-kat` must
+ * Two independent, opt-in instrumentation systems (BOTH no-ops unless
+ * their macro is defined, so a normal / KAT / CT build is byte-identical
+ * and zero-cost -- this is the load-bearing invariant: the probes must
+ * never perturb the production data path, and `make check-kat` must
  * reproduce the recorded hashes after the probes are inserted):
  *
  *   -DPROF_TIME : per-component cycle accounting.  Disjoint regions are
  *      timed with PROF_START / PROF_STOP (rdtscp).  Top-level buckets sum
  *      to the per-primitive total; sub-buckets (SampleY internals, NTT
- *      stages, IRS SamplerU/ApproxLog) are reported as a breakdown of their
- *      parent.  (The ~50-cycle rdtscp probe overhead is reported and
+ *      stages, IRS SamplerU/ApproxLog) are reported as a breakdown of
+ * their parent.  (The ~50-cycle rdtscp probe overhead is reported and
  *      matters only for the very hot inner buckets.)
  *
- *   -DPROF_RAND : randomness accounting.  PROF_CTX sets the current "who is
- *      pulling randomness" context; PROF_SQ -- dropped into the XOF squeeze
+ *   -DPROF_RAND : randomness accounting.  PROF_CTX sets the current "who
+ * is pulling randomness" context; PROF_SQ -- dropped into the XOF squeeze
  *      functions (symmetric.c) -- tallies the squeezed bytes against that
  *      context; PROF_USE tallies fine per-field consumption inside the
  *      samplers.  The per-context bytes/sig table directly exposes whether
  *      any XOF buffer is over-squeezed (the design-doc PRNG-waste concern:
  *      NGCC SM3 squeezes 32 B/SM3-block, SHA3 168 B/SHAKE128-block).
  *
- * `make profile` (-DPROF_TIME -DPROF_RAND) builds + runs test/speed_profile.c.
+ * `make profile` (-DPROF_TIME -DPROF_RAND) builds + runs
+ * test/speed_profile.c.
  *
  * The PT_ / PC_ / PU_ enum bucket sets below diverge from a
  * Dilithium-style bucket layout where SHUTTLE's algorithm differs (the
@@ -38,7 +39,7 @@
  *       the rANS encode (the variable-cost block, the only source of
  *       sign's tail);
  *   (4) PT_SAMPLE_Y children are PT_G_SHAKE / PT_G_BASESAMP (96-bit CDT,
- *       the table invariant) / PT_G_APPROXEXP (t7d8 Q64 Bernoulli) /
+ *       the table invariant) / PT_G_APPROXEXP (exp63 Q63 Bernoulli) /
  *       PT_G_FINAL (fold/sign, the output-indexed sign convention);
  *   (5) Verify's PT_VF_MATMUL reconstructs over only 1+ELL columns (the
  *       A1-hat asymmetry: Verify omits the 2 I_m block), so it is
@@ -50,15 +51,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ---- PROF_TIME buckets (order = report order; parents precede children) ---- */
+/* ---- PROF_TIME buckets (order = report order; parents precede children)
+ * ---- */
 enum {
     /* ===== SIGN ===== */
     PT_SETUP = 0, /* skDecode / tr / mu derivation (XOF)                 */
     PT_EXPAND_A,  /* ExpandA: uniform A-hat (NTT domain), tag 0x02       */
     PT_SAMPLE_Y,  /* parent: SampleY (wide Gaussian y-vector)            */
     PT_G_SHAKE,   /*   child: XOF squeeze (SM3/Keccak) for SampleY       */
-    PT_G_BASESAMP,/*   child: BaseSampler 96-bit CDT (sigma_s)           */
-    PT_G_APPROXEXP,/*  child: ApproxExp Bernoulli accept (t7d8 Q64)      */
+    PT_G_BASESAMP,  /*   child: BaseSampler 96-bit CDT (sigma_s)  */
+    PT_G_APPROXEXP, /*  child: ApproxExp Bernoulli accept (exp63 Q63) */
     PT_G_FINAL,   /*   child: fold/sign/finalize + y-unpack              */
     PT_COMMIT,    /* parent: commitment w = A y mod 2q (NTT mat-mul)     */
     PT_NTT_FWD,   /*   child: forward NTT                                */
@@ -74,13 +76,13 @@ enum {
     PT_RANS,      /* rANS encode (the variable-cost block)               */
     PT_PACK,      /* sigEncode / byte layout (excl. rANS arithmetic)     */
     /* ===== KEYGEN ===== */
-    PT_KG_EXPAND_A,  /* ExpandA in keygen                                */
-    PT_KG_NOISE,     /* ExpandS: sample s, e (BaseSampler small sigma)   */
-    PT_KG_BPRODUCT,  /* b_0 = a_gen + iNTT(A-hat o NTT(s)) + e           */
-    PT_KG_ROUNDB,    /* b = RoundB(b_0); e' = e + (b - b_0)              */
-    PT_KG_STRETCH,   /* StretchS(1, s, e')                               */
-    PT_KG_NORM,      /* norm-window gate [B_k', B_k]                     */
-    PT_KG_PACK,      /* pkEncode / skEncode / tr                         */
+    PT_KG_EXPAND_A, /* ExpandA in keygen                                */
+    PT_KG_NOISE,    /* ExpandS: sample s, e (BaseSampler small sigma)   */
+    PT_KG_BPRODUCT, /* b_0 = a_gen + iNTT(A-hat o NTT(s)) + e           */
+    PT_KG_ROUNDB,   /* b = RoundB(b_0); e' = e + (b - b_0)              */
+    PT_KG_STRETCH,  /* StretchS(1, s, e')                               */
+    PT_KG_NORM,     /* norm-window gate [B_k', B_k]                     */
+    PT_KG_PACK,     /* pkEncode / skEncode / tr                         */
     /* ===== VERIFY ===== */
     PT_VF_UNPACK,    /* unpack pk + sigDecode (rANS decode + checks)     */
     PT_VF_SETUP,     /* tr / mu derivation                              */
@@ -104,7 +106,8 @@ enum {
     PC_NCTX
 };
 
-/* ---- PROF_USE fine consumption (within the samplers; catches PRNG waste) ---- */
+/* ---- PROF_USE fine consumption (within the samplers; catches PRNG waste)
+ * ---- */
 enum {
     PU_SIGNS = 0, /* OUTPUT-indexed sign bits                */
     PU_SIGMA_S,   /* BaseSampler RCDT draws (sigma_s)        */

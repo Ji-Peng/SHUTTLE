@@ -1,95 +1,108 @@
 #!/usr/bin/env python3
-"""gauss_ref.py -- ApproxExp Q64 kernel + wide-Gaussian (SampleY) and keygen
-noise (ExpandS) sampler mirrors for the SHUTTLE Python reference.
+"""gauss_ref.py -- SampleY (exp63 Q63 + single-stream pool format) and ExpandS
+(keygen noise) sampler mirrors for the SHUTTLE Python reference.
 
 Byte/value-exact to:
-  - ref/approx_exp.h / tools/approx_exp_poly.h  (shuttle_exp_accept_poly_q64)
-  - ref/sampler.c                               (gauss_finalize, the zero-fold)
-  - ref/polyvec.c  gauss_stream_chunk / noise_minibatch  (the mini-batch byte
-    schedule: up-front sign bits and pool, LE64 candidate words, K6/K8/K9)
-
-The ApproxExp coefficients are parsed from the committed
-tools/approx_exp_poly.h (no re-derivation -> no new magic numbers).  The
-fixed-point arithmetic mirrors the C kernel EXACTLY (signed __int128
-arithmetic right-shift = floor; the squaring uses the UNSIGNED high-half).
+  - ref/approx_exp.h / tools/approx_exp_poly.h  (shuttle_exp63_thr)
+  - ref/sampler.h / ref/sampler.c               (gauss_pool_load, sampler_sigma2,
+                                                 gauss_finalize_batch)
+  - ref/polyvec.h / ref/polyvec.c               (sample_y_stream, noise_minibatch)
 """
 import os
 import re
 
-from params import params
 from sampler_ref import cdt_scan96, rcdt_tables
+import xof_ref
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _TOOLS = os.path.normpath(os.path.join(_HERE, ".."))
 EXP_H = os.path.join(_TOOLS, "approx_exp_poly.h")
 
+_M32 = (1 << 32) - 1
 _M64 = (1 << 64) - 1
-_M128 = (1 << 128) - 1
+
+_EXP63 = None
 
 
-def _s128(x):
-    """interpret a Python int as a signed 128-bit two's-complement value."""
-    x &= _M128
-    return x - (1 << 128) if x >= (1 << 127) else x
-
-
-def _high64_s128(a, b):
-    """shuttle_high64_s128: (int128)((a * (int128)b) >> 64), arithmetic >>64."""
-    prod = _s128(a) * b            # exact Python big int
-    return prod >> 64              # Python >> on a negative int = arithmetic
-
-
-def _high64_u64(a, b):
-    """shuttle_high64_u64: ((u128)a * (u128)b) >> 64 (unsigned)."""
-    return ((a & _M64) * (b & _M64)) >> 64
-
-
-# ---- ApproxExp coefficients (parsed from approx_exp_poly.h) ----
-_EXP_COEFF = None
-
-
-def _exp_coeffs():
-    global _EXP_COEFF
-    if _EXP_COEFF is None:
+def _load_exp63():
+    global _EXP63
+    if _EXP63 is None:
         txt = open(EXP_H).read()
-        m = re.search(r"kShuttleExpPolyCoeff\[8\]\s*=\s*\{(.*?)\};", txt, re.S)
-        _EXP_COEFF = [int(v) for v in re.findall(r"INT64_C\((-?\d+)\)", m.group(1))]
-        assert len(_EXP_COEFF) == 8, _EXP_COEFF
-    return _EXP_COEFF
+
+        def u64_macro(name):
+            m = re.search(rf"#\s*define\s+{name}\s+UINT64_C\((0x[0-9A-Fa-f]+|\d+)\)", txt)
+            assert m, f"missing {name} in {EXP_H}"
+            return int(m.group(1), 0)
+
+        def int_macro(name):
+            m = re.search(rf"#\s*define\s+{name}\s+(\d+)", txt)
+            assert m, f"missing {name} in {EXP_H}"
+            return int(m.group(1))
+
+        def u64_array(name):
+            m = re.search(rf"{name}\[\d+\]\s*=\s*\{{(.*?)\}};", txt, re.S)
+            assert m, f"missing {name} in {EXP_H}"
+            return [int(v, 0) for v in re.findall(r"UINT64_C\((0x[0-9A-Fa-f]+|\d+)\)", m.group(1))]
+
+        _EXP63 = {
+            "BETA": int_macro("SHUTTLE_EXP63_BETA"),
+            "B": int_macro("SHUTTLE_EXP63_B"),
+            "DEG": int_macro("SHUTTLE_EXP63_DEGREE"),
+            "I80": u64_macro("SHUTTLE_EXP63_I80"),
+            "RCP": u64_macro("SHUTTLE_EXP63_RCP"),
+            "LB": u64_macro("SHUTTLE_EXP63_LB"),
+            "T": u64_array("SHUTTLE_EXP63_T"),
+            "C": u64_array("SHUTTLE_EXP63_C"),
+        }
+    return _EXP63
 
 
-def approx_exp_accept_q64(x, y):
-    """shuttle_exp_accept_poly_q64(int x, int y) -> uint64 Q64 threshold.
-    Degree-8 Horner in a signed Q64 accumulator, then 7 unsigned squarings."""
-    c = _exp_coeffs()
-    n = (y & _M64) * ((y + 512 * x) & _M64) & _M64   # uint64 n = y*(y+512x)
-    s_q63 = (n << 40) & _M64                          # int64 s_q63 = n<<40
-    s_q63 = s_q63 - (1 << 64) if s_q63 >= (1 << 63) else s_q63  # to signed int64
-    acc = c[7]
-    for k in (6, 5, 4, 3, 2, 1, 0):
-        acc = c[k] + _high64_s128(acc, s_q63) * 2
-    acc = _M64 + _high64_s128(acc, s_q63) * 2          # C_0 = UINT64_MAX literal
-    v = acc & _M64                                     # (uint64)acc
-    for _ in range(7):
-        v = _high64_u64(v, v)
-    return v & _M64
+def _mulh3(a, b):
+    ah, al = (a >> 32) & _M32, a & _M32
+    bh, bl = (b >> 32) & _M32, b & _M32
+    return (ah * bh + ((ah * bl) >> 32) + ((al * bh) >> 32)) & _M64
 
 
-# ---- gauss_finalize (sampler.c) ----
+def shuttle_gauss_a_q60(x, y):
+    c = _load_exp63()
+    num = (y & 0xFF) * ((y & 0xFF) + (x << 9))
+    return (num * c["I80"]) >> 20
+
+
+def shuttle_approx_exp63(a_q60):
+    c = _load_exp63()
+    beta = c["BETA"]
+    b = c["B"]
+    deg = c["DEG"]
+    v = (a_q60 >> 32) * (c["RCP"] >> 32)
+    m = ((v + (1 << 53) - 1) >> 53) + (b - 1)
+    n, j = m >> beta, m & (b - 1)
+    x_res = ((m * c["LB"] - (a_q60 << (beta + 4))) >> beta) & _M64
+    p = c["C"][deg]
+    for k in range(deg - 1, -1, -1):
+        p = (_mulh3(p, x_res) + c["C"][k]) & _M64
+    w = _mulh3(p, c["T"][j])
+    return ((w << 1) & _M64) >> n
+
+
+def shuttle_exp63_thr(x, y):
+    """Exact mirror of ref/approx_exp.h shuttle_exp63_thr(x, y)."""
+    return shuttle_approx_exp63(shuttle_gauss_a_q60(x, y))
+
+
 def _ct_lt_u64(a, b):
     return 1 if (a & _M64) < (b & _M64) else 0
 
 
-def gauss_finalize(x, y, p_hat, tail8, sign_bit, fold_bit=0):
-    """Mirror ref/sampler.c gauss_finalize.  Returns (keep, out_coeff).
-    cand = 256*x + y; accept iff LE64(tail) < p_hat; z==0 zero-fold drops a
-    cand==0 candidate when the independent fold bit is 1 (halves the 0 mass)."""
-    WIDE_K = 256
-    cand = WIDE_K * x + y                        # int32 256x+y (small int)
-    u = int.from_bytes(bytes(tail8), "little")
-    accept = _ct_lt_u64(u, p_hat)
+def gauss_finalize(x, y, thr63, w16, tail_lo, sign_bit):
+    """Mirror ref/sampler.c gauss_finalize.  Returns (keep, out_coeff)."""
+    cand = (x << 8) | (y & 0xFF)
+    fold = w16 & 1
+    u_h = (w16 >> 1) & 0x7FFF
+    u = (u_h << 48) | (tail_lo & ((1 << 48) - 1))
+    accept = _ct_lt_u64(u, thr63)
     z0 = 1 if cand == 0 else 0
-    keep = accept & (1 ^ (z0 & (fold_bit & 1)))
+    keep = accept & (1 ^ (z0 & fold))
     out = -cand if (sign_bit & 1) else cand
     return keep, out
 
@@ -97,11 +110,6 @@ def gauss_finalize(x, y, p_hat, tail8, sign_bit, fold_bit=0):
 # ============================================================ #
 #  ExpandS noise mini-batch (ref/polyvec.c noise_minibatch)    #
 # ============================================================ #
-# Per noise mini-batch (NOISE_MINIBATCH_RAND_BYTES = 392):
-#   - cdt_scan96 over the noise table (NOISE_BATCH=32), 384 bytes
-#   - 8-byte 2-bit-per-candidate tail (bit0 sign, bit1 zero-fold), 4 cand/byte
-# The WHOLE 392 bytes are consumed up front (cursor advances independent of the
-# cnt==want early break).
 NOISE_BATCH = 32
 NOISE_CDT_BYTES = 384
 NOISE_TAIL_BYTES = 8
@@ -109,16 +117,14 @@ NOISE_MINIBATCH_RAND_BYTES = NOISE_CDT_BYTES + NOISE_TAIL_BYTES
 
 
 def noise_minibatch(gs, dst, want, Z, entries):
-    """Mirror ref/polyvec.c noise_minibatch: ensure 392 bytes, scan + tail,
-    append accepted signed coeffs to dst (stops at want), advance the cursor by
-    the WHOLE 392 (independent of the early break)."""
+    """Mirror ref/polyvec.c noise_minibatch."""
     gs.ensure(NOISE_MINIBATCH_RAND_BYTES)
     pos = gs.pos
     buf = gs.buf
     mag = cdt_scan96(bytes(buf[pos:pos + NOISE_CDT_BYTES]), Z, entries, NOISE_BATCH)
     tailp = pos + NOISE_CDT_BYTES
     for j in range(NOISE_BATCH):
-        f = (buf[tailp + (j >> 2)] >> (2 * (j & 3))) & 3   # bit0 sign, bit1 fold
+        f = (buf[tailp + (j >> 2)] >> (2 * (j & 3))) & 3
         reject = (1 if mag[j] == 0 else 0) & (f >> 1)
         r = -mag[j] if (f & 1) else mag[j]
         if len(dst) < want and not reject:
@@ -127,130 +133,151 @@ def noise_minibatch(gs, dst, want, Z, entries):
 
 
 # ============================================================ #
-#  SampleY wide-Gaussian mini-batch (ref/polyvec.c chunk)      #
+#  SampleY single-stream pool format (ref/sampler.h, polyvec.c)#
 # ============================================================ #
-# Pool format (ref/sampler.h).  Candidate j of a 256-byte mini-batch is the
-# LE64 word Q: bit 0 fold, bits 1..23 u_h (top 23 bits of the 64-bit
-# Bernoulli word U), bits 24..31 y, bits 32..63 f (top 32 bits of the 96-bit
-# CDT word V).  The low 64 bits of V / low 41 bits of U of an ambiguous
-# candidate (f equal to the top limb of an RCDT row; u_h == p_hat >> 41) are
-# the next unused word of the lane's CDT / Bernoulli pool.
 GAUSS_BATCH = 32
-SAMPLE_Y_CAND_BYTES = 8
-SAMPLE_Y_BATCH_BYTES = GAUSS_BATCH * SAMPLE_Y_CAND_BYTES          # 256
-EXP_FRESH_BITS = 23
-EXP_POOL_BITS = 64 - EXP_FRESH_BITS                               # 41
-POOL_S_WORDS = 8
-POOL_T_WORDS = 10
-POOL_S_BYTES = 8 * POOL_S_WORDS                                   # 64
-SAMPLE_Y_POOL_BYTES = POOL_S_BYTES + 6 * POOL_T_WORDS             # 124
-SAMPLE_Y_FIRST_BATCHES = {128: 4, 256: 7, 512: 14}
+SAMPLE_Y_CDT_FRESH_BYTES = 3
+SAMPLE_Y_CDT_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_CDT_FRESH_BYTES    # 96
+SAMPLE_Y_Y_RAND_BYTES = GAUSS_BATCH                                 # 32
+SAMPLE_Y_TAIL_FRESH_BYTES = 2
+SAMPLE_Y_TAIL_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_TAIL_FRESH_BYTES  # 64
+SAMPLE_Y_BATCH_BYTES = (
+    SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + SAMPLE_Y_TAIL_RAND_BYTES
+)  # 192
+
+SAMPLE_Y_POOL_S_WORDS = 16
+SAMPLE_Y_POOL_S_WORD_BYTES = 9
+SAMPLE_Y_POOL_S_BYTES = SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES  # 144
+SAMPLE_Y_POOL_T_WORDS = 32
+SAMPLE_Y_POOL_T_WORD_BYTES = 6
+SAMPLE_Y_POOL_T_BYTES = SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES  # 192
+SAMPLE_Y_POOL_BYTES = SAMPLE_Y_POOL_S_BYTES + SAMPLE_Y_POOL_T_BYTES         # 336
+
+SAMPLE_Y_BATCH_CAP = {128: 73, 256: 120, 512: 231}
 
 
 class GaussPool:
-    """One lane's pool (ref/sampler.h gauss_pool): words are handed out in
-    ambiguous-candidate order; `exhausted` records an ambiguous candidate
-    that finds no word left (it then gets 0, as the C select does)."""
+    """Mirror ref/sampler.h gauss_pool (16 x 72b CDT + 32 x 48b Bernoulli)."""
 
     def __init__(self, raw):
-        self.s = [int.from_bytes(raw[8 * k:8 * k + 8], "little")
-                  for k in range(POOL_S_WORDS)]
-        self.t = [int.from_bytes(raw[POOL_S_BYTES + 6 * k:POOL_S_BYTES + 6 * k + 6],
-                                 "little") & ((1 << EXP_POOL_BITS) - 1)
-                  for k in range(POOL_T_WORDS)]
+        assert len(raw) == SAMPLE_Y_POOL_BYTES
+        self.s = [
+            int.from_bytes(raw[9 * k:9 * k + 9], "little")
+            for k in range(SAMPLE_Y_POOL_S_WORDS)
+        ]
+        tp = SAMPLE_Y_POOL_S_BYTES
+        self.t = [
+            int.from_bytes(raw[tp + 6 * k:tp + 6 * k + 6], "little")
+            for k in range(SAMPLE_Y_POOL_T_WORDS)
+        ]
         self.cnt_s = 0
         self.cnt_t = 0
         self.exhausted = 0
 
     def take_s(self, amb):
-        w = self.s[self.cnt_s] if self.cnt_s < POOL_S_WORDS else 0
+        w = self.s[self.cnt_s] if self.cnt_s < SAMPLE_Y_POOL_S_WORDS else 0
         if amb:
-            if self.cnt_s >= POOL_S_WORDS:
+            if self.cnt_s >= SAMPLE_Y_POOL_S_WORDS:
                 self.exhausted = 1
             self.cnt_s += 1
         return w
 
     def take_t(self, amb):
-        w = self.t[self.cnt_t] if self.cnt_t < POOL_T_WORDS else 0
+        w = self.t[self.cnt_t] if self.cnt_t < SAMPLE_Y_POOL_T_WORDS else 0
         if amb:
-            if self.cnt_t >= POOL_T_WORDS:
+            if self.cnt_t >= SAMPLE_Y_POOL_T_WORDS:
                 self.exhausted = 1
             self.cnt_t += 1
         return w
 
 
+class SampleYStream:
+    """Lane-major L x U stream over XOF(0x08 || seedY || LE8(j))."""
+
+    def __init__(self, sha3, seedY):
+        self.lanes_n = 8 if sha3 else 16
+        self.unit = 136 if sha3 else 128
+        self.ctxs = [
+            xof_ref.xof256_init(sha3, bytes([0x08]) + bytes(seedY) + bytes([j]))
+            for j in range(self.lanes_n)
+        ]
+        self.next_lane = 0
+        self.buf = bytearray()
+        self.pos = 0
+
+    def ensure(self, need):
+        while len(self.buf) - self.pos < need:
+            self.buf += self.ctxs[self.next_lane].squeeze(self.unit)
+            self.next_lane = (self.next_lane + 1) & (self.lanes_n - 1)
+
+    def read(self, n):
+        self.ensure(n)
+        out = bytes(self.buf[self.pos:self.pos + n])
+        self.pos += n
+        return out
+
+
 def rcdt_values(Z):
-    """96-bit RCDT thresholds as integers."""
     return [r[0] | (r[1] << 32) | (r[2] << 64) for r in Z]
 
 
-def gauss_batch(batch, pool, Zv):
-    """Decode one mini-batch: returns per-candidate (x, y, p_hat, u, fold).
-    x = #{i : V < Z_i} with V = f * 2^64 + low (plain integer compare)."""
-    tops = {z >> 64 for z in Zv}
-    out = []
-    xs = []
-    for j in range(GAUSS_BATCH):
-        q = int.from_bytes(batch[8 * j:8 * j + 8], "little")
-        f = q >> 32
-        low = pool.take_s(f in tops)
-        V = (f << 64) | low
-        xs.append(sum(1 for z in Zv if V < z))
-    for j in range(GAUSS_BATCH):
-        q = int.from_bytes(batch[8 * j:8 * j + 8], "little")
-        fold = q & 1
-        uh = (q >> 1) & ((1 << EXP_FRESH_BITS) - 1)
-        y = (q >> 24) & 0xFF
-        ph = approx_exp_accept_q64(xs[j], y)
-        lo = pool.take_t(uh == (ph >> EXP_POOL_BITS))
-        u = (uh << EXP_POOL_BITS) | lo
-        out.append((xs[j], y, ph, u, fold))
-    return out
+def sample_y_stream_vec(ys, total, cap, Z):
+    """Mirror ref/polyvec.c sample_y_stream_vec."""
+    sign_bytes = (total + 7) // 8
+    signs = ys.read(sign_bytes)
+    pool = GaussPool(ys.read(SAMPLE_Y_POOL_BYTES))
+    zv = rcdt_values(Z)
+    tops = {z >> 72 for z in zv} | {0}
 
-
-def gauss_chunk(gs, count, Z):
-    """Mirror ref/polyvec.c gauss_stream_chunk over a GaussStream `gs`.
-    Returns (list of `count` accepted wide-Gaussian coeffs, exhausted)."""
     dst = []
-    signbytes = (count + 7) // 8
-    gs.ensure(gs.block)
-    signs = bytes(gs.buf[gs.pos:gs.pos + signbytes]) + bytes(8)
-    gs.pos += signbytes
-    pool = GaussPool(bytes(gs.buf[gs.pos:gs.pos + SAMPLE_Y_POOL_BYTES]))
-    gs.pos += SAMPLE_Y_POOL_BYTES
-    Zv = rcdt_values(Z)
-    coefcnt = 0
-    dummy = count - (1 if count != 0 else 0)
-    while coefcnt < count:
-        gs.ensure(SAMPLE_Y_BATCH_BYTES)
-        batch = bytes(gs.buf[gs.pos:gs.pos + SAMPLE_Y_BATCH_BYTES])
-        for (x, y, ph, u, fold) in gauss_batch(batch, pool, Zv):
-            idx = dummy if coefcnt == count else coefcnt       # safe sign index
+    batches = 0
+    while len(dst) < total and batches < cap:
+        batch = ys.read(SAMPLE_Y_BATCH_BYTES)
+        xs = []
+        for j in range(GAUSS_BATCH):
+            f = int.from_bytes(batch[3 * j:3 * j + 3], "little")
+            low = pool.take_s(f in tops)
+            v = (f << 72) | low
+            xs.append(sum(1 for z in zv if v < z))
+        yv = batch[96:128]
+        thr = [shuttle_exp63_thr(xs[j], yv[j]) for j in range(GAUSS_BATCH)]
+        for j in range(GAUSS_BATCH):
+            if len(dst) >= total:
+                break
+            w16 = int.from_bytes(batch[128 + 2 * j:128 + 2 * j + 2], "little")
+            uh = (w16 >> 1) & 0x7FFF
+            tail_lo = pool.take_t(uh == (thr[j] >> 48))
+            idx = len(dst)
             sgn = (signs[idx >> 3] >> (idx & 7)) & 1
-            keep, r = gauss_finalize(x, y, ph, u.to_bytes(8, "little"), sgn, fold)
-            if keep and coefcnt < count:
-                dst.append(r)
-                coefcnt += 1
-        gs.pos += SAMPLE_Y_BATCH_BYTES
-    return dst, pool.exhausted
+            keep, val = gauss_finalize(xs[j], yv[j], thr[j], w16, tail_lo, sgn)
+            if keep:
+                dst.append(val)
+        batches += 1
+
+    exhausted = 1 if (pool.exhausted != 0 or len(dst) < total) else 0
+    return dst, exhausted
+
+
+def sample_y_vec(sha3, set_id, seedY, Z, n, kvec):
+    ys = SampleYStream(sha3, seedY)
+    total = kvec * n
+    flat, exhausted = sample_y_stream_vec(ys, total, SAMPLE_Y_BATCH_CAP[set_id], Z)
+    if len(flat) < total:
+        flat = flat + [0] * (total - len(flat))
+    return [flat[i * n:(i + 1) * n] for i in range(kvec)], exhausted
 
 
 def _selftest():
-    # exp(0,0) -> p_hat ~ 2^64-1 (exp(0)=1; the fixed-point squaring lands a
-    # few ULP below the literal max -- this is the EXACT C kernel output, not
-    # 2^64-1, and is cross-checked against the C oracle).
-    p00 = approx_exp_accept_q64(0, 0)
-    assert p00 >= _M64 - 0x100, hex(p00)
-    # exp at the minimum (x=36,y=255) is a small positive value < 2^64.
-    pmin = approx_exp_accept_q64(36, 255)
-    assert 0 < pmin < (1 << 62), hex(pmin)
-    # zero-fold: cand=0, fold=1 -> drop even if accept.
-    keep, out = gauss_finalize(0, 0, _M64, bytes(8), 1, 1)
+    t00 = shuttle_exp63_thr(0, 0)
+    assert t00 >= (1 << 63), hex(t00)
+    tmin = shuttle_exp63_thr(36, 255)
+    assert 0 < tmin < (1 << 62), hex(tmin)
+    keep, out = gauss_finalize(0, 0, t00, 1, 0, 1)  # fold=1 -> drop z=0
     assert keep == 0 and out == 0
-    keep, out = gauss_finalize(0, 0, _M64, bytes(8), 0)
+    keep, out = gauss_finalize(0, 0, t00, 0, 0, 0)  # fold=0 -> keep z=0
     assert keep == 1 and out == 0
-    print("gauss_ref.py self-test: ApproxExp(0,0)==2^64-1, ApproxExp(36,255) "
-          "small; gauss_finalize zero-fold OK")
+    print("gauss_ref.py self-test: exp63(0,0)>=2^63, exp63(36,255) small; "
+          "gauss_finalize zero-fold OK")
     return 0
 
 

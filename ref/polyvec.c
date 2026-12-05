@@ -1,59 +1,36 @@
 /*
- * polyvec.c -- vector-level XOF-driven sampling surface (PURE SCALAR
- *              REFERENCE; the KAT oracle).
+ * polyvec.c -- vector-level XOF-driven sampling surface (scalar
+ * reference).
  *
- * Implements ExpandSeeds / ExpandSigningSeeds / ExpandA / ExpandS /
- * SampleC / SampleDGauss / SampleY.  The AVX2/AVX512 forks must be
- * byte-identical to this scalar oracle within each MODE.
+ * Implements ExpandSeeds, ExpandSigningSeeds, ExpandA, ExpandS, SampleC,
+ * and SampleY.
  *
- * Read polyvec.h FIRST for the binding NGCC-DRBG no-rate-cursor rule and
- * the 16-stream nonce layout: each logical stream is opened with ONE
- * XOF.Init (nonce = tag||seed||LE16(lane), no refill counter) and is then
- * advanced purely by repeated fixed-size XOF.Squeeze calls off the SAME
- * persisted ctx.  Under NGCC each squeeze is one SM3 DRBG Generate that
- * evolves V by one step (independent of length), so a chain of fixed-size
- * squeezes is a proper per-lane DRBG stream; the per-squeeze block size is
- * pinned identically across ref/avx2/avx512.  This is what keeps
- * ref==avx2==avx512 byte-exact and what makes the cursor advance
- * independent of any early rejection break.
- *
- * ===================================================================== *
- *  PINNED PRNG byte schedules (KAT-NORMATIVE)                            *
- * ===================================================================== *
- * ExpandSeeds        : absorb 0x00 || xi || LE16(EM) || LE32(kappa);
- *                      squeeze 5*LAMBDA/8 bytes. * ExpandSigningSeeds :
- * absorb 0x01 || K || rnd || mu || LE32(kappa);     * squeeze 2*LAMBDA/8
- * bytes.                           * ExpandA (per lane) : nonce 0x02 ||
- * seedA || LE16(t); single init    * per coeff REPEAT{ 2 bytes; a = LE
- * & (2^DQ-1) }     * UNTIL a < q.  agen chunk THEN hAgen chunk.         *
- * ExpandS (per lane) : nonce 0x03 || seedsk || LE16(t); single init      *
- *                      per coeff via a NOISE-style mini-batch: 384-byte *
- *                      grouped rho_u (cdt_scan96) + 8-byte 2-bit tail *
- *                      (bit0 sign, bit1 zero-fold), whole tail up front. *
- *                      s chunk (RCDT_NOISE_S) THEN e chunk
- * (RCDT_NOISE_E).* SampleC            : nonce 0x07 || seedC || LE16(0);
- * single init     * per draw REPEAT{ BN bytes; j = LE & (2^DN-1) }     *
- *                      UNTIL j <= i. * SampleY (per lane) : nonce 0x08 ||
- * seedY || LE16(t); single init; first squeeze: output-indexed sign bits,
- *                      the lane's 124-byte pool and the first
- * mini-batches; later squeezes: one 256-byte mini-batch of 32 LE64
- *                      candidate words (fold | u_h | y | f, sampler.h). *
+ * PRNG byte schedules (KAT-normative):
+ *   ExpandSeeds        : absorb 0x00 || xi || LE16(EM) || LE32(kappa);
+ *                        squeeze 5*LAMBDA/8 bytes.
+ *   ExpandSigningSeeds : absorb 0x01 || K || rnd || mu || LE32(kappa);
+ *                        squeeze 2*LAMBDA/8 bytes.
+ *   ExpandA (per lane) : absorb 0x02 || seedA || LE16(t);
+ * UNIFORM_DRAW-byte squeezes; agen chunk then hAgen chunk. ExpandS (per
+ * lane) : absorb 0x03 || seedsk || LE16(t); 392-byte noise mini-batches; s
+ * chunk then e chunk. SampleC            : absorb 0x07 || seedC ||
+ * LE16(0); SAMPLEC_DRAW-byte squeezes; Fisher-Yates over TAU positions.
+ *   SampleY            : L sub-streams XOF(0x08 || seedY || LE8(j)), 0 <=
+ * j < L (SHA3: L=8, U=136 B; NGCC: L=16, U=128 B), concatenated in
+ * lane-major L x U units into one continuous stream: sign block
+ * (ceil(KVEC*N/8) B) || pool block (336 B) || up to SAMPLE_Y_BATCH_CAP
+ * 192-byte mini-batches.
  */
 #include "polyvec.h"
 
 #include <string.h>
 
-#include "approx_exp.h" /* approx_exp_accept_q64_x4, approx_exp_accept_q64 */
-#include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* */
-#include "test/prof.h" /* PT_G_SHAKE/BASESAMP/APPROXEXP/FINAL -- ((void)0) unless PROF_TIME */
+#include "rcdt_tables.h"
+#include "test/prof.h"
 #include "zeroize.h"
 
 #ifdef MEASURE_JK
-/* OFF-PATH measurement hook (gated; zero effect on normal builds): count
- * the number of per-lane XOF blocks J each gauss_stream consumes, to pin
- * the N-way bulk-preset K for the AVX forks (K* = ceil(15/16-quantile of
- * J)). shuttle_jk_blocks bumps once per gs_fill (one block); begin/end
- * snapshot a lane's J into shuttle_jk_hist. Read by test/measure_jk.c. */
+/* Off-path measurement hook counting XOF refill blocks / units J. */
 unsigned long shuttle_jk_blocks = 0;
 unsigned long shuttle_jk_hist[8192] = {0};
 static unsigned long shuttle_jk_snap = 0;
@@ -68,14 +45,12 @@ static void shuttle_jk_end(void)
 }
 #endif
 
-/* ===================================================================== *
- *  Local little-endian byte helpers (data-independent schedule)         *
- * ===================================================================== */
 static void put_le16(uint8_t *p, uint16_t x)
 {
     p[0] = (uint8_t)(x & 0xFFu);
     p[1] = (uint8_t)((x >> 8) & 0xFFu);
 }
+
 static void put_le32(uint8_t *p, uint32_t x)
 {
     p[0] = (uint8_t)(x & 0xFFu);
@@ -83,6 +58,7 @@ static void put_le32(uint8_t *p, uint32_t x)
     p[2] = (uint8_t)((x >> 16) & 0xFFu);
     p[3] = (uint8_t)((x >> 24) & 0xFFu);
 }
+
 static uint32_t get_le_masked(const uint8_t *p, unsigned nbytes,
                               uint32_t mask)
 {
@@ -99,7 +75,6 @@ static uint32_t get_le_masked(const uint8_t *p, unsigned nbytes,
 void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
                   const uint8_t xi[SECRETSEEDBYTES], uint32_t kappa)
 {
-    /* absorb 0x00 || xi || IntToBytes(EM,2) || IntToBytes(kappa,4) */
     uint8_t in[1 + SECRETSEEDBYTES + 2 + 4];
     xof_ctx ctx;
     in[0] = DS_EXPAND_SEEDS;
@@ -121,7 +96,6 @@ void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
                           const uint8_t mu[CHALLENGESEEDBYTES],
                           uint32_t kappa)
 {
-    /* absorb 0x01 || K || rnd || mu || IntToBytes(kappa,4) */
     uint8_t in[1 + CHALLENGESEEDBYTES + RNDBYTES + CHALLENGESEEDBYTES + 4];
     size_t off = 0;
     xof_ctx ctx;
@@ -142,25 +116,7 @@ void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
 
 /* ===================================================================== *
  *  16-lane uniform-reject stream (ExpandA)                              *
- *                                                                       *
- *  Each lane opens ONE XOF instance (nonce = tag||seedA||LE16(lane))    *
- *  and is advanced purely by repeated fixed-size UNIFORM_DRAW squeezes  *
- *  off that persisted ctx.                                              *
  * ===================================================================== */
-/* The rejection sampler reads each lane's stream as BQ-byte candidates.
- * Each coeff accepts with prob ~q/2^DQ, so the per-lane chunk (agen then
- * hAgen, total EM*n*(1+ELL)/16 coeffs) needs only ~that many BQ-byte
- * candidates.  We draw the stream in UNIFORM_DRAW-byte slices from the
- * persisted XOF ctx: under NGCC each squeeze is one SM3 DRBG Generate that
- * evolves V by one step, so successive UNIFORM_DRAW squeezes form a proper
- * per-lane chain; under SHA3 they are the rate-buffered continuation of
- * one stream.  The fixed UNIFORM_DRAW block size is what keeps ref and the
- * N-way AVX forks byte-exact; only the unused tail is never squeezed. */
-
-/* UNIFORM_DRAW and SAMPLEC_DRAW are defined in polyvec.h (shared across
- * ref/avx2/avx512 and verified by tools/gen_draw_sizes.py).  Assert that
- * each slice holds at least one whole candidate and is candidate-aligned.
- */
 _Static_assert(UNIFORM_DRAW >= (size_t)BQ &&
                    (UNIFORM_DRAW % (size_t)BQ) == 0,
                "UNIFORM_DRAW must be a positive multiple of BQ");
@@ -169,23 +125,16 @@ _Static_assert(SAMPLEC_DRAW >= (size_t)BN &&
                "SAMPLEC_DRAW must be a positive multiple of BN");
 
 typedef struct {
-    uint8_t nonce[1 + SEEDBYTES + 2]; /* tag||seed||LE16(lane) */
+    uint8_t nonce[1 + SEEDBYTES + 2];
     size_t nonce_len;
     uint16_t lane;
-    size_t pos, avail; /* cursor / valid bytes within buf            */
-    size_t drawn;      /* bytes squeezed from the persisted XOF chain  */
-    int ctx_ready;     /* persisted ctx initialised                    */
-    xof_ctx ctx;       /* live XOF instance: single init, then squeeze  */
+    size_t pos, avail;
+    size_t drawn;
+    int ctx_ready;
+    xof_ctx ctx;
     uint8_t buf[UNIFORM_DRAW];
 } uniform_stream;
 
-/* Squeeze the next UNIFORM_DRAW slice off the persisted XOF chain into
- * buf. If the persisted ctx is not yet live (e.g. the initial block was
- * filled by the N-way batched path), init it from the nonce and
- * fast-forward past the `drawn` bytes already produced -- replaying the
- * chain in UNIFORM_DRAW units yields the identical V evolution, so the
- * bytes match either way.
- */
 static void us_draw_slice(uniform_stream *us)
 {
     if (!us->ctx_ready) {
@@ -225,9 +174,6 @@ static void us_init(uniform_stream *us, const uint8_t *seedA,
     us_fill(us);
 }
 
-/* Pull BQ bytes (a uniform-Z_q candidate).  When the current slice runs
- * out, squeeze the next UNIFORM_DRAW block off the SAME persisted ctx (the
- * V chain just advances one Generate -- no re-init, no refill counter). */
 static uint16_t us_next_candidate(uniform_stream *us)
 {
     uint32_t mask = (1u << DQ_BITS) - 1u;
@@ -239,7 +185,6 @@ static uint16_t us_next_candidate(uniform_stream *us)
     return a;
 }
 
-/* Sample `count` uniform coeffs in [0,q) (ascending index) into `dst`. */
 static void uniform_reject_chunk(uniform_stream *us, uint16_t *dst,
                                  size_t count)
 {
@@ -247,25 +192,21 @@ static void uniform_reject_chunk(uniform_stream *us, uint16_t *dst,
     for (k = 0; k < count; k++) {
         uint16_t a;
         do {
-            a = us_next_candidate(us); /* REPEAT { 2B; mask } UNTIL a<q */
+            a = us_next_candidate(us);
         } while (a >= (uint16_t)Q);
         dst[k] = a;
     }
 }
 
-/* ===================================================================== *
- *  ExpandA (DS 0x02, xof128, 16 lanes; A_gen direct in NTT domain)      *
- * ===================================================================== */
 void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
               const uint8_t seedA[SEEDBYTES])
 {
-    /* Flat views over the two output arrays. */
-    uint16_t *abar = (uint16_t *)agen;  /* EM*n coeffs   */
-    uint16_t *hbar = (uint16_t *)hAgen; /* EM*ELL*n coeffs */
+    uint16_t *abar = (uint16_t *)agen;
+    uint16_t *hbar = (uint16_t *)hAgen;
     const size_t na = (size_t)EM * N;
     const size_t nh = (size_t)EM * ELL * N;
-    const size_t wa = na / XOF_STREAMS; /* agen chunk width  */
-    const size_t wh = nh / XOF_STREAMS; /* hAgen chunk width */
+    const size_t wa = na / XOF_STREAMS;
+    const size_t wh = nh / XOF_STREAMS;
     unsigned t;
 
     _Static_assert(((EM * N) % XOF_STREAMS) == 0,
@@ -274,10 +215,6 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                    "EM*ELL*n must split into 16 lanes");
     _Static_assert(sizeof(poly16) == 2 * N, "poly16 flat layout");
 
-    /* Each lane fills its agen chunk THEN its hAgen chunk, from the SAME
-     * per-lane stream (the contiguous flattening per the spec).  hAgen is
-     * written ascending-index = canonical NTT order (ref needs no
-     * nttunpack; the AVX forks poly_ntt_import the canonical poly). */
     for (t = 0; t < XOF_STREAMS; t++) {
         uniform_stream us;
         us_init(&us, seedA, t);
@@ -287,23 +224,11 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
 }
 
 /* ===================================================================== *
- *  16-lane noise/gauss stream (ExpandS, SampleY) -- one-squeeze-per-fill *
+ *  16-lane noise stream (ExpandS) -- one fixed squeeze per fill         *
  * ===================================================================== */
-/* gauss_stream services ExpandS (noise mini-batches) and SampleY (wide
- * mini-batches).  Both consume their per-lane stream as a sequence of
- * fixed-size mini-batches whose whole tail is drawn up front.  The
- * struct is declared in polyvec.h.  GAUSS_STREAM_BLOCK is sized to hold a
- * SampleY poly's sign stream + one wide mini-batch, the larger of the two
- * uses; ExpandS mini-batches (NOISE_MINIBATCH_RAND_BYTES = 392) fit too.
- */
-
 void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
                        unsigned lane)
 {
-    /* Single XOF.Init per lane (nonce = tag||seed||LE16(lane), no refill);
-     * the stream is then advanced purely by gs_fill squeezes off gs->ctx.
-     * seed length differs by tag: SampleY uses SECRETSEEDBYTES, ExpandS
-     * uses CHALLENGESEEDBYTES. */
     uint8_t nonce[1 + CHALLENGESEEDBYTES + 2];
     size_t seedlen =
         (tag == DS_SAMPLE_Y) ? SECRETSEEDBYTES : CHALLENGESEEDBYTES;
@@ -312,7 +237,7 @@ void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
     gs->lane = (uint16_t)lane;
     gs->pos = 0;
     gs->avail = 0;
-    gs->bulk_ptr = NULL; /* ref: always XOF, no N-way bulk source */
+    gs->bulk_ptr = NULL;
     gs->bulk_left = 0;
     gs->ff_blocks = 0;
     gs->fill_count = 0;
@@ -323,10 +248,6 @@ void gauss_stream_init(gauss_stream *gs, uint8_t tag, const uint8_t *seed,
     shuttle_zeroize(nonce, sizeof(nonce));
 }
 
-/* Draw one tag/fill-sized block in ONE xof256 squeeze off the persisted
- * gs->ctx, appending after any leftover already memmoved to the front of
- * buf.  Under NGCC each squeeze is one SM3 Generate (V advances one step);
- * the fixed block size is what keeps ref and the AVX forks byte-exact. */
 static void gs_fill(gauss_stream *gs)
 {
     size_t blk = gauss_block_bytes(gs->tag, gs->fill_count);
@@ -342,7 +263,6 @@ void gs_ensure(gauss_stream *gs, size_t need)
 {
     if (gs->avail - gs->pos >= need)
         return;
-    /* memmove leftover to the front, draw the next block off the chain. */
     {
         size_t left = gs->avail - gs->pos;
         if (left)
@@ -353,15 +273,6 @@ void gs_ensure(gauss_stream *gs, size_t need)
     }
 }
 
-/* ===================================================================== *
- *  ExpandS (DS 0x03, xof256, 16 lanes; BaseSampler + zero-fold + sign)  *
- * ===================================================================== */
-/* One noise mini-batch: cdt_scan96 over `Z`/`entries` (NOISE_BATCH=32),
- * then a 2-bit-per-candidate tail (bit0 sign, bit1 zero-fold), 4
- * cand/byte; the WHOLE NOISE_MINIBATCH_RAND_BYTES (392) is consumed up
- * front so the cursor advances independently of the cnt==want early break.
- * Appends accepted signed coeffs to dst[*cnt..]; stops at `want`.
- */
 static void noise_minibatch(gauss_stream *gs, int32_t *dst, size_t *cnt,
                             size_t want, const uint32_t Z[][3],
                             int entries)
@@ -371,30 +282,27 @@ static void noise_minibatch(gauss_stream *gs, int32_t *dst, size_t *cnt,
     int j;
     gs_ensure(gs, NOISE_MINIBATCH_RAND_BYTES);
     noise_magnitude_batch(mag, gs->buf + gs->pos, Z, entries);
-    tailp = gs->buf + gs->pos + NOISE_CDT_BYTES; /* 2-bit fields */
+    tailp = gs->buf + gs->pos + NOISE_CDT_BYTES;
     for (j = 0; j < NOISE_BATCH; j++) {
-        /* f = (tailp[j>>2] >> (2*(j&3))) & 3 : bit0 = sign, bit1 = fold */
         uint32_t f = (uint32_t)(tailp[j >> 2] >> (2 * (j & 3))) & 3u;
         uint32_t reject = ct_is_zero_u32((uint32_t)mag[j]) & (f >> 1);
         int32_t r = ct_sel_i32(f & 1u, -mag[j], mag[j]);
-        if (*cnt < want && !reject) /* placement only; cursor already
-                                       advanced */
+        if (*cnt < want && !reject)
             dst[(*cnt)++] = r;
     }
-    gs->pos += NOISE_MINIBATCH_RAND_BYTES; /* WHOLE tail consumed */
+    gs->pos += NOISE_MINIBATCH_RAND_BYTES;
     shuttle_zeroize(mag, sizeof(mag));
 }
 
 void expand_s(poly s1s2[ELL + EM],
               const uint8_t seedsk[CHALLENGESEEDBYTES])
 {
-    /* Flat views over the s (ELL*n) and e (EM*n) blocks of s1s2. */
-    int32_t *sbar = s1s2[0].coeffs;   /* ELL*n contiguous */
-    int32_t *ebar = s1s2[ELL].coeffs; /* EM*n contiguous  */
+    int32_t *sbar = s1s2[0].coeffs;
+    int32_t *ebar = s1s2[ELL].coeffs;
     const size_t ns = (size_t)ELL * N;
     const size_t ne = (size_t)EM * N;
-    const size_t ws = ns / XOF_STREAMS; /* s chunk width  */
-    const size_t we = ne / XOF_STREAMS; /* e chunk width  */
+    const size_t ws = ns / XOF_STREAMS;
+    const size_t we = ne / XOF_STREAMS;
     unsigned t;
 
     _Static_assert(((ELL * N) % XOF_STREAMS) == 0,
@@ -408,9 +316,6 @@ void expand_s(poly s1s2[ELL + EM],
     for (t = 0; t < XOF_STREAMS; t++) {
         gauss_stream gs;
         size_t cnt;
-        /* s chunk uses RCDT_NOISE_S; e chunk uses RCDT_NOISE_E.  Both ride
-         * the SAME per-lane stream (s first, then e), so the byte cursor
-         * threads s->e exactly like the spec's flattened lane chunk. */
 #ifdef MEASURE_JK
         shuttle_jk_begin();
 #endif
@@ -435,15 +340,8 @@ void expand_s(poly s1s2[ELL + EM],
  * ===================================================================== */
 void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 {
-    /* Single-stream rejection sampler over the public seedC.  ONE XOF.Init
-     * (tag||seedC||LE16(0)), then the stream is advanced purely by
-     * repeated fixed-size SAMPLEC_DRAW squeezes off the SAME persisted ctx
-     * (under NGCC each squeeze is one SM3 Generate advancing V one step;
-     * the fixed block size is what keeps ref and the AVX forks
-     * byte-exact). Variable-time loop is fine here (seedC is public). */
     uint8_t nonce[1 + CHALLENGESEEDBYTES + 2];
     uint8_t block[SAMPLEC_DRAW];
-    /* cursor / valid bytes within block */
     size_t pos = 0, avail = 0;
     uint32_t mask = (1u << DN_BITS) - 1u;
     int i;
@@ -451,19 +349,17 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 
     nonce[0] = DS_SAMPLE_C;
     memcpy(nonce + 1, seedC, CHALLENGESEEDBYTES);
-    put_le16(nonce + 1 + CHALLENGESEEDBYTES, 0u); /* single stream idx 0 */
-    xof256_init(&ctx, nonce, sizeof(nonce));      /* single init */
+    put_le16(nonce + 1 + CHALLENGESEEDBYTES, 0u);
+    xof256_init(&ctx, nonce, sizeof(nonce));
 
     for (i = 0; i < N; i++)
         c->coeffs[i] = 0;
 
-    /* for i = n-tau .. n-1: REPEAT{ BN bytes; j = LE & (2^DN-1) } UNTIL
-     * j<=i; then c[i]=c[j]; c[j]=1. */
     for (i = N - TAU; i < N; i++) {
         uint32_t j;
         do {
             if (pos + BN > avail) {
-                xof256_squeeze(&ctx, block, SAMPLEC_DRAW); /* next block */
+                xof256_squeeze(&ctx, block, SAMPLEC_DRAW);
                 pos = 0;
                 avail = SAMPLEC_DRAW;
             }
@@ -476,120 +372,150 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 }
 
 /* ===================================================================== *
- *  SampleDGauss / SampleY (DS 0x08, xof256, 16 lanes; wide Gaussian r)  *
- * ===================================================================== */
-/* gauss_stream_chunk: produce a flat run of `count` wide-Gaussian samples
- * (the lane chunk KVEC*n/16).
- *   1. first block: OUTPUT-indexed sign stream ((count+7)/8 bytes, one bit
- *      per output, indexed by the running accept counter), then the lane's
- *      pool (SAMPLE_Y_POOL_BYTES), then the first mini-batches.
- *   2. mini-batches of GAUSS_BATCH candidate words until `count` accepted:
- *        - x[32] = sampler_sigma2 (fresh high limb + CDT pool words)
- *        - y[32] = byte 3 of each candidate word
- *        - p_hat[32] via approx_exp_accept_q64_x4 (8 groups of 4)
- *        - u[32] = gauss_resolve_u (fresh u_h + Bernoulli pool words)
- *        - per-candidate gauss_finalize with the word's fold bit
- *      The whole SAMPLE_Y_BATCH_BYTES is consumed and every candidate is
- *      evaluated (the pool counters run over whole mini-batches).
- * Returns the lane's pool-exhaustion flag. */
-int gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
+ *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
+ * ===================================================================== *
+ * Sub-stream j (0 <= j < SAMPLE_Y_LANES) absorbs 0x08 || seedY || LE8(j).
+ * Because units are lane-major (lane 0's U bytes, lane 1's U bytes, ...),
+ * squeezing one lane (U = SAMPLE_Y_LANE_UNIT_BYTES bytes: 136 in
+ * SHA3_MODE, 128 in NGCC default mode) per refill in cycling lane order
+ * produces the exact same byte stream as squeezing all L lanes per unit in
+ * SIMD while avoiding unused trailing-lane work on the final unit in
+ * scalar builds. */
+void sample_y_stream_init(sample_y_stream *ys,
+                          const uint8_t seedY[SECRETSEEDBYTES])
 {
-    uint8_t signs[SIGN_BYTES_PER_CHUNK + SIGN_PAD_AVX512];
-    size_t signbytes = (count + 7) / 8;
+    uint8_t in[1 + SECRETSEEDBYTES + 1];
+    unsigned j;
+    in[0] = DS_SAMPLE_Y;
+    memcpy(in + 1, seedY, SECRETSEEDBYTES);
+    for (j = 0; j < SAMPLE_Y_LANES; j++) {
+        in[1 + SECRETSEEDBYTES] = (uint8_t)j;
+        xof256_init(&ys->lanes[j], in, sizeof(in));
+    }
+    shuttle_zeroize(in, sizeof(in));
+    ys->next_lane = 0;
+    ys->pos = 0;
+    ys->avail = 0;
+}
+
+void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
+{
+    while (ys->avail < need) {
+        if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
+            sizeof(ys->buf)) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
+        }
+        {
+            PROF_START(ts);
+            xof256_squeeze(&ys->lanes[ys->next_lane],
+                           ys->buf + ys->pos + ys->avail,
+                           SAMPLE_Y_LANE_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
+        }
+#ifdef MEASURE_JK
+        if (ys->next_lane == 0)
+            shuttle_jk_blocks++;
+#endif
+        ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);
+        ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
+    }
+}
+
+int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
+                        size_t batch_cap)
+{
+    uint8_t signs[SAMPLE_Y_SIGN_BYTES + SAMPLE_Y_SIGN_PAD];
+    const size_t sign_bytes = (total + 7u) / 8u;
     size_t coefcnt = 0;
-    const uint32_t dummy = (uint32_t)(count - (count != 0));
+    size_t batches = 0;
+    int32_t x[GAUSS_BATCH];
+    uint8_t yv[GAUSS_BATCH];
+    uint64_t thr[GAUSS_BATCH];
     gauss_pool pool;
     int exhausted;
 
-    memset(signs, 0, sizeof(signs));
-    gs_ensure(gs, GAUSS_BLOCK_Y);
-    memcpy(signs, gs->buf + gs->pos, signbytes);
-    gs->pos += signbytes;
-    gauss_pool_load(&pool, gs->buf + gs->pos);
-    gs->pos += SAMPLE_Y_POOL_BYTES;
+    if (total > (size_t)KVEC * (size_t)N)
+        return 1;
 
-    while (coefcnt < count) {
-        int32_t x[GAUSS_BATCH];
-        int32_t yv[GAUSS_BATCH];
-        uint64_t phat[GAUSS_BATCH];
-        uint64_t u[GAUSS_BATCH];
+    sample_y_stream_ensure(ys, sign_bytes);
+    memcpy(signs, ys->buf + ys->pos, sign_bytes);
+    memset(signs + sign_bytes, 0, sizeof(signs) - sign_bytes);
+    PROF_USE(PU_SIGNS, sign_bytes);
+    ys->pos += sign_bytes;
+    ys->avail -= sign_bytes;
+
+    sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES);
+    gauss_pool_load(&pool, ys->buf + ys->pos);
+    ys->pos += SAMPLE_Y_POOL_BYTES;
+    ys->avail -= SAMPLE_Y_POOL_BYTES;
+
+    while (coefcnt < total && batches < batch_cap) {
         const uint8_t *batch;
-        int j;
+        int consumed;
 
-        gs_ensure(gs, SAMPLE_Y_BATCH_BYTES);
-        batch = gs->buf + gs->pos;
-        sampler_sigma2(x, batch, &pool);
-        for (j = 0; j < GAUSS_BATCH; j++)
-            yv[j] = (int32_t)batch[SAMPLE_Y_CAND_BYTES * j + 3];
-        for (j = 0; j < GAUSS_BATCH; j += 4) {
-            int xi[4], yi[4];
-            uint64_t po[4];
-            int g;
-            for (g = 0; g < 4; g++) {
-                xi[g] = (int)x[j + g];
-                yi[g] = (int)yv[j + g];
-            }
-            approx_exp_accept_q64_x4(xi, yi, po);
-            for (g = 0; g < 4; g++)
-                phat[j + g] = po[g];
+        sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
+        batch = ys->buf + ys->pos;
+
+        {
+            PROF_START(tb);
+            sampler_sigma2(x, batch, &pool);
+            PROF_STOP(PT_G_BASESAMP, tb);
+            PROF_USE(PU_SIGMA_S, SAMPLE_Y_CDT_RAND_BYTES);
         }
-        gauss_resolve_u(u, batch, phat, &pool);
-        /* Always evaluate the complete fixed mini-batch.  Once the output
-         * is full, d selects the last real sign bit as a dummy; no
-         * secret-dependent or out-of-range sign read is performed. */
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            int32_t r;
-            uint32_t done = ct_is_zero_u32((uint32_t)(count - coefcnt));
-            uint32_t d = (uint32_t)ct_sel_i32(done, (int32_t)dummy,
-                                              (int32_t)coefcnt);
-            uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
-            uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
-            int keep =
-                gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn, fold);
-            if (keep && coefcnt < count)
-                dst[coefcnt++] = r;
+
+        memcpy(yv, batch + SAMPLE_Y_CDT_RAND_BYTES, SAMPLE_Y_Y_RAND_BYTES);
+        PROF_USE(PU_Y, SAMPLE_Y_Y_RAND_BYTES);
+
+        {
+            PROF_START(te);
+            sampler_thresh63_batch(thr, x, yv);
+            PROF_STOP(PT_G_APPROXEXP, te);
         }
-        gs->pos += SAMPLE_Y_BATCH_BYTES;
-        shuttle_zeroize(x, sizeof(x));
-        shuttle_zeroize(yv, sizeof(yv));
-        shuttle_zeroize(phat, sizeof(phat));
-        shuttle_zeroize(u, sizeof(u));
+
+        {
+            PROF_START(tf);
+            consumed = gauss_finalize_batch(
+                dst, &coefcnt, total, x, yv, thr,
+                batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES,
+                signs, &pool);
+            PROF_USE(PU_GTAIL,
+                     (size_t)consumed * (size_t)SAMPLE_Y_TAIL_FRESH_BYTES);
+            (void)consumed;
+            PROF_STOP(PT_G_FINAL, tf);
+        }
+
+        ys->pos += SAMPLE_Y_BATCH_BYTES;
+        ys->avail -= SAMPLE_Y_BATCH_BYTES;
+        batches++;
     }
-    exhausted = (int)(pool.exhausted & 1u);
+
+    exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
+    shuttle_zeroize(x, sizeof(x));
+    shuttle_zeroize(yv, sizeof(yv));
+    shuttle_zeroize(thr, sizeof(thr));
     shuttle_zeroize(&pool, sizeof(pool));
     return exhausted;
 }
 
 int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
 {
-    /* y flattened to ybar[0..KVEC*n-1]; chunk width w_y = KVEC*n/16.  Lane
-     * t fills the FLAT chunk ybar[t*w_y .. (t+1)*w_y).  The flattening is
-     * by COEFFICIENT index (the spec's "for each flat index k in chunk t:
-     * ybar[k] <- SampleDGauss"), so a lane chunk is a contiguous run that
-     * may cross poly boundaries -- which is fine, the output poly array is
-     * one contiguous int32 buffer. */
-    int32_t *ybar = y[0].coeffs; /* KVEC*n contiguous */
-    const size_t ntot = (size_t)KVEC * N;
-    const size_t wy = ntot / XOF_STREAMS; /* lane chunk width (coeffs) */
-    unsigned t;
-    int exhausted = 0;
+    sample_y_stream ys;
+    int exhausted;
 
-    _Static_assert(((KVEC * N) % XOF_STREAMS) == 0,
-                   "KVEC*n must split into 16 lanes");
     _Static_assert(sizeof(poly) == 4 * N, "poly flat layout");
 
-    for (t = 0; t < XOF_STREAMS; t++) {
-        gauss_stream gs;
 #ifdef MEASURE_JK
-        shuttle_jk_begin();
+    shuttle_jk_begin();
 #endif
-        gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, t);
-        exhausted |= gauss_stream_chunk(&gs, ybar + (size_t)t * wy, wy);
+    sample_y_stream_init(&ys, seedY);
+    exhausted = sample_y_stream_vec(&ys, y[0].coeffs, (size_t)KVEC * N,
+                                    SAMPLE_Y_BATCH_CAP);
 #ifdef MEASURE_JK
-        shuttle_jk_end();
+    shuttle_jk_end();
 #endif
-        shuttle_zeroize(&gs, sizeof(gs));
-    }
+    shuttle_zeroize(&ys, sizeof(ys));
     return exhausted;
 }

@@ -17,9 +17,8 @@ from ntt_ref import NTT
 from packing_ref import Pack, poly_to_bytes, bytes_to_poly, ct_range_reject
 from rounding_ref import Rounding
 from sampler_ref import cdt_scan96, rcdt_tables
-from gauss_ref import (gauss_chunk, noise_minibatch, NOISE_MINIBATCH_RAND_BYTES,
-                       SAMPLE_Y_BATCH_BYTES, SAMPLE_Y_POOL_BYTES,
-                       SAMPLE_Y_FIRST_BATCHES)
+from gauss_ref import (noise_minibatch, sample_y_vec,
+                       NOISE_MINIBATCH_RAND_BYTES)
 from irs_ref import IRS
 import xof_ref
 import rans_ref
@@ -45,19 +44,6 @@ class Shuttle:
         self.rnd = Rounding(set_id)
         self.irs = IRS(set_id)
         self._rcdt = rcdt_tables()
-        # Right-sized per-squeeze blocks (mirror ref/polyvec.h
-        # gauss_block_bytes): each block is ONE squeeze off the lane's
-        # persisted ctx (single init, no refill re-init), so the block is the
-        # EXACT minimum holding one logical unit -- no granularity rounding,
-        # no +64 slack.  Tag-tuned:
-        #   SampleY (tag 0x08): GAUSS_BLOCK_Y = SIGN_BYTES_PER_CHUNK + pool(124)
-        #       + SAMPLE_Y_FIRST_BATCHES * 256; refills are one 256-byte batch
-        #   ExpandS (tag 0x03): GAUSS_BLOCK_S = NOISE_MINIBATCH_RAND_BYTES(392)
-        kvecn_16 = self.p["KVEC"] * self.p["N"] // 16
-        self.SIGN_BYTES_PER_CHUNK = (kvecn_16 + 7) // 8
-        self.GAUSS_BLOCK_Y = (self.SIGN_BYTES_PER_CHUNK + SAMPLE_Y_POOL_BYTES
-                              + SAMPLE_Y_FIRST_BATCHES[set_id]
-                              * SAMPLE_Y_BATCH_BYTES)
         self.GAUSS_BLOCK_S = NOISE_MINIBATCH_RAND_BYTES
 
     # ---- XOF helpers ----
@@ -213,24 +199,11 @@ class Shuttle:
             for i in range(4))
 
     def sample_y(self, seedY):
-        """(y, exhausted) = SampleY: KVEC*n wide-Gaussian coeffs over 16
-        lanes and the OR of the lanes' pool-exhaustion flags."""
+        """(y, exhausted) = SampleY: KVEC*n wide-Gaussian coeffs from the
+        single lane-major SampleY stream plus the attempt exhaustion flag."""
         p = self.p
-        n = p["N"]
-        ntot = p["KVEC"] * n
-        wy = ntot // 16
-        ybar = [0] * ntot
-        Z = self._rcdt["Z"]
-        exhausted = 0
-        for t in range(16):
-            gs = xof_ref.GaussStream(self.sha3, 0x08, seedY, t,
-                                     self.GAUSS_BLOCK_Y,
-                                     SAMPLE_Y_BATCH_BYTES)
-            chunk, ex = gauss_chunk(gs, wy, Z)
-            exhausted |= ex
-            for i in range(wy):
-                ybar[t * wy + i] = chunk[i]
-        return [ybar[i * n:(i + 1) * n] for i in range(p["KVEC"])], exhausted
+        return sample_y_vec(self.sha3, self.set_id, seedY, self._rcdt["Z"],
+                            p["N"], p["KVEC"])
 
     # ================================================================ #
     #  Cached matrix build (sign.c build_cached_matrix)                #

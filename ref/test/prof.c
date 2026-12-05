@@ -1,7 +1,7 @@
 /*
  * prof.c -- counters + report for the macro-gated SHUTTLE profiler (see
- * prof.h).  Compiled (with real bodies) only when PROF_TIME or PROF_RAND is
- * defined; otherwise this TU is empty and contributes nothing.
+ * prof.h).  Compiled (with real bodies) only when PROF_TIME or PROF_RAND
+ * is defined; otherwise this TU is empty and contributes nothing.
  */
 #include "prof.h"
 
@@ -37,7 +37,7 @@ static const struct row SIGN_ROWS[] = {
     {PT_SAMPLE_Y, "sample_y (Gaussian)", -1},
     {PT_G_SHAKE, "  xof squeeze (SampleY)", PT_SAMPLE_Y},
     {PT_G_BASESAMP, "  BaseSampler (sigma_s)", PT_SAMPLE_Y},
-    {PT_G_APPROXEXP, "  ApproxExp (t7d8 Q64)", PT_SAMPLE_Y},
+    {PT_G_APPROXEXP, "  ApproxExp (exp63 Q63)", PT_SAMPLE_Y},
     {PT_G_FINAL, "  fold/sign/finalize", PT_SAMPLE_Y},
     {PT_COMMIT, "commitment (NTT mat-mul)", -1},
     {PT_NTT_FWD, "  ntt forward", PT_COMMIT},
@@ -88,9 +88,8 @@ void prof_report(const char *title, uint64_t nsig)
 {
     if (nsig == 0)
         nsig = 1;
-    printf(
-        "\n=== SHUTTLE profile: %s  (per-op, averaged over %llu) ===\n",
-        title, (unsigned long long)nsig);
+    printf("\n=== SHUTTLE profile: %s  (per-op, averaged over %llu) ===\n",
+           title, (unsigned long long)nsig);
 
 #    ifdef PROF_TIME
     /* Print whichever section has data: a per-primitive profiled run
@@ -134,11 +133,11 @@ void prof_report(const char *title, uint64_t nsig)
 #    ifdef PROF_RAND
     {
         static const char *cn[PC_NCTX] = {
-            "setup",    "A (ExpandA)", "gauss (SampleY)", "challenge",
-            "irs",      "noise",       "other"};
-        static const char *un[PU_NCONS] = {
-            "signs",         "sigma_s(RCDT)",  "y", "rej_tail",
-            "noise", "SamplerU(exp+mant)"};
+            "setup", "A (ExpandA)", "gauss (SampleY)", "challenge", "irs",
+            "noise", "other"};
+        static const char *un[PU_NCONS] = {"signs", "sigma_s(RCDT)",
+                                           "y",     "rej_tail",
+                                           "noise", "SamplerU(exp+mant)"};
         uint64_t tsq = 0;
         uint64_t tuse = 0;
         int i;
@@ -158,8 +157,7 @@ void prof_report(const char *title, uint64_t nsig)
         for (i = 0; i < PU_NCONS; i++)
             tuse += prof_use[i];
         if (tuse) {
-            printf(
-                "-- RANDOMNESS: sampler consumption (bytes/sig) --\n");
+            printf("-- RANDOMNESS: sampler consumption (bytes/sig) --\n");
             for (i = 0; i < PU_NCONS; i++)
                 if (prof_use[i])
                     printf("  %-28s %12llu  %6.2f%%\n", un[i],

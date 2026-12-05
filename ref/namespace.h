@@ -136,9 +136,10 @@
  * (their caller-facing aliases are macros). */
 #    define cdt_scan96 SHUTTLE_NAMESPACE(cdt_scan96)
 #    define sampler_sigma2 SHUTTLE_NAMESPACE(sampler_sigma2)
+#    define sampler_thresh63_batch \
+        SHUTTLE_NAMESPACE(sampler_thresh63_batch)
 #    define noise_magnitude_batch SHUTTLE_NAMESPACE(noise_magnitude_batch)
 #    define gauss_pool_load SHUTTLE_NAMESPACE(gauss_pool_load)
-#    define gauss_resolve_u SHUTTLE_NAMESPACE(gauss_resolve_u)
 #    define gauss_finalize_batch SHUTTLE_NAMESPACE(gauss_finalize_batch)
 /* ---- sampler-wiring group (polyvec.c + sampler.c) ---- */
 #    define expand_seeds SHUTTLE_NAMESPACE(expand_seeds)
@@ -147,9 +148,12 @@
 #    define expand_s SHUTTLE_NAMESPACE(expand_s)
 #    define sample_c SHUTTLE_NAMESPACE(sample_c)
 #    define sample_y SHUTTLE_NAMESPACE(sample_y)
+#    define sample_y_stream_init SHUTTLE_NAMESPACE(sample_y_stream_init)
+#    define sample_y_stream_ensure \
+        SHUTTLE_NAMESPACE(sample_y_stream_ensure)
+#    define sample_y_stream_vec SHUTTLE_NAMESPACE(sample_y_stream_vec)
 #    define gauss_stream_init SHUTTLE_NAMESPACE(gauss_stream_init)
 #    define gs_ensure SHUTTLE_NAMESPACE(gs_ensure)
-#    define gauss_stream_chunk SHUTTLE_NAMESPACE(gauss_stream_chunk)
 #    define gauss_finalize SHUTTLE_NAMESPACE(gauss_finalize)
 /* ---- irs / sampler_u group ---- */
 #    define sampler_u SHUTTLE_NAMESPACE(sampler_u)

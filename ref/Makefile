@@ -200,14 +200,17 @@ check-consts:
 	  && echo "  PASS: approx_exp_poly.h + approx_log_poly.h reproducible" \
 	  || { echo "  FAIL: approx header drift"; exit 1; }
 	@rm -f $(BINDIR)/aexp.bak $(BINDIR)/alog.bak
-	@echo "== approx precision gates (quadmath verifiers: exp >=53 bit, log >=57 bit) =="
+	@echo "== approx precision & pool certification gates (exp63 >= 56 bit, log >= 57 bit, pool <= 2^-150) =="
 	@$(CC) -O2 -I. -I../tools ../tools/verify_approx_exp_poly.c -lquadmath -lm -o $(BINDIR)/vexp 2>/dev/null \
-	  && $(BINDIR)/vexp >/dev/null 2>&1 && echo "  PASS: ApproxExp >= 53-bit + x4==scalar" \
-	  || { echo "  FAIL: ApproxExp precision gate"; exit 1; }
+	  && $(BINDIR)/vexp >/dev/null 2>&1 && echo "  PASS: exp63 >= 56-bit + y=0 invariant" \
+	  || { echo "  FAIL: exp63 precision gate"; exit 1; }
 	@$(CC) -O2 -I. -I../tools ../tools/verify_approx_log_poly.c -lquadmath -lm -o $(BINDIR)/vlog 2>/dev/null \
 	  && $(BINDIR)/vlog >/dev/null 2>&1 && echo "  PASS: ApproxLog >= 57-bit + monotone + pin + CT-scan + x2==scalar" \
 	  || { echo "  FAIL: ApproxLog precision gate"; exit 1; }
 	@rm -f $(BINDIR)/vexp $(BINDIR)/vlog
+	@( cd ../tools && python3 certify_pool.py >/dev/null 2>&1 ) \
+	  && echo "  PASS: certify_pool.py (SampleY pool + caps certified)" \
+	  || { echo "  FAIL: certify_pool.py"; exit 1; }
 	@echo "== irs.c (gen_irs_consts.py) + rounding_consts.h (gen_rounding.py) + rans.{h,c} (gen_rans_tables.py+SigSize.py) =="
 	@cp irs.c $(BINDIR)/irs.bak; cp ../tools/rounding_consts.h $(BINDIR)/rnd.bak; cp rans.h $(BINDIR)/rans.bak; cp rans.c $(BINDIR)/rans_c.bak
 	@( cd ../tools && python3 gen_irs_consts.py >/dev/null 2>&1 && python3 gen_rounding.py >/dev/null 2>&1 \
@@ -291,12 +294,12 @@ check-rans-canon:
 # prints KAT_hash.  These are the production rANS-path hashes (test_kat builds
 # WITHOUT -DSIG_RAW).  Re-record on any output-changing diff (samplers/encoding).
 # RAW-path hashes (for -DSIG_RAW debugging) are kept in tools/pyref/README.md.
-KAT_128_NGCC = 11374450904677250345
-KAT_256_NGCC = 12214962545351418536
-KAT_512_NGCC = 3421476696778379942
-KAT_128_SHA3 = 10788379684325012404
-KAT_256_SHA3 = 10706400120056638396
-KAT_512_SHA3 = 15293552299639136312
+KAT_128_NGCC = 5738080608089552419
+KAT_256_NGCC = 11994596198700391923
+KAT_512_NGCC = 13519924310812802007
+KAT_128_SHA3 = 4885010090368055177
+KAT_256_SHA3 = 12299088030245693210
+KAT_512_SHA3 = 3734885904235590627
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 check-kat: all
 	@KAT_128=$(KAT_128_$(MODELABEL)); KAT_256=$(KAT_256_$(MODELABEL)); KAT_512=$(KAT_512_$(MODELABEL)); \

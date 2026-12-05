@@ -876,227 +876,133 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 }
 
 /* ===================================================================== *
- *  SampleDGauss / SampleY (DS 0x08, xof256, 16 lanes; wide Gaussian r)  *
- * ===================================================================== *
- *
- *  Two byte-IDENTICAL code paths share the SAME per-buffer consumption
- *  kernels (gs_load_sign_stream / gs_consume_minibatch) so they cannot
- *  drift:
- *
- *   (A) scalar per-lane: gauss_stream_chunk() drives ONE lane to
- * completion, refilling its own buffer with the scalar single-stream
- * gs_ensure -> gs_fill (one xof256 squeeze per refill).  This is the
- * scalar reference path and the malloc-failure fallback.
- *
- *   (B) N-way round-robin (the headline lever): sample_y() drives ALL
- * 16 lanes in LOCKSTEP -- every round, the lanes that still need bytes are
- *       refilled N-AT-A-TIME (16-way SM3 = 1 pass / 8-way SHAKE = 2
- * passes) via xof_nway_fill16, then each not-yet-done lane consumes from
- * its freshly topped-up buffer.  Lanes finish at different rounds
- * (per-lane rejection makes R_k vary); finished lanes simply stop
- * consuming.
- *
- *  WHY (B) IS BYTE-EXACT TO (A) (consumed-bytes invariance):
- *  lane k's gauss_stream is the deterministic byte schedule
- *      xof256(0x08 || seedY || LE16(k) || LE16(refill)),  refill = 1,2,...
- *  consumed as a sign/pool prefix + 256-byte GAUSS_BATCH mini-batches
- * of candidate words, each consumed whole (the cursor advances
- * regardless of the early coefcnt==count break).  Lane k consumes
- * refills 1..R_k.  Both paths use the IDENTICAL nonce schedule
- * (gs_build_nonce) and the IDENTICAL per-buffer consumption kernels; only
- * WHERE the bytes are computed moves -- (A) makes them one scalar squeeze
- * at a time, (B) makes the not-done lanes' next blocks N-at-a-time.  The
- * N-way SM3/SHAKE kernels were proven byte-for-byte equal to the scalar
- * xof256 over the same nonce (lane-equivalence, test_xof_nway).  So the
- * bytes lane k CONSUMES -- and therefore every sampled coefficient and the
- * KAT hash -- are unchanged.  Extra N-way bytes produced for
- * already-finished lanes in a round are simply UNUSED (harmless: the KAT
- * depends only on the bytes each lane CONSUMES). */
-
-/* gs_load_sign_stream: consume the up-front OUTPUT-indexed sign stream
- * from the lane buffer into `signs` (signbytes = (count+7)/8).  PURE
- * buffer operation -- the caller MUST have ensured >= signbytes are
- * resident.  The AVX512 +SIGN_PAD_AVX512 over-read window stays zero
- * (caller zero-inits signs). */
-static void gs_load_sign_stream(gauss_stream *gs, uint8_t *signs,
-                                size_t signbytes)
+ *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
+ * ===================================================================== */
+void sample_y_stream_init(sample_y_stream *ys,
+                          const uint8_t seedY[SECRETSEEDBYTES])
 {
-    memcpy(signs, gs->buf + gs->pos, signbytes);
-    gs->pos += signbytes;
+    uint8_t in[1 + SECRETSEEDBYTES + 1];
+    unsigned j;
+    in[0] = DS_SAMPLE_Y;
+    memcpy(in + 1, seedY, SECRETSEEDBYTES);
+    for (j = 0; j < SAMPLE_Y_LANES; j++) {
+        in[1 + SECRETSEEDBYTES] = (uint8_t)j;
+        xof256_init(&ys->lanes[j], in, sizeof(in));
+    }
+    shuttle_zeroize(in, sizeof(in));
+    ys->next_lane = 0;
+    ys->pos = 0;
+    ys->avail = 0;
 }
 
-/* gs_consume_minibatch: process ONE GAUSS_BATCH mini-batch of candidate
- * words from the lane buffer, appending accepted coeffs to
- * dst[*coefcnt..count).  PURE buffer operation -- the caller MUST have
- * ensured >= SAMPLE_Y_BATCH_BYTES are resident.  The whole mini-batch is
- * consumed and every candidate evaluated (the pool counters run over whole
- * mini-batches), independent of the coefcnt==count early break.  Shared by
- * the scalar (A) and N-way (B) paths so they cannot diverge. */
-static void gs_consume_minibatch(gauss_stream *gs, int32_t *dst,
-                                 size_t *coefcnt, size_t count,
-                                 const uint8_t *signs, gauss_pool *pool)
+void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
 {
-    int32_t x[GAUSS_BATCH];
-    int32_t yv[GAUSS_BATCH];
-    uint64_t phat[GAUSS_BATCH];
-    uint64_t u[GAUSS_BATCH];
-    const uint8_t *batch = gs->buf + gs->pos;
-    const uint32_t dummy = (uint32_t)(count - (count != 0));
-    int j;
-
-    sampler_sigma2(x, batch, pool);
-    for (j = 0; j < GAUSS_BATCH; j++)
-        yv[j] = (int32_t)batch[SAMPLE_Y_CAND_BYTES * j + 3];
-    for (j = 0; j < GAUSS_BATCH; j += 4) {
-        int xi[4], yi[4];
-        uint64_t po[4];
-        int g;
-        for (g = 0; g < 4; g++) {
-            xi[g] = (int)x[j + g];
-            yi[g] = (int)yv[j + g];
+    while (ys->avail < need) {
+        if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
+            sizeof(ys->buf)) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
         }
-        approx_exp_accept_q64_x4(xi, yi, po);
-        for (g = 0; g < 4; g++)
-            phat[j + g] = po[g];
-    }
-    gauss_resolve_u(u, batch, phat, pool);
-#if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
-    !defined(GAUSS_FINALIZE_SCALAR)
-    {
-        int32_t cand[GAUSS_BATCH], negcand[GAUSS_BATCH];
-        int32_t accept[GAUSS_BATCH], z0[GAUSS_BATCH];
-        gauss_finalize_batch(cand, negcand, accept, z0, x, yv, phat, u,
-                             GAUSS_BATCH);
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            uint32_t done = ct_is_zero_u32((uint32_t)(count - *coefcnt));
-            uint32_t d = (uint32_t)ct_sel_i32(done, (int32_t)dummy,
-                                              (int32_t)*coefcnt);
-            uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
-            uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
-            uint32_t keep =
-                (uint32_t)accept[j] & (1u ^ ((uint32_t)z0[j] & fold));
-            /* sgn is the secret sign of the output coefficient: both
-             * candidates are loaded and combined under a barrier mask,
-             * so neither a branch nor the load address depends on it.
-             * Only the accept bit steers the store, and the accepted
-             * values are independent of the rejection pattern. */
-            int32_t nc = negcand[j], pc = cand[j];
-            int32_t v = ct_select_i32(sgn, nc, pc); /* ct: no branch */
-            if (keep && *coefcnt < count)
-                dst[(*coefcnt)++] = v;
+        {
+            PROF_START(ts);
+            xof256_squeeze(&ys->lanes[ys->next_lane],
+                           ys->buf + ys->pos + ys->avail,
+                           SAMPLE_Y_LANE_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
         }
-        shuttle_zeroize(cand, sizeof(cand));
-        shuttle_zeroize(negcand, sizeof(negcand));
-        shuttle_zeroize(accept, sizeof(accept));
-        shuttle_zeroize(z0, sizeof(z0));
+        ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);
+        ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
-#else
-    for (j = 0; j < GAUSS_BATCH; j++) {
-        int32_t r;
-        uint32_t done = ct_is_zero_u32((uint32_t)(count - *coefcnt));
-        uint32_t d =
-            (uint32_t)ct_sel_i32(done, (int32_t)dummy, (int32_t)*coefcnt);
-        uint32_t sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
-        uint32_t fold = (uint32_t)batch[SAMPLE_Y_CAND_BYTES * j] & 1u;
-        int keep =
-            gauss_finalize(&r, x[j], yv[j], phat[j], u[j], sgn, fold);
-        if (keep && *coefcnt < count)
-            dst[(*coefcnt)++] = r;
-    }
-#endif
-    gs->pos += SAMPLE_Y_BATCH_BYTES;
-    shuttle_zeroize(x, sizeof(x));
-    shuttle_zeroize(yv, sizeof(yv));
-    shuttle_zeroize(phat, sizeof(phat));
-    shuttle_zeroize(u, sizeof(u));
 }
 
-/* gauss_stream_chunk: scalar per-lane path (A) -- produce a flat run of
- * `count` wide-Gaussian samples, refilling this lane's buffer one scalar
- * xof256 squeeze at a time.  Byte-identical to the scalar reference;
- * kept for the non-USE_AVX512_XOF_NWAY build and the malloc-failure
- * fallback. */
-int gauss_stream_chunk(gauss_stream *gs, int32_t *dst, size_t count)
+int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
+                        size_t batch_cap)
 {
-    uint8_t signs[SIGN_BYTES_PER_CHUNK + SIGN_PAD_AVX512];
-    size_t signbytes = (count + 7) / 8;
+    uint8_t signs[SAMPLE_Y_SIGN_BYTES + SAMPLE_Y_SIGN_PAD];
+    const size_t sign_bytes = (total + 7u) / 8u;
     size_t coefcnt = 0;
+    size_t batches = 0;
+    int32_t x[GAUSS_BATCH];
+    uint8_t yv[GAUSS_BATCH];
+    uint64_t thr[GAUSS_BATCH];
     gauss_pool pool;
     int exhausted;
 
-    memset(signs, 0,
-           sizeof(signs)); /* pad zero for the AVX512 LE64 window */
-    {
-        PROF_START(t_sh0);
-        gs_ensure(gs, GAUSS_BLOCK_Y);
-        PROF_STOP(PT_G_SHAKE, t_sh0);
-    }
-    gs_load_sign_stream(gs, signs, signbytes);
-    gauss_pool_load(&pool, gs->buf + gs->pos);
-    gs->pos += SAMPLE_Y_POOL_BYTES;
+    if (total > (size_t)KVEC * (size_t)N)
+        return 1;
 
-    while (coefcnt < count) {
+    sample_y_stream_ensure(ys, sign_bytes);
+    memcpy(signs, ys->buf + ys->pos, sign_bytes);
+    memset(signs + sign_bytes, 0, sizeof(signs) - sign_bytes);
+    PROF_USE(PU_SIGNS, sign_bytes);
+    ys->pos += sign_bytes;
+    ys->avail -= sign_bytes;
+
+    sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES);
+    gauss_pool_load(&pool, ys->buf + ys->pos);
+    ys->pos += SAMPLE_Y_POOL_BYTES;
+    ys->avail -= SAMPLE_Y_POOL_BYTES;
+
+    while (coefcnt < total && batches < batch_cap) {
+        const uint8_t *batch;
+        int consumed;
+
+        sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
+        batch = ys->buf + ys->pos;
+
         {
-            PROF_START(t_sh);
-            gs_ensure(gs, SAMPLE_Y_BATCH_BYTES);
-            PROF_STOP(PT_G_SHAKE, t_sh);
+            PROF_START(tb);
+            sampler_sigma2(x, batch, &pool);
+            PROF_STOP(PT_G_BASESAMP, tb);
+            PROF_USE(PU_SIGMA_S, SAMPLE_Y_CDT_RAND_BYTES);
         }
-        gs_consume_minibatch(gs, dst, &coefcnt, count, signs, &pool);
+
+        memcpy(yv, batch + SAMPLE_Y_CDT_RAND_BYTES, SAMPLE_Y_Y_RAND_BYTES);
+        PROF_USE(PU_Y, SAMPLE_Y_Y_RAND_BYTES);
+
+        {
+            PROF_START(te);
+            sampler_thresh63_batch(thr, x, yv);
+            PROF_STOP(PT_G_APPROXEXP, te);
+        }
+
+        {
+            PROF_START(tf);
+            consumed = gauss_finalize_batch(
+                dst, &coefcnt, total, x, yv, thr,
+                batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES,
+                signs, &pool);
+            PROF_USE(PU_GTAIL,
+                     (size_t)consumed * (size_t)SAMPLE_Y_TAIL_FRESH_BYTES);
+            (void)consumed;
+            PROF_STOP(PT_G_FINAL, tf);
+        }
+
+        ys->pos += SAMPLE_Y_BATCH_BYTES;
+        ys->avail -= SAMPLE_Y_BATCH_BYTES;
+        batches++;
     }
-    exhausted = (int)(pool.exhausted & 1u);
+
+    exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
+    shuttle_zeroize(x, sizeof(x));
+    shuttle_zeroize(yv, sizeof(yv));
+    shuttle_zeroize(thr, sizeof(thr));
     shuttle_zeroize(&pool, sizeof(pool));
     return exhausted;
 }
 
 int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
 {
-    int32_t *ybar = y[0].coeffs; /* KVEC*n contiguous */
-    const size_t ntot = (size_t)KVEC * N;
-    const size_t wy = ntot / XOF_STREAMS; /* lane chunk width (coeffs) */
-    unsigned t;
-    int exhausted = 0;
+    sample_y_stream ys;
+    int exhausted;
 
-    _Static_assert(((KVEC * N) % XOF_STREAMS) == 0,
-                   "KVEC*n must split into 16 lanes");
     _Static_assert(sizeof(poly) == 4 * N, "poly flat layout");
 
-#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
-    /* N-WAY BULK PRESET: keep the BULK ~74 KB/sig of SampleY's gauss XOF
-     * (PT_G_SHAKE, ~93% of SampleY) on the N-way path via gauss_bulk_setup
-     * -- pre-fill BULK_K_SAMPLE_Y blocks for all 16 lanes N-at-a-time,
-     * then consume each lane scalar from its private region
-     * (gauss_stream_chunk), with the rare (K+1)-th block falling back to a
-     * scalar squeeze off the lane's V_K ctx.  Byte-exact to ref. */
-    {
-        gauss_stream *gss = (gauss_stream *)malloc((size_t)XOF_STREAMS *
-                                                   sizeof(gauss_stream));
-        if (gss) {
-            size_t bulk_bytes = 0;
-            uint8_t *bulk = gauss_bulk_setup(gss, DS_SAMPLE_Y, seedY,
-                                             BULK_K_SAMPLE_Y, &bulk_bytes);
-            if (bulk) {
-                for (t = 0; t < XOF_STREAMS; t++)
-                    exhausted |= gauss_stream_chunk(
-                        &gss[t], ybar + (size_t)t * wy, wy);
-                shuttle_zeroize(bulk, bulk_bytes);
-                free(bulk);
-                shuttle_zeroize(
-                    gss, (size_t)XOF_STREAMS * sizeof(gauss_stream));
-                free(gss);
-                return exhausted;
-            }
-            free(gss);
-        }
-        /* malloc failure: fall through to the scalar per-lane path. */
-    }
-#endif
-
-    for (t = 0; t < XOF_STREAMS; t++) {
-        gauss_stream gs;
-        gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, t);
-        exhausted |= gauss_stream_chunk(&gs, ybar + (size_t)t * wy, wy);
-        shuttle_zeroize(&gs, sizeof(gs));
-    }
+    sample_y_stream_init(&ys, seedY);
+    exhausted = sample_y_stream_vec(&ys, y[0].coeffs, (size_t)KVEC * N,
+                                    SAMPLE_Y_BATCH_CAP);
+    shuttle_zeroize(&ys, sizeof(ys));
     return exhausted;
 }

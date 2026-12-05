@@ -67,12 +67,11 @@ kstar() {
         }' "$1"
 }
 
-emit_macro() {  # mode  K_expand_s  K_sample_y
+emit_macro() {  # mode  K_expand_s
     if [ "$1" = 128 ]; then printf '#if SHUTTLE_MODE == 128\n'
     elif [ "$1" = 256 ]; then printf '#elif SHUTTLE_MODE == 256\n'
     else printf '#elif SHUTTLE_MODE == 512\n'; fi
     printf '#    define BULK_K_EXPAND_S %s\n' "$2"
-    printf '#    define BULK_K_SAMPLE_Y %s\n' "$3"
 }
 
 rc=0
@@ -97,8 +96,8 @@ for mode in 128 256 512; do
         } >> "$LOG"
         eval "K_${mode}_${s}=$K"
     done
-    es=$(eval echo \$K_${mode}_0); sy=$(eval echo \$K_${mode}_1)
-    MACRO_BLOCK="$MACRO_BLOCK$(emit_macro "$mode" "$es" "$sy")
+    es=$(eval echo \$K_${mode}_0)
+    MACRO_BLOCK="$MACRO_BLOCK$(emit_macro "$mode" "$es")
 "
 done
 printf '#endif\n' >> "$LOG"
@@ -109,7 +108,7 @@ printf '\n(full derivation logged to %s)\n' "$LOG" >&2
 if [ "$CHECK" = 1 ]; then
     # Compare each derived macro against the current polyvec.h value.
     for mode in 128 256 512; do
-        for pair in "EXPAND_S 0" "SAMPLE_Y 1"; do
+        for pair in "EXPAND_S 0"; do
             set -- $pair; tag=$1; s=$2
             want=$(eval echo \$K_${mode}_${s})
             have=$(awk -v m="$mode" '

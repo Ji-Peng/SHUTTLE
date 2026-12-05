@@ -335,16 +335,17 @@ static int test_sample_y(void)
 {
     static poly y1[KVEC], y2[KVEC];
     uint8_t seedY[SECRETSEEDBYTES];
-    int fail = 0, p, i;
+    int fail = 0, p, i, ex1, ex2;
     long double e2 = 0.0L, mean = 0.0L;
     long cnt = 0;
     int mn = 1 << 30, mx = -(1 << 30);
 
     fill_seed(seedY, SECRETSEEDBYTES, 0x88);
-    sample_y(y1, seedY);
-    sample_y(y2, seedY);
-    if (memcmp(y1, y2, sizeof(y1)) != 0) {
-        printf("    SampleY NOT deterministic\n");
+    ex1 = sample_y(y1, seedY);
+    ex2 = sample_y(y2, seedY);
+    if (ex1 != 0 || ex2 != 0 || memcmp(y1, y2, sizeof(y1)) != 0) {
+        printf(
+            "    SampleY NOT deterministic or unexpectedly exhausted\n");
         fail = 1;
     }
     for (p = 0; p < KVEC; p++)
@@ -385,137 +386,163 @@ static int test_sample_y(void)
     return fail;
 }
 
-/* ===================== batch == full-width oracle (e) ================
- * Re-derive one SampleY lane chunk with an INDEPENDENT candidate-at-a-time
- * loop over the SAME per-lane stream bytes: it keeps its own pool
- * counters, assembles each candidate's full 96-bit CDT word and 64-bit
- * Bernoulli word, counts the RCDT rows with cdt_scan96 on a one-sample
- * grouped buffer and calls the scalar approx_exp, and must be
- * bit-identical to gauss_stream_chunk (whose sampler_sigma2 /
- * gauss_resolve_u are the SIMD kernels in the AVX builds).  Several lanes
- * and seeds are replayed. */
-static int oracle_chunk(int32_t *out, const uint8_t *seedY, unsigned lane,
-                        size_t wy)
+/* ===================== SampleY == full-width oracle (e) ================
+ * Re-derives the entire KVEC*N SampleY output vector from raw sub-stream
+ * XOFs XOF(0x08 || seedY || LE8(j)), 0 <= j < SAMPLE_Y_LANES, concatenated
+ * in lane-major L x U units (whole unit squeezed at once, proving scalar
+ * single- lane cycling produces the exact same stream as whole-unit SIMD
+ * refills). */
+static int oracle_sample_y(int32_t *out,
+                           const uint8_t seedY[SECRETSEEDBYTES])
 {
-    gauss_stream gs;
-    uint8_t signs[SIGN_BYTES_PER_CHUNK + SIGN_PAD_AVX512];
-    const uint8_t *pb;
-    uint64_t s_low[SAMPLE_Y_POOL_S_WORDS], t_low[SAMPLE_Y_POOL_T_WORDS];
-    size_t signbytes = (wy + 7) / 8, coefcnt = 0;
-    unsigned cs = 0, ct = 0, k;
+    const size_t total = (size_t)KVEC * (size_t)N;
+    const size_t sign_bytes = (total + 7u) / 8u;
+    const size_t max_bytes =
+        sign_bytes + SAMPLE_Y_POOL_BYTES +
+        (size_t)SAMPLE_Y_BATCH_CAP * (size_t)SAMPLE_Y_BATCH_BYTES;
+    const size_t nunits = (max_bytes + (size_t)SAMPLE_Y_UNIT_BYTES - 1u) /
+                          (size_t)SAMPLE_Y_UNIT_BYTES;
+    uint8_t *stream =
+        (uint8_t *)malloc(nunits * (size_t)SAMPLE_Y_UNIT_BYTES);
+    xof_ctx ctx[SAMPLE_Y_LANES];
+    uint8_t in[1 + SECRETSEEDBYTES + 1];
+    uint32_t s_lo[SAMPLE_Y_POOL_S_WORDS], s_mid[SAMPLE_Y_POOL_S_WORDS];
+    uint32_t s_hi[SAMPLE_Y_POOL_S_WORDS];
+    uint64_t t_low[SAMPLE_Y_POOL_T_WORDS];
+    const uint8_t *signs, *pb;
+    size_t pos = 0, coefcnt = 0, batches = 0, u;
+    unsigned j, cs = 0, ct = 0;
     int exhausted = 0;
-    gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, lane);
-    memset(signs, 0, sizeof(signs));
-    gs_ensure(&gs, GAUSS_BLOCK_Y);
-    memcpy(signs, gs.buf + gs.pos, signbytes);
-    gs.pos += signbytes;
-    pb = gs.buf + gs.pos;
-    for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
-        unsigned b;
-        s_low[k] = 0;
-        for (b = 0; b < 8; b++)
-            s_low[k] |= (uint64_t)pb[8 * k + b] << (8 * b);
+
+    if (!stream)
+        return -1;
+
+    in[0] = DS_SAMPLE_Y;
+    memcpy(in + 1, seedY, SECRETSEEDBYTES);
+    for (j = 0; j < SAMPLE_Y_LANES; j++) {
+        in[1 + SECRETSEEDBYTES] = (uint8_t)j;
+        xof256_init(&ctx[j], in, sizeof(in));
     }
-    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
-        unsigned b;
-        t_low[k] = 0;
-        for (b = 0; b < 6; b++)
-            t_low[k] |= (uint64_t)pb[SAMPLE_Y_POOL_S_BYTES + 6 * k + b]
-                        << (8 * b);
-        t_low[k] &= ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
+    /* Squeeze whole L x U lane-major units up front. */
+    for (u = 0; u < nunits; u++) {
+        uint8_t *unit = stream + u * (size_t)SAMPLE_Y_UNIT_BYTES;
+        for (j = 0; j < SAMPLE_Y_LANES; j++)
+            xof256_squeeze(
+                &ctx[j],
+                unit + (size_t)j * (size_t)SAMPLE_Y_LANE_UNIT_BYTES,
+                SAMPLE_Y_LANE_UNIT_BYTES);
     }
-    gs.pos += SAMPLE_Y_POOL_BYTES;
-    while (coefcnt < wy) {
-        int j;
-        gs_ensure(&gs, SAMPLE_Y_BATCH_BYTES);
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            const uint8_t *w = gs.buf + gs.pos + 8 * j;
-            uint64_t q = 0, sl, u, ph;
-            uint32_t f, uh, d, sgn;
+
+    signs = stream + pos;
+    pos += sign_bytes;
+    pb = stream + pos;
+    pos += SAMPLE_Y_POOL_BYTES;
+
+    for (j = 0; j < SAMPLE_Y_POOL_S_WORDS; j++) {
+        const uint8_t *sp = pb + 9u * j;
+        s_lo[j] = load_le32(sp);
+        s_mid[j] = load_le32(sp + 4);
+        s_hi[j] = (uint32_t)sp[8];
+    }
+    for (j = 0; j < SAMPLE_Y_POOL_T_WORDS; j++) {
+        const uint8_t *wp = pb + SAMPLE_Y_POOL_S_BYTES + 6u * j;
+        t_low[j] =
+            (uint64_t)load_le32(wp) | ((uint64_t)load_le16(wp + 4) << 32);
+    }
+
+    while (coefcnt < total && batches < SAMPLE_Y_BATCH_CAP) {
+        const uint8_t *batch = stream + pos;
+        int32_t xs[GAUSS_BATCH];
+        int s;
+        for (s = 0; s < GAUSS_BATCH; s++) {
+            uint32_t f = load_le24(batch + 3 * s);
+            int i, amb = (f == 0);
+            uint32_t v0 = 0, v1 = 0, v2 = f << 8;
             uint8_t one[96];
-            int32_t x, r;
-            unsigned b;
-            int i, amb = 0;
-            for (b = 0; b < 8; b++)
-                q |= (uint64_t)w[b] << (8 * b);
-            f = (uint32_t)(q >> 32);
             for (i = 0; i < RCDT_Z_ENTRIES; i++)
-                amb |= (f == SHUTTLE_RCDT_Z[i][2]);
-            sl = (cs < SAMPLE_Y_POOL_S_WORDS) ? s_low[cs] : 0;
+                amb |= (f == (SHUTTLE_RCDT_Z[i][2] >> 8));
+            if (cs < SAMPLE_Y_POOL_S_WORDS) {
+                v0 = s_lo[cs];
+                v1 = s_mid[cs];
+                v2 |= s_hi[cs];
+            }
             if (amb) {
                 exhausted |= (cs >= SAMPLE_Y_POOL_S_WORDS);
                 cs++;
             }
             memset(one, 0, sizeof(one));
-            for (b = 0; b < 4; b++) {
-                one[b] = (uint8_t)(sl >> (8 * b));
-                one[32 + b] = (uint8_t)(sl >> (32 + 8 * b));
-                one[64 + b] = (uint8_t)(f >> (8 * b));
+            for (i = 0; i < 4; i++) {
+                one[i] = (uint8_t)(v0 >> (8 * i));
+                one[32 + i] = (uint8_t)(v1 >> (8 * i));
+                one[64 + i] = (uint8_t)(v2 >> (8 * i));
             }
-            cdt_scan96(&x, one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
-            ph = approx_exp_accept_q64((int)x, (int)((q >> 24) & 0xFFu));
-            uh = (uint32_t)(q >> 1) &
-                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
-            u = ((uint64_t)uh << SAMPLE_Y_EXP_POOL_BITS) |
-                ((ct < SAMPLE_Y_POOL_T_WORDS) ? t_low[ct] : 0);
-            if (uh == (uint32_t)(ph >> SAMPLE_Y_EXP_POOL_BITS)) {
+            cdt_scan96(&xs[s], one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
+        }
+        for (s = 0; s < GAUSS_BATCH && coefcnt < total; s++) {
+            uint8_t yv = batch[96 + s];
+            uint32_t w16 = load_le16(batch + 128 + 2 * s);
+            uint64_t thr =
+                shuttle_exp63_thr((uint32_t)xs[s], (uint32_t)yv);
+            uint32_t uh = (w16 >> 1) & 0x7FFFu;
+            uint64_t tl = (ct < SAMPLE_Y_POOL_T_WORDS) ? t_low[ct] : 0;
+            uint64_t u63 = ((uint64_t)uh << 48) | tl;
+            int cand = ((int)xs[s] << 8) | (int)yv;
+            int accept, keep;
+            if (uh == (uint32_t)(thr >> 48)) {
                 exhausted |= (ct >= SAMPLE_Y_POOL_T_WORDS);
                 ct++;
             }
-            d = (uint32_t)(coefcnt < wy ? coefcnt : wy - 1);
-            sgn = (uint32_t)(signs[d >> 3] >> (d & 7)) & 1u;
-            if (gauss_finalize(&r, x, (int32_t)((q >> 24) & 0xFFu), ph, u,
-                               sgn, (uint32_t)(q & 1u)) &&
-                coefcnt < wy)
-                out[coefcnt++] = r;
+            accept = (u63 < thr) ? 1 : 0;
+            keep = accept & !(cand == 0 && (w16 & 1u) != 0);
+            if (keep) {
+                uint32_t sgn =
+                    (uint32_t)(signs[coefcnt >> 3] >> (coefcnt & 7u)) & 1u;
+                out[coefcnt++] = sgn ? -cand : cand;
+            }
         }
-        gs.pos += SAMPLE_Y_BATCH_BYTES;
+        pos += SAMPLE_Y_BATCH_BYTES;
+        batches++;
     }
+    if (coefcnt < total)
+        exhausted = 1;
+    free(stream);
     return exhausted;
 }
 
 static int test_batch_eq_scalar(void)
 {
     uint8_t seedY[SECRETSEEDBYTES];
-    const size_t wy = (size_t)KVEC * N / XOF_STREAMS;
-    int32_t *batch = (int32_t *)malloc(wy * sizeof(int32_t));
-    int32_t *scal = (int32_t *)malloc(wy * sizeof(int32_t));
+    static poly y_got[KVEC];
+    const size_t ntot = (size_t)KVEC * (size_t)N;
+    int32_t *scal = (int32_t *)malloc(ntot * sizeof(int32_t));
     int fail = 0, rep;
-    if (!batch || !scal) {
+    if (!scal) {
         printf("    OOM\n");
-        free(batch);
-        free(scal);
         return 1;
     }
     for (rep = 0; rep < 8; rep++) {
-        unsigned lane = (unsigned)(rep * 5) % XOF_STREAMS;
-        gauss_stream gs;
         int ex_b, ex_s;
         fill_seed(seedY, SECRETSEEDBYTES, (uint8_t)(0x99 + rep));
-        gauss_stream_init(&gs, DS_SAMPLE_Y, seedY, lane);
-        ex_b = gauss_stream_chunk(&gs, batch, wy);
-        ex_s = oracle_chunk(scal, seedY, lane, wy);
-        if (ex_b != ex_s || memcmp(batch, scal, wy * sizeof(int32_t))) {
-            printf("    SampleY lane %u: chunk != full-width oracle\n",
-                   lane);
+        ex_b = sample_y(y_got, seedY);
+        ex_s = oracle_sample_y(scal, seedY);
+        if (ex_b != ex_s ||
+            memcmp(y_got[0].coeffs, scal, ntot * sizeof(int32_t)) != 0) {
+            printf("    SampleY rep %d: mismatch vs whole-unit oracle\n",
+                   rep);
             fail = 1;
         }
     }
     if (!fail)
         printf(
-            "    SampleY chunk == full-width oracle (8 lanes x %zu "
+            "    SampleY == whole-unit lane-major oracle (8 seeds x %zu "
             "coeffs)\n",
-            wy);
-    free(batch);
+            ntot);
     free(scal);
     return fail;
 }
 
-/* ===================== Bernoulli pool path (forced ambiguity) ===========
- * gauss_resolve_u on crafted mini-batches: candidates whose fresh u_h is
- * forced to p_hat >> 41 must take the Bernoulli pool words in order, the
- * others must keep their fresh top bits; 11 forced candidates (one more
- * than the pool) must set `exhausted`. */
+/* ===== Bernoulli pool & mini-batch cap restart (forced corners) ========
+ */
 static uint64_t xs64 = 0x243F6A8885A308D3ULL;
 static uint64_t xs_next(void)
 {
@@ -524,69 +551,156 @@ static uint64_t xs_next(void)
     xs64 ^= xs64 << 17;
     return xs64;
 }
+
 static int test_resolve_u_pool(void)
 {
     int fail = 0, round;
+
+    /* (1) Forced Bernoulli ambiguity, pool ordering, y==0 non-ambiguity,
+     * 33-tie overflow (`exhausted == 1`), and consumed-only advance at
+     * len. */
     for (round = 0; round < 200; round++) {
-        uint8_t batch[SAMPLE_Y_BATCH_BYTES], poolb[SAMPLE_Y_POOL_BYTES];
-        uint64_t phat[GAUSS_BATCH], u[GAUSS_BATCH];
-        uint64_t tl[SAMPLE_Y_POOL_T_WORDS];
+        uint8_t poolb[SAMPLE_Y_POOL_BYTES];
+        uint8_t rej[SAMPLE_Y_TAIL_RAND_BYTES];
+        uint8_t signs[8 + SAMPLE_Y_SIGN_PAD];
+        int32_t x[GAUSS_BATCH];
+        uint8_t yv[GAUSS_BATCH];
+        uint64_t thr[GAUSS_BATCH];
+        int32_t out_got[GAUSS_BATCH], out_ref[GAUSS_BATCH];
         gauss_pool pool;
-        int want = (round % 4 == 3) ? SAMPLE_Y_POOL_T_WORDS + 1
-                                    : (int)(xs_next() % 11u);
-        int namb = 0, j, k;
+        size_t cnt_got = 0, cnt_ref = 0;
+        size_t len = (round % 5 == 0) ? 11u : (size_t)GAUSS_BATCH;
+        unsigned ct_ref = 0, ex_ref = 0;
+        int j, k, consumed;
+
         for (k = 0; k < (int)sizeof(poolb); k++)
             poolb[k] = (uint8_t)xs_next();
-        for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
-            int b;
-            tl[k] = 0;
-            for (b = 0; b < 6; b++)
-                tl[k] |= (uint64_t)poolb[SAMPLE_Y_POOL_S_BYTES + 6 * k + b]
-                         << (8 * b);
-            tl[k] &= ((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u;
-        }
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            uint64_t q = xs_next();
-            uint32_t uh;
-            phat[j] = (j & 1) ? xs_next() : (xs_next() >> (j & 31));
-            if ((j % 2 == 0) && namb < want)
-                q = (q & ~(uint64_t)0xFFFFFEu) |
-                    ((phat[j] >> SAMPLE_Y_EXP_POOL_BITS) << 1);
-            for (k = 0; k < 8; k++)
-                batch[8 * j + k] = (uint8_t)(q >> (8 * k));
-            uh = (uint32_t)(q >> 1) &
-                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
-            if (uh == (uint32_t)(phat[j] >> SAMPLE_Y_EXP_POOL_BITS))
-                namb++;
-        }
+        for (k = 0; k < (int)sizeof(signs); k++)
+            signs[k] = (uint8_t)xs_next();
+        memset(signs + 8, 0, SAMPLE_Y_SIGN_PAD);
         gauss_pool_load(&pool, poolb);
-        gauss_resolve_u(u, batch, phat, &pool);
-        namb = 0;
+        if (round % 4 == 3)
+            pool.cnt_t = SAMPLE_Y_POOL_T_WORDS - 4u;
+        ct_ref = pool.cnt_t;
+
         for (j = 0; j < GAUSS_BATCH; j++) {
-            uint64_t q = 0;
-            uint32_t uh;
-            for (k = 0; k < 8; k++)
-                q |= (uint64_t)batch[8 * j + k] << (8 * k);
-            uh = (uint32_t)(q >> 1) &
-                 ((1u << SAMPLE_Y_EXP_FRESH_BITS) - 1u);
-            if ((u[j] >> SAMPLE_Y_EXP_POOL_BITS) != uh)
-                fail = 1;
-            if (uh == (uint32_t)(phat[j] >> SAMPLE_Y_EXP_POOL_BITS)) {
-                uint64_t lo =
-                    u[j] & (((uint64_t)1 << SAMPLE_Y_EXP_POOL_BITS) - 1u);
-                if (lo != (namb < SAMPLE_Y_POOL_T_WORDS ? tl[namb] : 0))
-                    fail = 1;
-                namb++;
+            uint64_t r = xs_next();
+            uint32_t w16;
+            x[j] = (int32_t)(r % 37u);
+            yv[j] = (j % 7 == 0) ? 0u : (uint8_t)(1u + ((r >> 8) % 255u));
+            thr[j] = shuttle_exp63_thr((uint32_t)x[j], (uint32_t)yv[j]);
+            w16 = (uint32_t)(r >> 16) & 0xFFFFu;
+            if (yv[j] != 0 && (j % 2 == 0)) {
+                w16 =
+                    ((uint32_t)(thr[j] >> SAMPLE_Y_TAIL_POOL_BITS) << 1) |
+                    (w16 & 1u);
+            }
+            rej[2 * j + 0] = (uint8_t)(w16 & 0xFFu);
+            rej[2 * j + 1] = (uint8_t)((w16 >> 8) & 0xFFu);
+        }
+
+        consumed = gauss_finalize_batch(out_got, &cnt_got, len, x, yv, thr,
+                                        rej, signs, &pool);
+
+        for (j = 0; j < GAUSS_BATCH && cnt_ref < len; j++) {
+            uint32_t w16 = load_le16(rej + 2 * j);
+            uint32_t uh = (w16 >> 1) & 0x7FFFu;
+            uint64_t tl =
+                (ct_ref < SAMPLE_Y_POOL_T_WORDS) ? pool.t[ct_ref] : 0;
+            uint64_t u63 = ((uint64_t)uh << 48) | tl;
+            int cand = (x[j] << 8) | (int)yv[j];
+            int keep;
+            if (yv[j] == 0 && uh == (uint32_t)(thr[j] >> 48))
+                fail = 1; /* y==0 has thr >> 48 == 0x8000 > uh always */
+            if (uh == (uint32_t)(thr[j] >> 48)) {
+                ex_ref |= (ct_ref >= SAMPLE_Y_POOL_T_WORDS);
+                ct_ref++;
+            }
+            keep = (u63 < thr[j]) && !(cand == 0 && (w16 & 1u));
+            if (keep) {
+                uint32_t sgn =
+                    (uint32_t)(signs[cnt_ref >> 3] >> (cnt_ref & 7u)) & 1u;
+                out_ref[cnt_ref++] = sgn ? -cand : cand;
             }
         }
-        if (pool.cnt_t != (uint32_t)namb ||
-            pool.exhausted != (uint32_t)(namb > SAMPLE_Y_POOL_T_WORDS))
+        if (consumed != j || cnt_got != cnt_ref || pool.cnt_t != ct_ref ||
+            pool.exhausted != ex_ref ||
+            memcmp(out_got, out_ref, cnt_ref * sizeof(int32_t)) != 0) {
+            fail = 1;
+        }
+    }
+
+    /* (2) Mini-batch cap restart AND CDT pool-overflow restart in
+     * sample_y_stream_vec:
+     *   (2a) Preload 1 all-rejecting mini-batch followed by 1
+     * all-accepting mini-batch (728 bytes total, fits in ys.buf for both
+     * XOF modes): with batch_cap=2 and total=64, coefcnt reaches 32 < 64
+     * so sample_y_stream_vec stops at batch_cap and returns 1; with
+     *        batch_cap=2 and total=32 on the same bytes, coefcnt reaches
+     * 32 at batch 2 and returns 0. (2b) Preload 1 all-zero mini-batch (f=0
+     * -> 32 CDT ties > 16 words, y=0, fold=0 -> all 32 accept) for
+     * total=32: coefcnt reaches 32 in 1 batch, and sample_y_stream_vec
+     * returns 1 via pool.exhausted. */
+    {
+        int32_t dst64[64];
+        sample_y_stream ys;
+        uint8_t seedY[SECRETSEEDBYTES];
+        const size_t pre_bytes =
+            8u + SAMPLE_Y_POOL_BYTES + 2u * (size_t)SAMPLE_Y_BATCH_BYTES;
+        uint8_t *mb0, *mb1;
+        int j, ex;
+
+        if (pre_bytes > sizeof(ys.buf))
+            return 1;
+        fill_seed(seedY, SECRETSEEDBYTES, 0xCC);
+        sample_y_stream_init(&ys, seedY);
+        memset(ys.buf, 0, pre_bytes);
+        mb0 = ys.buf + 8u + SAMPLE_Y_POOL_BYTES;
+        mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
+        for (j = 0; j < GAUSS_BATCH; j++) {
+            mb0[3 * j + 0] = 1u;          /* non-ambiguous f = 1 */
+            mb0[96 + j] = 255u;           /* y = 255 */
+            mb0[128 + 2 * j + 0] = 0xFEu; /* u_h = 0x7FFF -> rejects */
+            mb0[128 + 2 * j + 1] = 0xFFu;
+            mb1[3 * j + 0] = 1u; /* non-ambiguous f = 1, y = 0, fold = 0 */
+        }
+        ys.pos = 0;
+        ys.avail = pre_bytes;
+        ex = sample_y_stream_vec(&ys, dst64, 64u, 2u);
+        if (ex != 1)
+            fail = 1;
+
+        /* Re-run with total=32 (sign_bytes = 4u, so shift header by 4
+         * bytes).
+         */
+        memset(ys.buf, 0, pre_bytes);
+        mb0 = ys.buf + 4u + SAMPLE_Y_POOL_BYTES;
+        mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
+        for (j = 0; j < GAUSS_BATCH; j++) {
+            mb0[3 * j + 0] = 1u;
+            mb0[96 + j] = 255u;
+            mb0[128 + 2 * j + 0] = 0xFEu;
+            mb0[128 + 2 * j + 1] = 0xFFu;
+            mb1[3 * j + 0] = 1u;
+        }
+        ys.pos = 0;
+        ys.avail =
+            4u + SAMPLE_Y_POOL_BYTES + 2u * (size_t)SAMPLE_Y_BATCH_BYTES;
+        ex = sample_y_stream_vec(&ys, dst64, 32u, 2u);
+        if (ex != 0)
+            fail = 1;
+
+        sample_y_stream_init(&ys, seedY);
+        memset(ys.buf, 0, 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES);
+        ys.pos = 0;
+        ys.avail = 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES;
+        ex = sample_y_stream_vec(&ys, dst64, 32u, SAMPLE_Y_BATCH_CAP);
+        if (ex != 1)
             fail = 1;
     }
-    printf(
-        "    gauss_resolve_u: forced-ambiguous candidates take the pool "
-        "words in order; exhaustion flagged: %s\n",
-        fail ? "MISMATCH" : "ok");
+
+    printf("    Bernoulli pool + cap/exhaustion restart corners: %s\n",
+           fail ? "MISMATCH" : "ok");
     return fail;
 }
 
@@ -626,9 +740,9 @@ static int test_cursor_determinism(void)
         printf("    NOISE_MINIBATCH_RAND_BYTES macro inconsistent\n");
         fail = 1;
     }
-    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 8 ||
+    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 6 ||
         SAMPLE_Y_POOL_BYTES !=
-            8 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
+            9 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
         printf("    SampleY batch / pool byte budget inconsistent\n");
         fail = 1;
     }
@@ -638,119 +752,6 @@ static int test_cursor_determinism(void)
         (int)NOISE_MINIBATCH_RAND_BYTES, (int)SAMPLE_Y_BATCH_BYTES);
     return fail;
 }
-
-/* ===== (g) gauss_finalize_batch == per-candidate gauss_finalize ======= *
- * SIMD-only: the vectorized SIGN-INDEPENDENT precompute (cand/negcand/
- * accept/z0) must be BIT-IDENTICAL to GAUSS_BATCH scalar gauss_finalize
- * calls, for every (x,y,p_hat,tail,sign), including the precision-critical
- * 64-bit unsigned Bernoulli compare at its hard edges (u == p_hat, u =
- * p_hat-1, p_hat in {0, 2^64-1}, the high-bit straddle).  We replay the
- * exact downstream keep + value logic so this exercises the full
- * finalize, not just the precompute. */
-#if (defined(USE_AVX2_SAMPLER) && defined(__AVX2__)) || \
-    (defined(USE_AVX512_SAMPLER) && defined(__AVX512F__))
-/* tiny deterministic 64-bit PRNG (splitmix64) -- test-only, libm-free. */
-static uint64_t sm64_state;
-static uint64_t sm64(void)
-{
-    uint64_t z = (sm64_state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-static int test_finalize_batch_eq_scalar(void)
-{
-    int fail = 0;
-    long iter, mism = 0, n_acc = 0, n_z0 = 0, n_edge = 0;
-    const long NITER = 200000;
-    sm64_state = 0x5117711ECAFEF00DULL ^ (uint64_t)SHUTTLE_MODE;
-    for (iter = 0; iter < NITER; iter++) {
-        int32_t x[GAUSS_BATCH], y[GAUSS_BATCH];
-        uint64_t phat[GAUSS_BATCH];
-        uint64_t tail[GAUSS_BATCH];
-        uint8_t sgnbit[GAUSS_BATCH];
-        uint8_t foldbit[GAUSS_BATCH];
-        int32_t cand[GAUSS_BATCH], negc[GAUSS_BATCH];
-        int32_t acc[GAUSS_BATCH], z0[GAUSS_BATCH];
-        int j;
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            uint64_t r = sm64();
-            x[j] = (int32_t)(r % 37);           /* x in [0,36]  */
-            y[j] = (int32_t)((r >> 8) & 0xFFu); /* y in [0,255] */
-            sgnbit[j] = (uint8_t)((r >> 17) & 1u);
-            foldbit[j] = (uint8_t)((r >> 18) & 1u);
-            /* p_hat: mix full-range draws with the Bernoulli hard edges.
-             */
-            {
-                uint64_t p = sm64();
-                int pm = (int)((r >> 20) & 7u);
-                if (pm == 0)
-                    p = 0;
-                else if (pm == 1)
-                    p = ~0ULL;
-                else if (pm == 2)
-                    p = 0x8000000000000000ULL; /* high-bit straddle */
-                else if (pm == 3)
-                    p &= 0xFFFFu; /* small */
-                phat[j] = p;
-                if (pm <= 2)
-                    n_edge++;
-            }
-            /* tail u: usually independent, but sometimes pin u to {p_hat,
-             * p_hat-1, p_hat+1} to stress the exact compare boundary. */
-            {
-                uint64_t u = sm64();
-                int em = (int)((u >> 3) & 7u);
-                if (em == 0)
-                    u = phat[j];
-                else if (em == 1)
-                    u = phat[j] - 1ULL;
-                else if (em == 2)
-                    u = phat[j] + 1ULL;
-                tail[j] = u;
-            }
-        }
-        /* SIMD precompute over the whole batch. */
-        gauss_finalize_batch(cand, negc, acc, z0, x, y, phat, tail,
-                             GAUSS_BATCH);
-        /* per-candidate scalar oracle + full downstream comparison. */
-        for (j = 0; j < GAUSS_BATCH; j++) {
-            int32_t r_s;
-            uint32_t sgn = sgnbit[j] & 1u;
-            uint32_t fold = foldbit[j] & 1u;
-            int keep_s = gauss_finalize(&r_s, x[j], y[j], phat[j], tail[j],
-                                        sgn, fold);
-            /* reconstruct the SIMD keep + value with the SAME sign logic
-             */
-            uint32_t keep_v =
-                (uint32_t)acc[j] & (1u ^ ((uint32_t)z0[j] & fold));
-            int32_t r_v = sgn ? negc[j] : cand[j];
-            if ((int)keep_v != keep_s || r_v != r_s) {
-                if (mism < 8)
-                    printf(
-                        "    MISMATCH iter=%ld j=%d x=%d y=%d phat=%llu "
-                        "sgn=%u: scal(keep=%d r=%d) simd(keep=%d r=%d) "
-                        "[acc=%d z0=%d cand=%d]\n",
-                        iter, j, x[j], y[j], (unsigned long long)phat[j],
-                        sgn, keep_s, r_s, (int)keep_v, r_v, acc[j], z0[j],
-                        cand[j]);
-                mism++;
-            }
-            n_acc += (acc[j] != 0);
-            n_z0 += (z0[j] != 0);
-        }
-    }
-    printf(
-        "    gauss_finalize_batch vs scalar: %ld batches x %d cand = %ld "
-        "candidates, %ld accepts, %ld z0, %ld edge p_hat, "
-        "mismatches=%ld\n",
-        NITER, (int)GAUSS_BATCH, NITER * (long)GAUSS_BATCH, n_acc, n_z0,
-        n_edge, mism);
-    if (mism != 0)
-        fail = 1;
-    return fail;
-}
-#endif /* SIMD sampler */
 
 int main(void)
 {
@@ -766,17 +767,10 @@ int main(void)
     report("SampleC weight+binary+determinism", test_sample_c());
     printf("[e] SampleY / SampleDGauss (wide Gaussian r=825)\n");
     report("SampleY stats+determinism", test_sample_y());
-    report("SampleY chunk == full-width oracle", test_batch_eq_scalar());
-    report("Bernoulli pool path (forced ambiguity)",
-           test_resolve_u_pool());
+    report("SampleY == whole-unit oracle", test_batch_eq_scalar());
+    report("Bernoulli pool + cap restart", test_resolve_u_pool());
     printf("[f] cursor-advance determinism\n");
     report("mini-batch fixed cursor advance", test_cursor_determinism());
-#if (defined(USE_AVX2_SAMPLER) && defined(__AVX2__)) || \
-    (defined(USE_AVX512_SAMPLER) && defined(__AVX512F__))
-    printf("[g] gauss_finalize_batch (SIMD) == scalar gauss_finalize\n");
-    report("gauss_finalize_batch bit-exact",
-           test_finalize_batch_eq_scalar());
-#endif
     printf("\n%s (%d failures)\n",
            g_fails ? "FAILURES PRESENT" : "ALL PASS", g_fails);
     return g_fails ? 1 : 0;
