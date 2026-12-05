@@ -80,6 +80,14 @@
  * the reference (see the long comment below) so that even the `batch % 16`
  * tail (when present) is not auto-vectorized into a secret-index gather.
  */
+/* GCC 13.3 (not 13.4, not 11) miscompiles this file at -O3 when its SLP
+ * vectorizer rewrites the scalar glue around the SampleY intrinsics kernels:
+ * the KAT diverges under -mtune=icelake-server.  The kernels are written with
+ * intrinsics, so disabling SLP here costs nothing measurable. */
+#if defined(__GNUC__) && !defined(__clang__)
+#    pragma GCC optimize("no-tree-slp-vectorize")
+#endif
+
 #include "sampler.h"
 
 #include "approx_exp.h"
