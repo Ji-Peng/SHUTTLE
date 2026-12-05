@@ -190,6 +190,14 @@ class Shuttle:
             return self.tree_hash4(0x05, 0x0A, pk, n)
         return self._xof256_once(bytes([0x05]) + bytes(pk), n)
 
+    def hash_ch(self, enc, mu):
+        """seed_c = HashCh(EncodeCom || mu): flat 0x04||.. (NGCC), four-leaf
+        tree over EncodeCom || mu (SHA3)."""
+        n = self.p["CHALLENGESEEDBYTES"]
+        if self.sha3:
+            return self.tree_hash4(0x04, 0x0B, bytes(enc) + bytes(mu), n)
+        return self._xof256_once(bytes([0x04]) + bytes(enc) + bytes(mu), n)
+
     def irs_coins(self, seedY):
         """IRS coins (irs.c irs_coins).  NGCC: one 0x09||seed_y stream of
         TAU*18 bytes.  SHA3: four SHAKE256 lanes 0x09||seed_y||LE16(i) of
@@ -316,8 +324,7 @@ class Shuttle:
                       for j in range(EM)]
             # seed_c = HashCh(0x04 || EncodeCom(w_h, w_0) || mu).
             enc = self.pack.encode_com_vec(comY_h, comY_0)
-            seedC = self._xof256_once(bytes([0x04]) + enc + bytes(mu),
-                                      p["CHALLENGESEEDBYTES"])
+            seedC = self.hash_ch(enc, mu)
             c = self.sample_c(seedC)
             irs_buf = self.irs_coins(seedY)
             z_tilde = self.irs.reject_sample(irs_buf, y, c, sk_tilde)
@@ -368,8 +375,7 @@ class Shuttle:
         comY_tilde = self.rnd.mat_mul_z1_2q(z1, c, bhat, Ahat)
         comY_h, z2p = self.rnd.use_hint(hint, comY_tilde, comY0p0)
         enc = self.pack.encode_com_vec(comY_h, comY0p_pad(comY0p0, EM, n))
-        seedCp = self._xof256_once(bytes([0x04]) + enc + bytes(mu),
-                                   p["CHALLENGESEEDBYTES"])
+        seedCp = self.hash_ch(enc, mu)
         return (bytes(seedCp) == bytes(seedC)
                 and self.rnd.response_norm_ok(z1, z2p))
 

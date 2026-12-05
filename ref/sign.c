@@ -223,11 +223,16 @@ static void hash_ch(
     uint8_t seedC[CHALLENGESEEDBYTES],
     uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES])
 {
+#if defined(SHA3_MODE)
+    tree_hash4(seedC, CHALLENGESEEDBYTES, DS_HASH_CH, DS_HASH_CH_LEAF,
+               encbuf + 1, ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
+#else
     xof_ctx hctx;
     encbuf[0] = DS_HASH_CH;
     xof256_init(&hctx, encbuf,
                 1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
     xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
+#endif
 }
 
 /* ===================================================================== *
