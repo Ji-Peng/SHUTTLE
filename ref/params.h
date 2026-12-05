@@ -291,13 +291,13 @@
  *  ApproxExp / ApproxLog structural cross-checks                *
  * ============================================================= */
 /* The authoritative ApproxExp/ApproxLog structural constants live in the
- * autogen headers approx_exp_poly.h (SHUTTLE_EXP_POLY_*) and
+ * autogen headers approx_exp_poly.h (SHUTTLE_EXP63_*) and
  * approx_log_poly.h (SHUTTLE_LOG_POLY_*).  params.h does NOT independently
  * re-declare them.  The EXPECTED-value comments below are an audit anchor
  * for the spec table; the real cross-check _Static_asserts are wired once
  * those headers are included by a TU that also includes params.h:
- *   SHUTTLE_EXP_POLY_SQUARINGS == 7,  _SPLIT == 128,  _DEGREE == 8,
- *   _X_MAX == 36,  _Y_MAX == 255  (ApproxExp t7d8 Q64).
+ *   SHUTTLE_EXP63_BETA == 4,  _B == 16,  _DEGREE == 6,
+ *   _X_MAX == 36,  _Y_MAX == 255  (SampleY exp63 Q63).
  *   SHUTTLE_LOG_POLY_G == 2,  _SEGMENTS == 4,  _DEGREE == 13,  _QBITS ==
  * 62 (ApproxLog g2d13 Q62). */
 

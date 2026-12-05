@@ -123,6 +123,24 @@ def assert_inv_nomax(name, rows):
     return True
 
 
+def assert_wide_top24(name, rows):
+    """ASSERT that the nonzero top-24-bit prefixes (hi >> 8) of the wide RCDT
+    table are pairwise distinct, and return (num_nonzero, num_distinct_total).
+    The 24-bit fast-path CDT check treats a fresh 24-bit word f as ambiguous
+    iff f == 0 or f == (row[2] >> 8), so distinctness pins the exact per-draw
+    CDT pool consumption probability p_s = num_distinct_total / 2^24."""
+    seen = set()
+    for i, (_lo, _mid, hi) in enumerate(rows):
+        t24 = hi >> 8
+        if t24 != 0:
+            if t24 in seen:
+                raise SystemExit(
+                    f"gen_rcdt: duplicate nonzero top24 0x{t24:06X} in {name}[{i}]")
+            seen.add(t24)
+    has_zero = any((hi >> 8) == 0 for _lo, _mid, hi in rows)
+    return len(seen), len(seen) + (1 if has_zero else 0)
+
+
 def emit_table(name, rows):
     """Render one table as a C `static const uint32_t name[R][3]` array."""
     out = []
@@ -165,6 +183,9 @@ def build_body():
             raise SystemExit(
                 f"gen_rcdt: {name} has {len(rows)} rows, expected {expected_rows}")
         assert_inv_nomax(name, rows)
+        nz_top24, distinct_top24 = (
+            assert_wide_top24(name, rows) if kind == "wide" else (0, 0)
+        )
         body.append(emit_table(name, rows))
 
         # --- quality audit ---
@@ -178,6 +199,10 @@ def build_body():
                    f"theta={THETA} ===")
         log.append(f"  INV-NOMAX: OK ({len(rows)} rows, 0 mid/high limb == "
                    "0xFFFFFFFF)")
+        if kind == "wide":
+            log.append(f"  top24 prefixes: {nz_top24} distinct nonzero + "
+                       f"{len(rows) - nz_top24} zero rows -> "
+                       f"{distinct_top24} distinct values (p_s = {distinct_top24}/2^24)")
         log.append(f"  first row: "
                    + "{" + ", ".join(f"0x{x:08X}" for x in rows[0]) + "}")
         log.append(f"  Renyi R_{a_order} = {bs.format_divergence(r_a)}")

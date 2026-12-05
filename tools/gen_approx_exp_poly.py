@@ -1,360 +1,278 @@
 #!/usr/bin/env python3
-"""Generate and audit the branchless accept-branch polynomial for SHUTTLE.
+"""Generate and exhaustively certify the SHUTTLE SampleY exp63 constants.
 
-We need exp(-N/(2*825^2)) for N=y*(y+512*x), x in [0,36], y in
-[0,255].  The runtime implementation has no secret-dependent branch, no
-runtime division, and no lookup table.  It evaluates a small Taylor polynomial
-for exp(-a*s) and then squares a fixed number of times:
+Computes the integer range-reduction constants (I80, RCP, LB), the 16-entry
+2^{-j/16} table T[0..15] in Q63, and the degree-6 minimax Q63 polynomial
+C[0..6] for exp(r) on [15/16 ln 2 - 2^-30, ln 2] used by the SampleY
+acceptance threshold:
 
-    s = N / 2^23
-    exp(-N/(2*r^2)) = exp(-a_t*s)^(2^t)
-    a_t = 2^23 / ((2^t)*2*r^2)
+    thr63(x, y) ~ 2^63 * exp(-y * (y + 2 * k * x) / (2 * r^2)),
+    r = 825, k = 256, x in {0..36}, y in {0..255}.
 
-The script searches the useful t,d grid under the exact same fixed-point
-semantics used by the generated C header, emits the selected scheme, and logs a
-comparison table for auditing.
+Re-runs the exhaustive certification across all 37 x 256 = 9472 (x, y) pairs,
+verifies bit-exact equivalence between the wide integer reference and the
+32x32-split uint64_t expressions used in C/SIMD, fails if worst-case relative
+error eta > 2^-56, patches the @@AUTOGEN:exp63@@ region of
+tools/approx_exp_poly.h, and writes tools/log/approx_exp_poly_generation.txt.
 """
 import argparse
-from dataclasses import dataclass
 from pathlib import Path
 
 import mpmath as mp
 
-mp.mp.dps = 140
+import autogen
+
+mp.mp.dps = 80
+
 R = 825
 K = 256
 X_MAX = 36
 Y_MAX = 255
-SCALE = 1 << 64
-S_BITS = 23
-TARGET_BITS = mp.mpf(53)
-SELECTED_SQUARINGS = 7
-SELECTED_DEGREE = 8
+TWO_R2 = 2 * R * R
+BETA = 4
+B = 1 << BETA
+DEG = 6
+ETA_MAX_EXP = -56  # mandatory gate: exhaustive eta <= 2^-56
 
-POINTS = [(x, y, y * (y + 2 * K * x)) for x in range(X_MAX + 1) for y in range(Y_MAX + 1)]
-
-
-@dataclass
-class AuditResult:
-    squarings: int
-    degree: int
-    precision_bits: mp.mpf
-    max_rel: mp.mpf
-    worst_x: int
-    worst_y: int
-    max_coeff_bits: int
-    coeffs_fit_i64: bool
-
-    @property
-    def split(self) -> int:
-        return 1 << self.squarings
-
-    @property
-    def multiplies(self) -> int:
-        return self.degree + self.squarings
+M32 = (1 << 32) - 1
+M64 = (1 << 64) - 1
 
 
-def exponent_from_n(n: int) -> mp.mpf:
-    return -mp.mpf(n) / (2 * R * R)
+def mulh3(a: int, b: int) -> int:
+    ah, al = (a >> 32) & M32, a & M32
+    bh, bl = (b >> 32) & M32, b & M32
+    return (ah * bh + ((ah * bl) >> 32) + ((al * bh) >> 32)) & M64
 
 
-def a_for_t(t: int) -> mp.mpf:
-    return mp.mpf(2) ** S_BITS / ((mp.mpf(2) ** t) * 2 * R * R)
+def fit_remez_rel_exp(lo: mp.mpf, hi: mp.mpf, deg: int):
+    """Remez iteration minimizing relative error (P(t) - exp(t)) / exp(t) on [lo, hi]."""
+    f = lambda t: mp.e ** t
+    nodes = [
+        (lo + hi) / 2 + (hi - lo) / 2 * mp.cos(mp.pi * (2 * i + 1) / (2 * (deg + 2)))
+        for i in range(deg + 2)
+    ]
+    nodes.sort()
+    es = []
+    c = []
+    for _ in range(12):
+        mat = mp.matrix(deg + 2, deg + 2)
+        bvec = mp.matrix(deg + 2, 1)
+        for i, t in enumerate(nodes):
+            for k in range(deg + 1):
+                mat[i, k] = t ** k
+            mat[i, deg + 1] = ((-1) ** i) * f(t)
+            bvec[i] = f(t)
+        sol = mp.lu_solve(mat, bvec)
+        c = [sol[k] for k in range(deg + 1)]
+        err = lambda t: (sum(c[k] * (t ** k) for k in range(deg + 1)) - f(t)) / f(t)
+        grid = 4000
+        xs = [lo + (hi - lo) * i / grid for i in range(grid + 1)]
+        es = [err(t) for t in xs]
+        ext = [0]
+        for i in range(1, grid):
+            if (es[i] - es[i - 1]) * (es[i + 1] - es[i]) <= 0:
+                ext.append(i)
+        ext.append(grid)
+        cand = [(xs[i], es[i]) for i in ext]
+        alt = []
+        for t, e in cand:
+            if alt and mp.sign(alt[-1][1]) == mp.sign(e):
+                if abs(e) > abs(alt[-1][1]):
+                    alt[-1] = (t, e)
+            else:
+                alt.append((t, e))
+        while len(alt) > deg + 2:
+            if abs(alt[0][1]) < abs(alt[-1][1]):
+                alt.pop(0)
+            else:
+                alt.pop()
+        if len(alt) < deg + 2:
+            break
+        nodes = [t for t, _ in alt]
+    return c, max(abs(e) for e in es)
 
 
-def coeffs(t: int, degree: int):
-    a = a_for_t(t)
-    out = []
-    for k in range(degree + 1):
-        c = ((-a) ** k) / mp.factorial(k)
-        out.append(int(mp.nint(c * SCALE)))
-    out[0] = SCALE - 1
-    return out
+def derive_constants(deg: int = DEG):
+    ln2 = mp.log(2)
+    i80 = (1 << 80) // TWO_R2
+    rcp = int(mp.nint((mp.mpf(2) ** 57) * B / ln2))
+    lb = int(mp.nint(ln2 * (mp.mpf(2) ** 64)))
+    tab_t = [
+        int(mp.nint((mp.mpf(2) ** 63) * (mp.mpf(2) ** (-mp.mpf(j) / B))))
+        for j in range(B)
+    ]
+    lo = ln2 * (B - 1) / B - mp.mpf(2) ** -30
+    hi = ln2
+    c_real, merr = fit_remez_rel_exp(lo, hi, deg)
+    coeffs = [int(mp.nint(ck * (mp.mpf(2) ** 63))) for ck in c_real]
+    if not all(0 < v < (1 << 64) for v in coeffs):
+        raise SystemExit(f"exp63 coefficients out of uint64 range: {coeffs}")
+    return i80, rcp, lb, tab_t, coeffs, merr
 
 
-def high64_signed(a: int, b: int) -> int:
-    return (a * b) >> 64
+def eval_thr63_ref(x: int, y: int, i80: int, rcp: int, lb: int, tab_t, coeffs):
+    deg = len(coeffs) - 1
+    num = y * (y + 2 * K * x)
+    a60 = (num * i80) >> 20
+    v = (a60 >> 32) * (rcp >> 32)
+    m = ((v + (1 << 53) - 1) >> 53) + (B - 1)
+    n, j = m >> BETA, m & (B - 1)
+    x_res = (m * lb - (a60 << (BETA + 4))) >> BETA
+    if not (0 <= x_res < (1 << 64)):
+        raise SystemExit(f"residual X out of Q64 range at ({x},{y}): {x_res}")
+    p = coeffs[deg]
+    for k in range(deg - 1, -1, -1):
+        p = mulh3(p, x_res) + coeffs[k]
+        if not (0 <= p < (1 << 64)):
+            raise SystemExit(f"Horner accumulator overflow at ({x},{y}), k={k}")
+    w = mulh3(p, tab_t[j])
+    if not ((w << 1) < (1 << 64)):
+        raise SystemExit(f"W << 1 overflow at ({x},{y})")
+    thr = (w << 1) >> n
+
+    # Cross-check exact 64-bit / 32x32-split C99 formulas (no 128-bit integer needed).
+    i80_h, i80_l = i80 >> 32, i80 & M32
+    a60_u64 = (((num * i80_h) << 12) + ((num * i80_l) >> 20)) & M64
+    if a60_u64 != a60:
+        raise SystemExit(f"a60 u64 split mismatch at ({x},{y})")
+    lb_h, lb_l = lb >> 32, lb & M32
+    x_u64 = (
+        (((m * lb_h) & M64) << (32 - BETA))
+        + ((m * lb_l) >> BETA)
+        - ((a60_u64 << 4) & M64)
+    ) & M64
+    if x_u64 != x_res:
+        raise SystemExit(f"X u64 split mismatch at ({x},{y})")
+    if not (0 <= n <= 6):
+        raise SystemExit(f"shift n={n} out of expected [0, 6] at ({x},{y})")
+    return thr, x_res, n
 
 
-def mul_q64_q63_to_q64(a: int, b: int) -> int:
-    return high64_signed(a, b) * 2
+def certify_exhaustive(i80: int, rcp: int, lb: int, tab_t, coeffs):
+    worst = mp.mpf(0)
+    worst_pt = (0, 0)
+    xmin = 1 << 64
+    xmax = 0
+    nmax = 0
+    for x in range(X_MAX + 1):
+        for y in range(Y_MAX + 1):
+            thr, x_res, n = eval_thr63_ref(x, y, i80, rcp, lb, tab_t, coeffs)
+            xmin = min(xmin, x_res)
+            xmax = max(xmax, x_res)
+            nmax = max(nmax, n)
+            exact = mp.e ** (-mp.mpf(y * (y + 2 * K * x)) / TWO_R2)
+            rel = abs(mp.mpf(thr) / (mp.mpf(2) ** 63) - exact) / exact
+            if rel > worst:
+                worst = rel
+                worst_pt = (x, y)
+    eta_log2 = float(mp.log(worst, 2))
+    if worst > mp.mpf(2) ** ETA_MAX_EXP:
+        raise SystemExit(
+            f"CERTIFICATION FAILED: exhaustive eta = 2^{eta_log2:.4f} "
+            f"> 2^{ETA_MAX_EXP} at {worst_pt}"
+        )
+    return worst, eta_log2, worst_pt, xmin, xmax, nmax
 
 
-def mul_q64(a: int, b: int) -> int:
-    return (a * b) >> 64
-
-
-def eval_poly_q64(n: int, cs, squarings: int) -> int:
-    s_q63 = n << (63 - S_BITS)
-    acc = cs[-1]
-    for c in reversed(cs[:-1]):
-        acc = c + mul_q64_q63_to_q64(acc, s_q63)
-    v = int(acc)
-    for _ in range(squarings):
-        v = mul_q64(v, v)
-    return v
-
-
-def audit_scheme(t: int, degree: int) -> AuditResult:
-    cs = coeffs(t, degree)
-    max_rel = mp.mpf(0)
-    worst_x = 0
-    worst_y = 0
-    for x, y, n in POINTS:
-        got = mp.mpf(eval_poly_q64(n, cs, t)) / SCALE
-        ref = mp.exp(exponent_from_n(n))
-        rel = abs(got - ref) / ref
-        if rel > max_rel:
-            max_rel = rel
-            worst_x = x
-            worst_y = y
-    max_coeff_bits = max(abs(c).bit_length() for c in cs[1:]) if degree else 0
-    coeffs_fit_i64 = all(-(1 << 63) <= c <= (1 << 63) - 1 for c in cs[1:])
-    return AuditResult(t, degree, -mp.log(max_rel, 2), max_rel, worst_x, worst_y, max_coeff_bits, coeffs_fit_i64)
-
-
-def comparison_rows():
-    rows = []
-    for t in range(0, 10):
-        best = None
-        for degree in range(1, 40):
-            result = audit_scheme(t, degree)
-            if result.precision_bits >= TARGET_BITS:
-                best = result
-                break
-        if best is None:
-            candidates = [audit_scheme(t, degree) for degree in range(1, 16)]
-            best = max(candidates, key=lambda r: r.precision_bits)
-        rows.append(best)
-    return rows
-
-
-def write_header(path: Path, cs, t: int, degree: int) -> None:
-    lines = []
-    lines.append("#ifndef SHUTTLE_APPROX_EXP_POLY_H")
-    lines.append("#define SHUTTLE_APPROX_EXP_POLY_H")
-    lines.append("")
-    lines.append("#include <stdint.h>")
-    lines.append("")
-    lines.append("#if defined(__GNUC__) || defined(__clang__)")
-    lines.append("#define SHUTTLE_ALWAYS_INLINE static inline __attribute__((always_inline))")
-    lines.append("#else")
-    lines.append("#define SHUTTLE_ALWAYS_INLINE static inline")
-    lines.append("#endif")
-    lines.append("")
-    lines.append(f"#define SHUTTLE_EXP_POLY_DEGREE {degree}")
-    lines.append(f"#define SHUTTLE_EXP_POLY_SQUARINGS {t}")
-    lines.append(f"#define SHUTTLE_EXP_POLY_SPLIT {1 << t}")
-    lines.append("#define SHUTTLE_EXP_POLY_X_MAX 36")
-    lines.append("#define SHUTTLE_EXP_POLY_Y_MAX 255")
-    lines.append("")
-    lines.append(f"static const int64_t kShuttleExpPolyCoeff[{degree}] = {{")
-    for c in cs[1:]:
-        lines.append(f"    INT64_C({c}),")
+def build_autogen_body(i80: int, rcp: int, lb: int, tab_t, coeffs, deg: int) -> str:
+    lines = [
+        f"#define SHUTTLE_EXP63_X_MAX {X_MAX}",
+        f"#define SHUTTLE_EXP63_Y_MAX {Y_MAX}",
+        f"#define SHUTTLE_EXP63_BETA {BETA}",
+        f"#define SHUTTLE_EXP63_B {B}",
+        f"#define SHUTTLE_EXP63_DEGREE {deg}",
+        f"#define SHUTTLE_EXP63_I80 UINT64_C(0x{i80:016X})",
+        f"#define SHUTTLE_EXP63_RCP UINT64_C(0x{rcp:016X})",
+        f"#define SHUTTLE_EXP63_LB UINT64_C(0x{lb:016X})",
+        "",
+        f"static const uint64_t SHUTTLE_EXP63_T[{B}] = {{",
+    ]
+    for v in tab_t:
+        lines.append(f"    UINT64_C(0x{v:016X}),")
     lines.append("};")
     lines.append("")
-    lines.append("SHUTTLE_ALWAYS_INLINE int64_t shuttle_high64_s128(__int128 a, int64_t b)")
-    lines.append("{")
-    lines.append("    return (int64_t)((a * (__int128)b) >> 64);")
-    lines.append("}")
-    lines.append("")
-    lines.append("SHUTTLE_ALWAYS_INLINE uint64_t shuttle_high64_u64(uint64_t a, uint64_t b)")
-    lines.append("{")
-    lines.append("    return (uint64_t)(((__uint128_t)a * (__uint128_t)b) >> 64);")
-    lines.append("}")
-    lines.append("")
-    lines.append("SHUTTLE_ALWAYS_INLINE uint64_t shuttle_exp_accept_poly_q64(int x, int y)")
-    lines.append("{")
-    lines.append("    uint64_t n = (uint64_t)y * (uint64_t)(y + 512 * x);")
-    lines.append("    int64_t s_q63 = (int64_t)(n << 40);")
-    lines.append(f"    __int128 acc = kShuttleExpPolyCoeff[{degree - 1}];")
-    for idx in range(degree - 2, -1, -1):
-        lines.append(f"    acc = (__int128)kShuttleExpPolyCoeff[{idx}] +")
-        lines.append("          ((__int128)shuttle_high64_s128(acc, s_q63) * 2);")
-    lines.append("    acc = ((__int128)UINT64_MAX) +")
-    lines.append("          ((__int128)shuttle_high64_s128(acc, s_q63) * 2);")
-    lines.append("    uint64_t v = (uint64_t)acc;")
-    for _ in range(t):
-        lines.append("    v = shuttle_high64_u64(v, v);")
-    lines.append("    return v;")
-    lines.append("}")
-    lines.append("")
-    # canonical PERFORMANCE-OPTIMAL 4-way batched variant
-    N = 4
-    lines.append("/* PERFORMANCE-OPTIMAL variant (see ApproxExp.tex, Table tab:exp-batch):")
-    lines.append("   4-way batched, ~42 cyc/output vs ~56 for the scalar above.  Four")
-    lines.append("   INDEPENDENT exp evaluations share the coefficient table (one load per")
-    lines.append("   Horner step) and interleave four Horner + squaring chains to hide the")
-    lines.append("   multiply latency; only four accumulators are live.  Same constant-time")
-    lines.append("   guarantees as the scalar.  Use when the caller can supply four")
-    lines.append("   independent (x,y); otherwise use shuttle_exp_accept_poly_q64. */")
-    lines.append("SHUTTLE_ALWAYS_INLINE void shuttle_exp_accept_poly_q64_x4(const int x[4], const int y[4], uint64_t out[4])")
-    lines.append("{")
-    for n in range(N):
-        lines.append(f"    int64_t s{n} = (int64_t)(((uint64_t)y[{n}] * (uint64_t)(y[{n}] + 512 * x[{n}])) << 40);")
-    lines.append("    " + " ".join(f"__int128 a{n} = kShuttleExpPolyCoeff[{degree - 1}];" for n in range(N)))
-    lines.append(f"    for (int k = {degree - 2}; k >= 0; k--) {{")
-    lines.append("        int64_t c = kShuttleExpPolyCoeff[k];")
-    for n in range(N):
-        lines.append(f"        a{n} = (__int128)c + ((__int128)shuttle_high64_s128(a{n}, s{n}) * 2);")
-    lines.append("    }")
-    for n in range(N):
-        lines.append(f"    a{n} = ((__int128)UINT64_MAX) + ((__int128)shuttle_high64_s128(a{n}, s{n}) * 2);")
-    for n in range(N):
-        lines.append(f"    uint64_t v{n} = (uint64_t)a{n};")
-    lines.append(f"    for (int q = 0; q < {t}; q++) {{")
-    for n in range(N):
-        lines.append(f"        v{n} = shuttle_high64_u64(v{n}, v{n});")
-    lines.append("    }")
-    for n in range(N):
-        lines.append(f"    out[{n}] = v{n};")
-    lines.append("}")
-    lines.append("")
-    lines.append("#undef SHUTTLE_ALWAYS_INLINE")
-    lines.append("")
-    lines.append("#endif")
-    path.write_text("\n".join(lines) + "\n")
+    lines.append(f"static const uint64_t SHUTTLE_EXP63_C[{deg + 1}] = {{")
+    for v in coeffs:
+        lines.append(f"    UINT64_C(0x{v:016X}),")
+    lines.append("};")
+    return "\n".join(lines) + "\n"
 
 
-def write_log(path: Path, cs, selected: AuditResult, rows) -> None:
-    min_p = mp.mpf(0)
-    min_arg = (0, 0)
-    for x, y, n in POINTS:
-        p = exponent_from_n(n)
-        if p < min_p:
-            min_p = p
-            min_arg = (x, y)
-    lines = []
-    lines.append("SHUTTLE accept-branch branchless polynomial")
-    lines.append(f"r = {R}, k = {K}")
-    lines.append("x in {0,...,36}, y in {0,...,255}")
-    lines.append("N = y*(y+512*x), p = -N/(2*r^2)")
-    lines.append(f"minimum p = {mp.nstr(min_p, 40)} at x={min_arg[0]} y={min_arg[1]}")
-    lines.append(f"selected scheme = q(s)^(2^{selected.squarings}) = q(s)^{selected.split}")
-    lines.append(f"s = N/2^{S_BITS}, q(s) degree-{selected.degree} Taylor for exp(-a*s)")
-    lines.append(f"a = 2^{S_BITS}/({selected.split}*2*r^2) = {mp.nstr(a_for_t(selected.squarings), 40)}")
-    lines.append("runtime constraints = no branch in generated approximation body, no division, no table access")
-    lines.append("wide multiply use = high-half shifts; Q64*Q64 uses >>64, Q64*Q63 uses high64*2")
-    lines.append(f"selected multiply count = degree+squarings = {selected.degree}+{selected.squarings} = {selected.multiplies}")
-    lines.append(f"mpmath audit max relative error = {mp.nstr(selected.max_rel, 40)}")
-    lines.append(f"mpmath audit precision = {mp.nstr(selected.precision_bits, 30)} bits at x={selected.worst_x} y={selected.worst_y}")
-    lines.append(f"max signed coefficient bits = {selected.max_coeff_bits}; int64 fit = {selected.coeffs_fit_i64}")
-    lines.append("")
-    lines.append("comparison under identical fixed-point semantics:")
-    lines.append("split squarings degree total_mul precision_bits worst_x worst_y coeff_bits int64_coeff note")
-    for row in rows:
-        note = "passes" if row.precision_bits >= TARGET_BITS else "fails"
-        if row.squarings == 0:
-            note += "; pure polynomial"
-        if row.squarings == 4:
-            note += "; previous scheme"
-        if row.squarings == selected.squarings and row.degree == selected.degree:
-            note += "; selected"
-        lines.append(
-            f"{row.split} {row.squarings} {row.degree} {row.multiplies} "
-            f"{mp.nstr(row.precision_bits, 18)} {row.worst_x} {row.worst_y} "
-            f"{row.max_coeff_bits} {row.coeffs_fit_i64} {note}"
-        )
-    lines.append("")
-    lines.append("coefficients: c0 is UINT64_MAX, c1..cd are signed Q64")
-    lines.append("c0 = UINT64_MAX")
-    for i, c in enumerate(cs[1:], 1):
-        lines.append(f"c{i} = {c}")
+def write_log(
+    path: Path,
+    i80: int,
+    rcp: int,
+    lb: int,
+    tab_t,
+    coeffs,
+    merr,
+    worst,
+    eta_log2: float,
+    worst_pt,
+    xmin: int,
+    xmax: int,
+    nmax: int,
+) -> None:
+    ln2 = float(mp.log(2))
+    lines = [
+        "SHUTTLE SampleY exp63 acceptance-threshold constants (reproducible)",
+        f"r = {R}, k = {K}, 2*r^2 = {TWO_R2}",
+        f"domain: x in [0, {X_MAX}], y in [0, {Y_MAX}] ({(X_MAX + 1) * (Y_MAX + 1)} points)",
+        f"table bits BETA = {BETA} (B = {B}), polynomial degree = {len(coeffs) - 1}",
+        f"minimax real-coeff relative error = 2^{float(mp.log(merr, 2)):.4f}",
+        f"exhaustive integer relative error eta = {mp.nstr(worst, 30)} (2^{eta_log2:.4f}) at x={worst_pt[0]}, y={worst_pt[1]}",
+        f"certification gate: eta <= 2^{ETA_MAX_EXP} -> PASS ({-eta_log2 + ETA_MAX_EXP:.3f} bits margin)",
+        f"residual X/2^64 range = [{xmin / 2**64:.8f}, {xmax / 2**64:.8f}] vs [{ln2 * 15 / 16:.8f}, {ln2:.8f})",
+        f"shift count n range = [0, {nmax}]",
+        "",
+        f"I80 = {i80} (0x{i80:016X})",
+        f"RCP = {rcp} (0x{rcp:016X})",
+        f"LB  = {lb} (0x{lb:016X})",
+        "T[0..15] =",
+    ]
+    for j, v in enumerate(tab_t):
+        lines.append(f"  T[{j:2d}] = 0x{v:016X} ({v})")
+    lines.append("C[0..6] =")
+    for k, v in enumerate(coeffs):
+        lines.append(f"  C[{k}]  = 0x{v:016X} ({v})")
     text = "\n".join(lines) + "\n"
     path.write_text(text)
     print(text, end="")
 
 
-def emit_exp_nway(cs_tab, t, N):
-    """N-way batched accept-poly: shared Taylor coefficients, N interleaved
-    (Horner + squaring) dependency chains.  Unlike ApproxLog there is no table
-    scan and the coefficients are the SAME for every lane, so only N
-    accumulators are live -- batching purely hides the Horner/squaring latency.
-    cs_tab = [c1..cd] (c0 is the implicit UINT64_MAX step)."""
-    d = len(cs_tab)
-    nm = f"_t{t}d{d}"
-    L = [f"AL_INLINE void shuttle_exp{nm}_x{N}(const int xx[{N}], const int yy[{N}], uint64_t out[{N}]){{"]
-    L.append("    " + " ".join(
-        f"int64_t s{n}=(int64_t)(((uint64_t)yy[{n}]*(uint64_t)(yy[{n}]+512*xx[{n}]))<<40);" for n in range(N)))
-    L.append("    " + " ".join(f"__int128 a{n}=kExp{nm}[{d-1}];" for n in range(N)))
-    L.append(f"    for(int k={d-2};k>=0;k--){{ int64_t c=kExp{nm}[k];")
-    L.append("        " + " ".join(f"a{n}=(__int128)c+((__int128)al_exp_hs(a{n},s{n})*2);" for n in range(N)) + " }")
-    L.append("    " + " ".join(f"a{n}=((__int128)UINT64_MAX)+((__int128)al_exp_hs(a{n},s{n})*2);" for n in range(N)))
-    L.append("    " + " ".join(f"uint64_t v{n}=(uint64_t)a{n};" for n in range(N)))
-    L.append(f"    for(int q=0;q<{t};q++){{")
-    L.append("        " + " ".join(f"v{n}=al_exp_hu(v{n},v{n});" for n in range(N)))
-    L.append("    }")
-    L.append("    " + " ".join(f"out[{n}]=v{n};" for n in range(N)))
-    L.append("}")
-    return L
-
-
-def find_min_degree(t, target=53.0):
-    for d in range(1, 30):
-        if audit_scheme(t, d).precision_bits >= target:
-            return d
-    return None
-
-
-EXP_EXPLORE_T = [4, 5, 6, 7, 8]   # squaring counts to explore (each at min degree)
-
-
-def emit_exp_explore(path: Path):
-    L = ["#ifndef SHUTTLE_APPROX_EXP_EXPLORE_H", "#define SHUTTLE_APPROX_EXP_EXPLORE_H",
-         "#include <stdint.h>",
-         "#if defined(__GNUC__) || defined(__clang__)",
-         "#define AL_INLINE static inline __attribute__((always_inline))",
-         "#else", "#define AL_INLINE static inline", "#endif", "",
-         "AL_INLINE int64_t al_exp_hs(__int128 a, int64_t b){ return (int64_t)((a*(__int128)b)>>64); }",
-         "AL_INLINE uint64_t al_exp_hu(uint64_t a, uint64_t b){ return (uint64_t)(((__uint128_t)a*(__uint128_t)b)>>64); }",
-         ""]
-    meta = []
-    for t in EXP_EXPLORE_T:
-        d = find_min_degree(t)
-        res = audit_scheme(t, d)
-        if not res.coeffs_fit_i64:
-            continue
-        cs = coeffs(t, d)
-        cs_tab = cs[1:]
-        nm = f"_t{t}d{d}"
-        L += [f"/* t={t} squarings, degree {d}, total mul {t+d}, precision 2^-{mp.nstr(res.precision_bits,5)} */",
-              f"static const int64_t kExp{nm}[{d}] = {{ " + ", ".join(f"INT64_C({c})" for c in cs_tab) + " };"]
-        for N in (1, 2, 3, 4, 8):
-            L += emit_exp_nway(cs_tab, t, N)
-        L.append("")
-        meta.append((t, d, t + d))
-    L += ["typedef struct { int t, degree, total_mul; } exp_scheme_t;",
-          "static const exp_scheme_t EXP_SCHEMES[] = {"]
-    for t, d, tm in meta:
-        L.append(f"    {{{t}, {d}, {tm}}},")
-    L += ["};", f"#define EXP_NUM_SCHEMES {len(meta)}", "#undef AL_INLINE", "#endif", ""]
-    path.write_text("\n".join(L))
-    print(f"wrote {path}: schemes " + ", ".join(f"t{t}d{d}" for t, d, _ in meta))
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--squarings", type=int, default=SELECTED_SQUARINGS)
-    parser.add_argument("--degree", type=int, default=SELECTED_DEGREE)
-    parser.add_argument("--explore", type=Path, default=None,
-                        help="emit a combined N-way benchmarking header and exit")
+    parser.add_argument(
+        "--out-dir", type=Path, default=Path(__file__).resolve().parent
+    )
+    parser.add_argument("--degree", type=int, default=DEG)
     args = parser.parse_args()
-    if args.explore is not None:
-        emit_exp_explore(args.explore)
-        return
-    out_dir = args.out_dir
-    log_dir = out_dir / "log"
+
+    i80, rcp, lb, tab_t, coeffs, merr = derive_constants(args.degree)
+    worst, eta_log2, worst_pt, xmin, xmax, nmax = certify_exhaustive(
+        i80, rcp, lb, tab_t, coeffs
+    )
+    body = build_autogen_body(i80, rcp, lb, tab_t, coeffs, args.degree)
+    hdr_path = args.out_dir / "approx_exp_poly.h"
+    autogen.patch_region(str(hdr_path), "exp63", body)
+
+    log_dir = args.out_dir / "log"
     log_dir.mkdir(parents=True, exist_ok=True)
-    cs = coeffs(args.squarings, args.degree)
-    selected = audit_scheme(args.squarings, args.degree)
-    rows = comparison_rows()
-    if selected.precision_bits < TARGET_BITS:
-        raise SystemExit(f"selected scheme only has {selected.precision_bits} bits")
-    if not selected.coeffs_fit_i64:
-        raise SystemExit("selected coefficients do not fit int64")
-    write_header(out_dir / "approx_exp_poly.h", cs, args.squarings, args.degree)
-    write_log(log_dir / "approx_exp_poly_generation.txt", cs, selected, rows)
+    write_log(
+        log_dir / "approx_exp_poly_generation.txt",
+        i80,
+        rcp,
+        lb,
+        tab_t,
+        coeffs,
+        merr,
+        worst,
+        eta_log2,
+        worst_pt,
+        xmin,
+        xmax,
+        nmax,
+    )
 
 
 if __name__ == "__main__":

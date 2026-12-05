@@ -4,13 +4,13 @@
 /*
  * Value barriers for constant-time selects.
  *
- * A select written as mask arithmetic, m = 0 - bit; r = (m & a) | (~m & b),
- * is branch-free only as long as the compiler cannot prove that m is either
- * 0 or all-ones.  Once it knows that, it may turn the expression back into
- * `bit ? a : b` and then lower it to a conditional jump (gcc does this at
- * -O2/-O3/-Os for some selects, clang for some masked table scans).  The
- * barrier returns its argument unchanged but hides its value from the
- * optimizer, so the masked arithmetic is emitted as written.
+ * A select written as mask arithmetic, m = 0 - bit; r = (m & a) | (~m &
+ * b), is branch-free only as long as the compiler cannot prove that m is
+ * either 0 or all-ones.  Once it knows that, it may turn the expression
+ * back into `bit ? a : b` and then lower it to a conditional jump (gcc
+ * does this at -O2/-O3/-Os for some selects, clang for some masked table
+ * scans).  The barrier returns its argument unchanged but hides its value
+ * from the optimizer, so the masked arithmetic is emitted as written.
  *
  * With GCC-compatible compilers the barrier is an empty asm statement that
  * claims to modify its register operand: zero instructions, and accepted
@@ -48,6 +48,19 @@ static inline uint64_t ct_barrier_u64(uint64_t x)
 static inline uint32_t ct_mask_u32(uint32_t bit)
 {
     return ct_barrier_u32((uint32_t)0u - (bit & 1u));
+}
+
+static inline uint64_t ct_mask_u64(uint64_t bit)
+{
+    return ct_barrier_u64((uint64_t)0u - (bit & 1u));
+}
+
+/* 1u iff a < b (unsigned 64-bit), branch-free across all uint64_t inputs.
+ */
+static inline uint32_t ct_lt_u64(uint64_t a, uint64_t b)
+{
+    uint64_t borrow = (a ^ ((a ^ b) | ((a - b) ^ b))) >> 63;
+    return (uint32_t)ct_barrier_u64(borrow);
 }
 
 /* bit ? a : b without a branch (bit must be 0 or 1). */

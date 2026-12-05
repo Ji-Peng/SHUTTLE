@@ -1,41 +1,37 @@
 #!/usr/bin/env python3
-"""certify_pool.py -- exhaustion bound and block sizing of the pool-format
-SampleY (ref/sampler.h, ref/polyvec.h).
+"""certify_pool.py -- exact rational certification of the SampleY single-stream
+pool format and mini-batch caps (ref/sampler.h).
 
-Pool format: a wide candidate reads 32 fresh bits f of its 96-bit CDT word V
-and 23 fresh bits u_h of its 64-bit Bernoulli word U; the low bits of V (U)
-come from the lane's CDT (Bernoulli) pool, one word per ambiguous candidate in
-candidate order.  A candidate is CDT-ambiguous iff f equals the high limb of
-an RCDT_Z row, and Bernoulli-ambiguous iff u_h == p_hat >> 41.  Up to the first
-exhaustion the emitted values equal those of the full-width sampler
-(coupling), so with restart the emitted law is the full-width law conditioned
-on "no exhaustion": pointwise at most 1 / (1 - eps) times it, eps the
-per-attempt exhaustion probability bounded here.
+SampleY draws all T = KVEC * N wide-Gaussian coefficients of an attempt from
+one continuous candidate stream backed by one CDT pool (W_s = 16 x 72-bit
+words) and one Bernoulli pool (W_t = 32 x 48-bit words), stopping after at
+most c = SAMPLE_Y_BATCH_CAP (73 / 120 / 231) 32-candidate mini-batches:
 
-Bound (per lane; union over the XOF_STREAMS = 16 lanes of an attempt).  In
-the full-width experiment the ambiguity indicators of the lane's infinite
-candidate sequence are i.i.d. Bernoulli(p_s), p_s = #{distinct high limbs} /
-2^32 (f is uniform), and i.i.d. Bernoulli(2^-23) (u_h is uniform and
-independent of p_hat).  Let J be the number of mini-batches the lane
-processes (every candidate of a processed mini-batch is counted) and c >= 1:
+  - CDT fresh word f (24 bits): ambiguous iff f == 0 or f == (Z_i >> 72) for
+    some row i of SHUTTLE_RCDT_Z (17 distinct nonzero values + 0 = 18 values),
+    so p_s = 18 / 2^24 exactly.
+  - Bernoulli fresh word u_h (15 bits): ambiguous iff u_h == thr63(x, y) >> 48.
+    When y == 0, thr63(x, 0) >= 2^63 so thr63 >> 48 >= 2^15 > u_h (ambiguity
+    probability 0); when y > 0, thr63 < 2^63 so thr63 >> 48 in [0, 2^15 - 1]
+    and independent uniform u_h matches with probability 2^-15.  Thus every
+    candidate is Bernoulli-ambiguous with probability <= p_t = 2^-15,
+    independently across candidates.
+  - Candidate acceptance probability `acc`: evaluated in exact rational
+    arithmetic over all 37 x 256 (x, y) pairs from the committed SHUTTLE_RCDT_Z
+    masses and exact min(thr63(x, y), 2^63) / 2^63 Bernoulli acceptance, with
+    1/2 zero-fold at (x, y) = (0, 0), then rounded down to acc_lo =
+    floor(acc * 2^40) / 2^40 so the binomial lower tail is an exact upper bound.
 
-  P[exhaust] <= P[J > c] + P[Bin(32c, p_s) >= W_s + 1]
-                         + P[Bin(32c, 2^-23) >= W_t + 1],
-  P[J > c] = P[Bin(32c, acc) < T],  P[Bin(n, p) >= k] <= C(n, k) p^k,
+For cap c mini-batches (n = 32 * c candidates), an attempt restarts iff fewer
+than T candidates accept within n trials, or > W_s CDT ties occur, or > W_t
+Bernoulli ties occur:
 
-T = KVEC*n/16 outputs per lane and acc the exact acceptance probability of a
-candidate (from the RCDT rows and the exact Q64 ApproxExp value of every
-(x, y), zero-fold included), rounded down to a multiple of 2^-40 (a lower
-bound makes the lower tail an upper bound).  All tails are evaluated in
-exact rational arithmetic; c is chosen to minimize the bound.
+    P[exhaust] <= P[Bin(32c, acc_lo) < T]
+                + C(32c, W_s + 1) * p_s^(W_s + 1)
+                + C(32c, W_t + 1) * p_t^(W_t + 1).
 
-Block sizing: SAMPLE_Y_FIRST_BATCHES (K0) minimizes the expected SM3
-compressions of a lane, ceil(L/32) + 2 per squeeze of L bytes (one first
-block of signs + pool + K0 batches, one squeeze per further batch).
-
-Usage: python3 tools/certify_pool.py [--log tools/log/pool_certify.txt]
-Checks the constants it certifies against ref/sampler.h and ref/polyvec.h and
-exits non-zero on a mismatch or if a bound exceeds 2^-150 per attempt.
+All terms are evaluated in exact Python integer / rational arithmetic.  Exits
+non-zero if any header macro mismatches or if P[exhaust] > 2^-150 per attempt.
 """
 import argparse
 import math
@@ -46,16 +42,17 @@ from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "pyref"))
-from gauss_ref import approx_exp_accept_q64  # noqa: E402
+from gauss_ref import shuttle_exp63_thr  # noqa: E402
 from sampler_ref import rcdt_tables  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
 SAMPLER_H = os.path.join(ROOT, "ref", "sampler.h")
-POLYVEC_H = os.path.join(ROOT, "ref", "polyvec.h")
 
-MODES = {128: dict(KVEC=7, N=256), 256: dict(KVEC=6, N=512),
-         512: dict(KVEC=6, N=1024)}
-LANES = 16
+MODES = {
+    128: dict(KVEC=7, N=256),
+    256: dict(KVEC=6, N=512),
+    512: dict(KVEC=6, N=1024),
+}
 BATCH = 32
 TARGET_LOG2 = -150.0
 QS_LOG2 = 80
@@ -70,8 +67,9 @@ def macro(path, name):
 
 def mode_macro(path, name, mode):
     txt = open(path).read()
-    m = re.search(r"SHUTTLE_MODE == %d\s*\n#\s*define\s+%s\s+(\d+)"
-                  % (mode, name), txt)
+    m = re.search(
+        r"SHUTTLE_MODE == %d\s*\n#\s*define\s+%s\s+(\d+)" % (mode, name), txt
+    )
     if not m:
         raise SystemExit("macro %s (mode %d) not found" % (name, mode))
     return int(m.group(1))
@@ -79,144 +77,180 @@ def mode_macro(path, name, mode):
 
 def log2(x):
     x = Fraction(x)
-    if x == 0:
+    if x <= 0:
         return -math.inf
     return math.log2(x.numerator) - math.log2(x.denominator)
 
 
 def upper_tail(n, p, k):
-    """C(n, k) p^k >= P[Bin(n, p) >= k] (union over k-subsets)."""
-    return math.comb(n, k) * p ** k if k <= n else Fraction(0)
+    """Exact union-bound upper tail C(n, k) * p^k >= P[Bin(n, p) >= k]."""
+    return math.comb(n, k) * (p ** k) if k <= n else Fraction(0)
 
 
 def lower_tail(n, p, k):
-    """P[Bin(n, p) < k], exact."""
+    """Exact P[Bin(n, p) < k] in rational arithmetic via division-free Horner."""
+    p = Fraction(p)
+    if k <= 0:
+        return Fraction(0)
+    if k > n:
+        return Fraction(1)
+    P, D = p.numerator, p.denominator
+    Q = D - P
+    m = n - k
+    # S_m = sum_{r=0}^m C(n, r) Q^r P^{m - r}; then sum_{j=k}^n = P^k * S_m.
+    acc_h = 1
+    c = 1
+    q_pow = 1
+    for r in range(1, m + 1):
+        c = c * (n - r + 1) // r
+        q_pow *= Q
+        acc_h = acc_h * P + c * q_pow
+    dn = D ** n
+    geq_num = (P ** k) * acc_h
+    return Fraction(dn - geq_num, dn)
+
+
+def _selfcheck_lower_tail():
+    p = Fraction(3, 7)
     q = 1 - p
-    return sum(math.comb(n, j) * p ** j * q ** (n - j) for j in range(k))
+    for n, k in [(0, 0), (10, 4), (17, 11), (12, 13)]:
+        ref = sum(math.comb(n, j) * (p ** j) * (q ** (n - j))
+                  for j in range(min(k, n + 1)))
+        assert lower_tail(n, p, k) == ref
 
 
 def main():
+    _selfcheck_lower_tail()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--log", default=os.path.join(HERE, "log",
-                                                  "pool_certify.txt"))
+    ap.add_argument(
+        "--log", default=os.path.join(HERE, "log", "pool_certify.txt")
+    )
     args = ap.parse_args()
 
     ws = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS")
+    ws_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORD_BYTES")
     wt = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORDS")
-    tfresh = macro(SAMPLER_H, "SAMPLE_Y_EXP_FRESH_BITS")
-    cand_bytes = macro(SAMPLER_H, "SAMPLE_Y_CAND_BYTES")
-    pool_bytes = 8 * ws + 6 * wt
-    batch_bytes = BATCH * cand_bytes
+    wt_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORD_BYTES")
+    sfresh = macro(SAMPLER_H, "SAMPLE_Y_CDT_FRESH_BITS")
+    tfresh = macro(SAMPLER_H, "SAMPLE_Y_TAIL_FRESH_BITS")
+    tpool = macro(SAMPLER_H, "SAMPLE_Y_TAIL_POOL_BITS")
+    tbits = tfresh + tpool
+
+    pool_bytes = ws * ws_bytes + wt * wt_bytes
+    batch_bytes = BATCH * (sfresh // 8 + 1 + (tfresh + 1) // 8)
+    if (ws, ws_bytes, wt, wt_bytes, sfresh, tfresh, tpool, pool_bytes, batch_bytes) != (
+        16, 9, 32, 6, 24, 15, 48, 336, 192
+    ):
+        raise SystemExit(
+            f"unexpected sampler.h layout constants: "
+            f"ws={ws}x{ws_bytes}B wt={wt}x{wt_bytes}B sfresh={sfresh} "
+            f"tfresh={tfresh} tpool={tpool}"
+        )
 
     Z = rcdt_tables()["Z"]
     vals = [r[0] | (r[1] << 32) | (r[2] << 64) for r in Z]
     assert vals == sorted(vals, reverse=True)
-    tops = sorted({v >> 64 for v in vals})
-    p_s = Fraction(len(tops), 1 << 32)
+    nz_tops = [v >> (96 - sfresh) for v in vals if (v >> (96 - sfresh)) != 0]
+    if len(nz_tops) != len(set(nz_tops)):
+        raise SystemExit("nonzero top24 prefixes of SHUTTLE_RCDT_Z are not distinct")
+    tops = sorted(set(nz_tops) | {0})
+    p_s = Fraction(len(tops), 1 << sfresh)
     p_t = Fraction(1, 1 << tfresh)
 
-    # exact acceptance probability of one candidate
+    # Exact acceptance probability of one candidate under min(thr63, 2^63) / 2^63.
     px = []
     prev = 1 << 96
     for v in vals + [0]:
         px.append(prev - v)
         prev = v
+
+    scale_u = 1 << tbits  # 2^63
     num = Fraction(0)
     for x in range(len(px)):
         s = Fraction(0)
         for y in range(256):
-            ph = approx_exp_accept_q64(x, y)
-            s += Fraction(ph, 2) if (x == 0 and y == 0) else ph
+            thr = min(shuttle_exp63_thr(x, y), scale_u)
+            s += Fraction(thr, 2) if (x == 0 and y == 0) else thr
         num += px[x] * s
-    acc = num / ((1 << 96) * 256 * (1 << 64))
+    acc = num / ((1 << 96) * 256 * scale_u)
     acc_lo = Fraction(math.floor(acc * (1 << 40)), 1 << 40)
 
     out = []
-    out.append("=== SHUTTLE SampleY pool-format certification ===")
-    out.append("pool: W_s = %d CDT words (64 bit), W_t = %d Bernoulli words "
-               "(%d bit); %d B" % (ws, wt, 64 - tfresh, pool_bytes))
-    out.append("candidate word: %d B (fold | u_h:%d | y:8 | f:32); "
-               "mini-batch %d B" % (cand_bytes, tfresh, batch_bytes))
-    out.append("RCDT_Z: %d rows, %d distinct high limbs (0 included: %s)"
-               % (len(vals), len(tops), 0 in tops))
-    out.append("p_s = %d/2^32 = 2^%.3f, p_t = 2^-%d"
-               % (len(tops), log2(p_s), tfresh))
-    out.append("acceptance acc = %.12f (lower bound used: %s/2^40)"
-               % (float(acc), acc_lo.numerator))
+    out.append("=== SHUTTLE SampleY single-stream pool-format certification ===")
+    out.append(
+        "pool: W_s = %d CDT words (%d bit, %d B), W_t = %d Bernoulli words "
+        "(%d bit, %d B); %d B total"
+        % (ws, 96 - sfresh, ws_bytes, wt, tpool, wt_bytes, pool_bytes)
+    )
+    out.append(
+        "mini-batch: %d candidates, %d B ([32x3B f:%d] [32x1B y:8] [32x2B fold|u_h:%d])"
+        % (BATCH, batch_bytes, sfresh, tfresh)
+    )
+    out.append(
+        "RCDT_Z: %d rows, %d distinct nonzero top24 + zero -> %d distinct values"
+        % (len(vals), len(nz_tops), len(tops))
+    )
+    out.append(
+        "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d"
+        % (len(tops), sfresh, log2(p_s), tfresh)
+    )
+    out.append(
+        "acceptance acc = %.12f (certified lower bound: %d/2^40)"
+        % (float(acc), acc_lo.numerator)
+    )
+
     rc = 0
     for mode, d in MODES.items():
-        T = d["KVEC"] * d["N"] // LANES
+        T = d["KVEC"] * d["N"]
+        c_hdr = mode_macro(SAMPLER_H, "SAMPLE_Y_BATCH_CAP", mode)
+        c_min = math.ceil(T / (BATCH * float(acc)))
         best = None
-        for c in range(-(-T // BATCH), 60):
-            ecap = lower_tail(BATCH * c, acc_lo, T)
-            es = upper_tail(BATCH * c, p_s, ws + 1)
-            et = upper_tail(BATCH * c, p_t, wt + 1)
-            lane = ecap + es + et
-            if best is None or lane < best[0]:
-                best = (lane, c, ecap, es, et)
-            if log2(ecap) < -400:
-                break
-        lane, c, ecap, es, et = best
-        att = LANES * lane
+        for c in range(max(c_hdr - 4, c_min), c_hdr + 6):
+            n_cand = BATCH * c
+            ecap = lower_tail(n_cand, acc_lo, T)
+            es = upper_tail(n_cand, p_s, ws + 1)
+            et = upper_tail(n_cand, p_t, wt + 1)
+            tot = ecap + es + et
+            if c == c_hdr:
+                hdr_eval = (tot, c, ecap, es, et)
+            if best is None or tot < best[0]:
+                best = (tot, c, ecap, es, et)
+
+        att, c, ecap, es, et = hdr_eval
+        opt_att, opt_c, _, _, _ = best
+        sign_bytes = (T + 7) // 8
+        mean_batches = T / (BATCH * float(acc))
+        mean_stream_bytes = sign_bytes + pool_bytes + batch_bytes * mean_batches
+
         out.append("")
-        out.append("SHUTTLE-%d: T = %d outputs/lane" % (mode, T))
-        out.append("  cap c = %d mini-batches (%d candidates)"
-                   % (c, BATCH * c))
-        out.append("  log2 P[J > c]                 = %.1f" % log2(ecap))
-        out.append("  log2 P[>%d CDT-ambiguous]      = %.1f" % (ws, log2(es)))
-        out.append("  log2 P[>%d Bernoulli-ambiguous] = %.1f"
-                   % (wt, log2(et)))
-        out.append("  log2 eps per lane             = %.1f" % log2(lane))
-        out.append("  log2 eps per attempt (16 lanes) = %.1f" % log2(att))
-        out.append("  log2 (2^%d queries * 2 eps / (1/2)) = %.1f   "
-                   "(joint pointwise factor - 1 over Q_s)"
-                   % (QS_LOG2, QS_LOG2 + 2 + log2(att)))
+        out.append("SHUTTLE-%d: T = %d total outputs (single stream)" % (mode, T))
+        out.append(
+            "  SAMPLE_Y_BATCH_CAP = %d mini-batches (%d candidates; "
+            "unconstrained optimum c = %d, log2 eps = %.2f)"
+            % (c, BATCH * c, opt_c, log2(opt_att))
+        )
+        out.append("  log2 P[Bin(%d, acc_lo) < %d]   = %.2f" % (BATCH * c, T, log2(ecap)))
+        out.append("  log2 P[>%d CDT-ambiguous]       = %.2f" % (ws, log2(es)))
+        out.append("  log2 P[>%d Bernoulli-ambiguous] = %.2f" % (wt, log2(et)))
+        out.append("  log2 eps_pool per attempt       = %.2f" % log2(att))
+        out.append(
+            "  log2 (2^%d queries * 2 eps / (1/2)) = %.2f   "
+            "(joint pointwise factor - 1 over Q_s)"
+            % (QS_LOG2, QS_LOG2 + 2 + log2(att))
+        )
+        out.append(
+            "  expected stream consumption     = %.1f mini-batches, %.0f B "
+            "(%.2f SHA3 1088B units / %.2f NGCC 2048B units)"
+            % (mean_batches, mean_stream_bytes,
+               mean_stream_bytes / 1088.0, mean_stream_bytes / 2048.0)
+        )
         if log2(att) > TARGET_LOG2:
-            out.append("  FAIL: above 2^%d per attempt" % TARGET_LOG2)
+            out.append("  FAIL: above 2^%.0f per attempt" % TARGET_LOG2)
+            rc = 1
+        if abs(c - opt_c) > 1:
+            out.append("  FAIL: SAMPLE_Y_BATCH_CAP=%d far from optimum %d" % (c, opt_c))
             rc = 1
 
-        # block sizing
-        a = float(acc)
-        signb = (T + 7) // 8
-
-        def p_j_gt(b):
-            n = BATCH * b
-            if n == 0:
-                return 1.0
-            return sum(math.exp(math.lgamma(n + 1) - math.lgamma(j + 1) -
-                                math.lgamma(n - j + 1) + j * math.log(a) +
-                                (n - j) * math.log1p(-a))
-                       for j in range(min(T, n + 1)))
-        pj = [p_j_gt(b) for b in range(0, c + 2)]
-        costs = {}
-        for k0 in range(max(1, -(-T // BATCH)), -(-T // BATCH) + 4):
-            first = signb + pool_bytes + k0 * batch_bytes
-            extra = sum(pj[b] for b in range(k0, len(pj)))
-            costs[k0] = (-(-first // 32) + 2 + extra * (batch_bytes // 32 + 2),
-                         first, extra)
-        k0 = min(costs, key=lambda k: costs[k][0])
-        have = mode_macro(POLYVEC_H, "SAMPLE_Y_FIRST_BATCHES", mode)
-        ej = sum(pj[b] for b in range(0, len(pj)))  # E[J] = sum P[J > b]
-        old_bytes = signb + 8 + 676 * ej
-        new_bytes = signb + pool_bytes + batch_bytes * (
-            k0 + sum(pj[b] for b in range(k0, len(pj))))
-        out.append("  E[J] = %.3f mini-batches (%.1f candidates, "
-                   "%.2f per output)" % (ej, BATCH * ej, BATCH * ej / T))
-        for k, (cost, first, extra) in sorted(costs.items()):
-            out.append("  K0 = %d: first block %d B, E[extra squeezes] "
-                       "%.3f, E[compressions] %.2f%s"
-                       % (k, first, extra, cost, "  <- min" if k == k0
-                          else ""))
-        out.append("  P[J <= K0] = %.4f, P[J < K0] = %.4f"
-                   % (1 - pj[k0], max(0.0, 1 - pj[k0 - 1])))
-        out.append("  SAMPLE_Y_FIRST_BATCHES: derived %d, polyvec.h %d %s"
-                   % (k0, have, "OK" if k0 == have else "MISMATCH"))
-        if k0 != have:
-            rc = 1
-        out.append("  SampleY bytes/lane: old %.0f, new %.0f (%.1f%%); "
-                   "per signature old %.0f, new %.0f"
-                   % (old_bytes, new_bytes, 100 * (new_bytes / old_bytes - 1),
-                      LANES * old_bytes, LANES * new_bytes))
     out.append("")
     out.append("VERDICT: %s" % ("PASS" if rc == 0 else "FAIL"))
     text = "\n".join(out) + "\n"

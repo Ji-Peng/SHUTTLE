@@ -1,59 +1,35 @@
-=== SHUTTLE SampleY pool-format certification ===
-pool: W_s = 8 CDT words (64 bit), W_t = 10 Bernoulli words (41 bit); 124 B
-candidate word: 8 B (fold | u_h:23 | y:8 | f:32); mini-batch 256 B
-RCDT_Z: 36 rows, 21 distinct high limbs (0 included: True)
-p_s = 21/2^32 = 2^-27.608, p_t = 2^-23
-acceptance acc = 0.889843593360 (lower bound used: 978393377801/2^40)
+=== SHUTTLE SampleY single-stream pool-format certification ===
+pool: W_s = 16 CDT words (72 bit, 9 B), W_t = 32 Bernoulli words (48 bit, 6 B); 336 B total
+mini-batch: 32 candidates, 192 B ([32x3B f:24] [32x1B y:8] [32x2B fold|u_h:15])
+RCDT_Z: 36 rows, 17 distinct nonzero top24 + zero -> 18 distinct values
+p_s = 18/2^24 = 2^-19.830, p_t = 2^-15
+acceptance acc = 0.889843593360 (certified lower bound: 978393377801/2^40)
 
-SHUTTLE-128: T = 112 outputs/lane
-  cap c = 8 mini-batches (256 candidates)
-  log2 P[J > c]                 = -231.6
-  log2 P[>8 CDT-ambiguous]      = -195.1
-  log2 P[>10 Bernoulli-ambiguous] = -190.6
-  log2 eps per lane             = -190.5
-  log2 eps per attempt (16 lanes) = -186.5
-  log2 (2^80 queries * 2 eps / (1/2)) = -104.5   (joint pointwise factor - 1 over Q_s)
-  E[J] = 4.243 mini-batches (135.8 candidates, 1.21 per output)
-  K0 = 4: first block 1162 B, E[extra squeezes] 0.243, E[compressions] 41.43  <- min
-  K0 = 5: first block 1418 B, E[extra squeezes] 0.000, E[compressions] 47.00
-  K0 = 6: first block 1674 B, E[extra squeezes] 0.000, E[compressions] 55.00
-  K0 = 7: first block 1930 B, E[extra squeezes] 0.000, E[compressions] 63.00
-  P[J <= K0] = 0.7573, P[J < K0] = 0.0000
-  SAMPLE_Y_FIRST_BATCHES: derived 4, polyvec.h 4 OK
-  SampleY bytes/lane: old 2890, new 1224 (-57.6%); per signature old 46241, new 19586
+SHUTTLE-128: T = 1792 total outputs (single stream)
+  SAMPLE_Y_BATCH_CAP = 73 mini-batches (2336 candidates; unconstrained optimum c = 73, log2 eps = -195.31)
+  log2 P[Bin(2336, acc_lo) < 1792]   = -210.10
+  log2 P[>16 CDT-ambiguous]       = -195.31
+  log2 P[>32 Bernoulli-ambiguous] = -248.77
+  log2 eps_pool per attempt       = -195.31
+  log2 (2^80 queries * 2 eps / (1/2)) = -113.31   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 62.9 mini-batches, 12643 B (11.62 SHA3 1088B units / 6.17 NGCC 2048B units)
 
-SHUTTLE-256: T = 192 outputs/lane
-  cap c = 11 mini-batches (352 candidates)
-  log2 P[J > c]                 = -198.7
-  log2 P[>8 CDT-ambiguous]      = -191.0
-  log2 P[>10 Bernoulli-ambiguous] = -185.4
-  log2 eps per lane             = -185.4
-  log2 eps per attempt (16 lanes) = -181.4
-  log2 (2^80 queries * 2 eps / (1/2)) = -99.4   (joint pointwise factor - 1 over Q_s)
-  E[J] = 7.052 mini-batches (225.7 candidates, 1.18 per output)
-  K0 = 6: first block 1684 B, E[extra squeezes] 1.052, E[compressions] 65.52
-  K0 = 7: first block 1940 B, E[extra squeezes] 0.052, E[compressions] 63.52  <- min
-  K0 = 8: first block 2196 B, E[extra squeezes] 0.000, E[compressions] 71.00
-  K0 = 9: first block 2452 B, E[extra squeezes] 0.000, E[compressions] 79.00
-  P[J <= K0] = 0.9482, P[J < K0] = 0.0000
-  SAMPLE_Y_FIRST_BATCHES: derived 7, polyvec.h 7 OK
-  SampleY bytes/lane: old 4799, new 1953 (-59.3%); per signature old 76784, new 31252
+SHUTTLE-256: T = 3072 total outputs (single stream)
+  SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 120, log2 eps = -183.08)
+  log2 P[Bin(3840, acc_lo) < 3072]   = -195.11
+  log2 P[>16 CDT-ambiguous]       = -183.08
+  log2 P[>32 Bernoulli-ambiguous] = -224.98
+  log2 eps_pool per attempt       = -183.08
+  log2 (2^80 queries * 2 eps / (1/2)) = -101.08   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 107.9 mini-batches, 21434 B (19.70 SHA3 1088B units / 10.47 NGCC 2048B units)
 
-SHUTTLE-512: T = 384 outputs/lane
-  cap c = 19 mini-batches (608 candidates)
-  log2 P[J > c]                 = -207.0
-  log2 P[>8 CDT-ambiguous]      = -183.8
-  log2 P[>10 Bernoulli-ambiguous] = -176.7
-  log2 eps per lane             = -176.6
-  log2 eps per attempt (16 lanes) = -172.6
-  log2 (2^80 queries * 2 eps / (1/2)) = -90.6   (joint pointwise factor - 1 over Q_s)
-  E[J] = 13.998 mini-batches (447.9 candidates, 1.17 per output)
-  K0 = 12: first block 3244 B, E[extra squeezes] 1.998, E[compressions] 123.98
-  K0 = 13: first block 3500 B, E[extra squeezes] 0.998, E[compressions] 121.98
-  K0 = 14: first block 3756 B, E[extra squeezes] 0.013, E[compressions] 120.13  <- min
-  K0 = 15: first block 4012 B, E[extra squeezes] 0.000, E[compressions] 128.00
-  P[J <= K0] = 0.9866, P[J < K0] = 0.0151
-  SAMPLE_Y_FIRST_BATCHES: derived 14, polyvec.h 14 OK
-  SampleY bytes/lane: old 9519, new 3759 (-60.5%); per signature old 152302, new 60151
+SHUTTLE-512: T = 6144 total outputs (single stream)
+  SAMPLE_Y_BATCH_CAP = 231 mini-batches (7392 candidates; unconstrained optimum c = 232, log2 eps = -166.89)
+  log2 P[Bin(7392, acc_lo) < 6144]   = -169.87
+  log2 P[>16 CDT-ambiguous]       = -167.00
+  log2 P[>32 Bernoulli-ambiguous] = -193.70
+  log2 eps_pool per attempt       = -166.81
+  log2 (2^80 queries * 2 eps / (1/2)) = -84.81   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 215.8 mini-batches, 42532 B (39.09 SHA3 1088B units / 20.77 NGCC 2048B units)
 
 VERDICT: PASS
