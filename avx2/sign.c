@@ -1,1 +1,1034 @@
-../ref/sign.c
+/*
+ * sign.c -- KeyGen / Sign / Verify top-level orchestration for SHUTTLE.
+ *
+ * This file is pure glue: it sequences the subroutines in the
+ * EXACT order the spec algorithm blocks mandate (Description.tex KeyGen
+ * alg:keygen-internal L416-459, Sign alg:sign-internal L473-547, Verify
+ * alg:verify-internal L557-601) and owns the four structurally
+ * load-bearing decisions that no subroutine can make for it:
+ *
+ *   1. The kappa-counter timing.  KeyGen increments kappa BEFORE the
+ *      first expansion (first attempt uses kappa=1).  Sign uses the
+ * CURRENT kappa to derive seed_y then increments AFTER (first iteration
+ * uses kappa=0).  The two have OPPOSITE timing; an off-by-one breaks every
+ *      KAT.  Both Sign restart causes (B_v norm fail, sigEncode=bottom)
+ *      re-enter the loop with kappa ALREADY advanced -- there is no reset.
+ *
+ *   2. The derived-matrix asymmetry.  Sign multiplies the FULL matrix
+ *        A-hat = [ NTT(2(a-b)+q*j) | 2*A-hat_gen | 2*I_m ]   (width KVEC)
+ *      by NTT(y') (length KVEC = 1+ELL+EM).  Verify multiplies the
+ * NARROWER A1-hat = [ NTT(2(a-b)+q*j) | 2*A-hat_gen ]          (width
+ * Z1LEN) by NTT(z1) (length Z1LEN = 1+ELL); the 2*I_m identity block and
+ * the z2 operand are absent because z2 is reconstructed from the hint,
+ *      never re-multiplied.  These are wired through TWO distinct
+ *      helpers -- mat_mul_2q (signer, KVEC columns + e-block) and
+ *      mat_mul_z1_2q (verifier, Z1LEN columns + the -q*c*j correction) --
+ *      so the asymmetry is explicit in code, not hidden in a shared
+ * helper.
+ *
+ *   3. The cached-matrix column-0 wiring (THE subtle bit).  The
+ *      mat_mul_* helpers compute t_i = -bhat_i . x0 + sum_j Ahat_ij .
+ * xs_j, i.e. they put -bhat against the constant slot x0.  The spec's
+ * derived matrix column 0 is 2(a_gen - b) + q*j, so to make -bhat_i . x0
+ * equal (a_gen - b)_i . x0 we must pass
+ *
+ *          bhat[i] = NTT( (b[i] - a_gen[i]) mod q )      (NOT NTT(b)!)
+ *
+ *      Then -bhat_i . x0 = -(b - a_gen)_i . x0 = (a_gen - b)_i . x0,
+ * exactly the spec column-0 contribution; the factor 2 and the q*j shift
+ * are applied inside the mat_mul lift step.  This is the wiring the
+ *      "naive reference will catch a mismatch" note warns about; a sanity
+ *      derivation: at the secret, t_0 = (a_gen-b) + A_gen.s + e' and since
+ *      b = a_gen + A_gen.s + e' (KeyGen), t_0 = 0, so comY_0 = q*j -- the
+ *      KeyGen relation A.[1,s,e']^T == q*j (mod 2q).
+ *
+ *   4. The challenge-reconstruction-consistency + commitment-parity lemmas
+ *      (why Verify recomputes the SAME seed_c).  (a) Commitment-parity
+ *      (lem:commitment-parity): A.u == u_0 * j (mod 2) for any u with
+ *      leading entry u_0, so LSB(w) = LSB(y'_0) * j on the signer side and
+ *      the verifier recovers the low bit as LSB(z0 - c) * j -- only the
+ *      FIRST commitment poly carries a nonzero low bit (j kills the rest).
+ *      (b) Challenge-consistency (lem:challenge-consistency): the signed
+ *      challenge c' recovered by IRS satisfies c' == c (mod 2) (it differs
+ *      from c only in the SIGNS of nonzero coefficients), so z0 - c ==
+ * y'_0 (mod 2) and w_0' = w_0.  Combined with the hint reconstructing w_h
+ *      exactly when ||z2'|| is in-bound, EncodeCom(w_h,w_0') ==
+ *      EncodeCom(w_h,w_0), hence seed_c' = seed_c.  An off-by-one in the
+ * LSB lift (raw parity vs freeze parity) silently breaks w_0' = w_0
+ *      and the signature fails to verify with no other symptom -- which is
+ *      why the lift uses RAW coefficient parity, not freeze() parity.
+ *      For this same reason the SIGNER reconstructs z2' through the
+ * verifier path (use_hint) rather than its own +2*z2 formula, so the value
+ * it gates on is byte-identical to what the verifier will reconstruct (the
+ * spec deliberately mirrors verification, Description.tex L2541).
+ *
+ * Raw-packing rationale: -DSIG_RAW selects pack_sig_raw/unpack_sig_raw
+ * (fixed-length, never-fail) so the ENTIRE algorithm is proven correct
+ * end-to-end without depending on the rANS size question.  The real
+ * rANS pack_sig/unpack_sig is wired too (drop -DSIG_RAW); it round-trips
+ * identically, only the byte length differs.
+ *
+ * Constant-time discipline: the ONLY data-dependent
+ * branches are the PUBLIC rejection gates -- KeyGen's norm window (over a
+ * public key statistic) and Sign's B_v gate / sigEncode-bottom restart
+ * (public rejection-sampling outcomes, exactly like ML-DSA's bound check).
+ * The squared-norm accumulation, the lift, the hint, and the matrix
+ * products are all branchless.  The seed_c compare in Verify is
+ * constant-time (ct_bytes_equal).  No floating point, no secret-dependent
+ * division.
+ */
+
+#include <stdint.h>
+#include <string.h>
+#if defined(_WIN32)
+#    include <bcrypt.h>
+#    include <windows.h>
+#    ifdef _MSC_VER
+#        pragma comment(lib, "bcrypt.lib")
+#    endif
+#else
+#    include <stdio.h>
+#endif
+
+#include "api.h" /* crypto_sign_* prototypes (mangled via namespace.h) */
+#include "irs.h"
+#include "packing.h"
+#include "params.h"
+#include "poly.h"
+#include "poly_ntt.h"
+#include "polyvec.h"
+#include "rans.h" /* SIG_RAW_PACKED_BYTES / SIG_PACKED_BYTES + ENCODECOM */
+#include "reduce.h"
+#include "rounding.h"
+#include "symmetric.h" /* xof256_init/_squeeze, xof_ctx */
+#include "test/prof.h" /* PROF_* probes -- all ((void)0) unless PROF_TIME/PROF_RAND */
+#include "zeroize.h"
+
+#if defined(USE_AVX2_NTT) || defined(USE_AVX512_NTT)
+#    define SHUTTLE_SIGN_SIMD 1
+#    include "simd_red.h"
+#endif
+
+/* Defensive cap on the retry loops.  IRS is rejection-free, so the only
+ * aborts are the bounded-probability B_v restart and (rANS path)
+ * sigEncode=bottom; the loop terminates with overwhelming probability in a
+ * handful of iterations.  The cap guards against a logic bug only and is
+ * NOT a spec quantity. */
+#ifndef SIGN_MAX_ITER
+#    define SIGN_MAX_ITER 1000
+#endif
+
+/* EncodeCom over the full commitment VECTOR (EM polys).  The spec packs
+ * the vector as PolyToBytes(w_h, d_h) || PolyToBytes(w_0, 1) applied
+ * per-component and concatenated -- i.e. ALL w_h polys first, THEN all w_0
+ * polys (block order, NOT interleaved).  pack_com is the per-poly
+ * primitive (w_h[i] || w_0[i]); we lay the vector out in spec block order
+ * here so the encoded transcript is reproducible.  ENCODECOM_VEC_BYTES is
+ * the full vector length. */
+#define ENCODECOM_VEC_BYTES \
+    (EM * POLYWH_PACKEDBYTES + EM * POLYW0_PACKEDBYTES)
+
+static void encode_com_vec(uint8_t *out, const poly comY_h[EM],
+                           const poly *comY_0_first)
+{
+    int i;
+    uint8_t *p = out;
+    /* w_h block: EM polys, d_h bits each. */
+    for (i = 0; i < EM; ++i) {
+        poly_to_bytes(p, &comY_h[i], DH_BITS);
+        p += POLYWH_PACKEDBYTES;
+    }
+    /* w_0 block: only poly 0 can carry nonzero bits (j kills slots
+     * 1..EM-1, whose 1-bit encodings are identically zero). */
+    poly_to_bytes(p, comY_0_first, 1);
+    p += POLYW0_PACKEDBYTES;
+    if (EM > 1)
+        memset(p, 0, (size_t)(EM - 1) * POLYW0_PACKEDBYTES);
+}
+
+/* ===================================================================== *
+ *  HashPK / HashCh                                                      *
+ * ===================================================================== *
+ * NGCC_MODE: one XOF call, tag || input.
+ *
+ * SHA3_MODE: a four-leaf SHAKE256 tree.  The input x (|x| a multiple of 4)
+ * is cut into four equal chunks x_0..x_3 and
+ *
+ *   d_i = SHAKE256(leaf_tag || LE8(i) || x_i, TREE_CV_BYTES)  i = 0..3
+ *   out = SHAKE256(root_tag || d_0 || d_1 || d_2 || d_3, outlen)
+ *
+ * The leaves run as one four-lane SHAKE256 (shake256_lanes4).  The
+ * chaining value is 2*lambda bits, capped at 512 bits: SHAKE256's
+ * capacity already bounds every output at 2^256 collision resistance, so
+ * a longer chaining value would add no strength.  The leaf tags
+ * (DS_HASH_PK_LEAF / DS_HASH_CH_LEAF) differ from every other SHAKE256
+ * tag, so no leaf input is a root input or any other call's input. */
+#if defined(SHA3_MODE)
+#    define TREE_CV_BYTES \
+        (CHALLENGESEEDBYTES < 64 ? (size_t)CHALLENGESEEDBYTES : (size_t)64)
+/* Longest leaf chunk: a quarter of pk or of EncodeCom || mu. */
+#    define TREE_PK_CHUNK ((size_t)CRYPTO_PUBLICKEYBYTES / 4)
+#    define TREE_CH_CHUNK \
+        (((size_t)ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES) / 4)
+#    define TREE_MAX_CHUNK \
+        (TREE_PK_CHUNK > TREE_CH_CHUNK ? TREE_PK_CHUNK : TREE_CH_CHUNK)
+_Static_assert(CRYPTO_PUBLICKEYBYTES % 4 == 0, "pk splits into 4 leaves");
+_Static_assert((ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES) % 4 == 0,
+               "EncodeCom || mu splits into 4 leaves");
+
+static void tree_hash4(uint8_t *out, size_t outlen, uint8_t root_tag,
+                       uint8_t leaf_tag, const uint8_t *x, size_t xlen)
+{
+    uint8_t leaf[SHAKE256_LANES]
+                [2 + TREE_MAX_CHUNK + SHAKE256_LANES_SLACK];
+    uint8_t root[1 + SHAKE256_LANES * TREE_CV_BYTES];
+    uint8_t *dig[SHAKE256_LANES];
+    const uint8_t *inp[SHAKE256_LANES];
+    const size_t chunk = xlen / 4;
+    xof_ctx ctx;
+    unsigned i;
+
+    memset(leaf, 0, sizeof leaf);
+    for (i = 0; i < SHAKE256_LANES; i++) {
+        leaf[i][0] = leaf_tag;
+        leaf[i][1] = (uint8_t)i;
+        memcpy(leaf[i] + 2, x + (size_t)i * chunk, chunk);
+        inp[i] = leaf[i];
+        dig[i] = root + 1 + (size_t)i * TREE_CV_BYTES;
+    }
+    root[0] = root_tag;
+    shake256_lanes4(dig, TREE_CV_BYTES, inp, 2 + chunk);
+    xof256_init(&ctx, root, sizeof root);
+    xof256_squeeze(&ctx, out, outlen);
+    shuttle_zeroize(leaf, sizeof leaf);
+    shuttle_zeroize(root, sizeof root);
+    shuttle_zeroize(&ctx, sizeof ctx);
+}
+#endif
+
+/* tr = HashPK(pk), CHALLENGESEEDBYTES bytes. */
+static void hash_pk(uint8_t tr[CHALLENGESEEDBYTES],
+                    const uint8_t pk[CRYPTO_PUBLICKEYBYTES])
+{
+#if defined(SHA3_MODE)
+    tree_hash4(tr, CHALLENGESEEDBYTES, DS_HASH_PK, DS_HASH_PK_LEAF, pk,
+               CRYPTO_PUBLICKEYBYTES);
+#else
+    uint8_t pkhash_in[1 + CRYPTO_PUBLICKEYBYTES];
+    xof_ctx hctx;
+    pkhash_in[0] = DS_HASH_PK;
+    memcpy(pkhash_in + 1, pk, CRYPTO_PUBLICKEYBYTES);
+    xof256_init(&hctx, pkhash_in, 1 + CRYPTO_PUBLICKEYBYTES);
+    xof256_squeeze(&hctx, tr, CHALLENGESEEDBYTES);
+#endif
+}
+
+/* seed_c = HashCh(EncodeCom(w_h, w_0) || mu).  encbuf[0] is reserved for
+ * the tag; encbuf[1..] holds EncodeCom || mu. */
+static void hash_ch(
+    uint8_t seedC[CHALLENGESEEDBYTES],
+    uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES])
+{
+#if defined(SHA3_MODE)
+    tree_hash4(seedC, CHALLENGESEEDBYTES, DS_HASH_CH, DS_HASH_CH_LEAF,
+               encbuf + 1, ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
+#else
+    xof_ctx hctx;
+    encbuf[0] = DS_HASH_CH;
+    xof256_init(&hctx, encbuf,
+                1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
+    xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
+#endif
+}
+
+/* ===================================================================== *
+ *  Local constant-time + small helpers                                  *
+ * ===================================================================== */
+
+/* Constant-time byte-equality: returns 1 iff a[0..len) == b[0..len), 0
+ * otherwise, with NO early exit (no timing oracle on the public seed_c).
+ * Used for the Verify seed_c' == seed_c compare (defense in depth: both
+ * operands are public, but the audit harness scans Verify too). */
+static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    unsigned acc = 0;
+    size_t i;
+    for (i = 0; i < len; ++i)
+        acc |= (unsigned)(a[i] ^ b[i]);
+    /* acc == 0 <=> equal.  For acc in [0,255]: (acc | (0u-acc)) has bit 31
+     * set iff acc != 0 (0u-acc borrows into the high bits when acc>0); the
+     * >>31 yields 1 iff not-equal, so 1 ^ that yields 1 iff equal. */
+    return (int)(1u ^ (((acc | (0u - acc)) >> 31) & 1u));
+}
+
+/* Set v to the constant polynomial "1" (coeff 0 = 1, all others 0).  This
+ * is the leading slot of the full secret vector sk_full = [1, s, e']^T
+ * (the "constant 1" of the spec), the multiplicative identity of R. */
+static void poly_set_one(poly *v)
+{
+    memset(v, 0, sizeof *v);
+    v->coeffs[0] = 1;
+}
+
+/* ===================================================================== *
+ *  Cached public matrix build (shared by Sign and Verify setup)         *
+ *                                                                       *
+ *  Produces bhat[EM] = NTT((b - a_gen) mod q) and Ahat[EM*ELL] = hAgen   *
+ *  (already NTT-domain from ExpandA).  This is the cached column-0 +     *
+ *  A_gen block of the derived matrix; the factor-2, the q*j shift, the   *
+ *  2*I_m e-block (Sign) and the -q*c*j correction (Verify) are applied   *
+ *  inside the mat_mul_* lift, NOT here.  See note (3) in the file        *
+ *  banner for why column 0 is (b - a_gen), negated by mat_mul.           *
+ *                                                                       *
+ *  The bhat forward NTT goes through poly_ntt_cache, which lands in the  *
+ *  backend-native slot order (ref: canonical == native; AVX: vectorized  *
+ *  NTT).  bhat is consumed only by mat_mul_*, whose SIMD path therefore  *
+ *  imports it directly without a per-use nttunpack.  Ahat = hAgen stays  *
+ *  canonical (ExpandA order) and is still imported inside mat_mul_*.     *
+ * ===================================================================== */
+static void build_cached_bhat(poly16 bhat[EM], const poly b[EM],
+                              const poly16 agen[EM])
+{
+    int i;
+    /* b = b1 * alpha_b with b1 < 2^DB_BITS (pkDecode also checks b < q;
+     * skDecode does not), agen in [0,q): d = b - agen lies in (-q, 3q).
+     * One conditional add and two conditional subtracts of q map d to
+     * d mod q in [0,q), i.e. freeze(d), on that whole range; the loop is
+     * branch-free and vectorizes. */
+    _Static_assert(
+        (((int64_t)1 << DB_BITS) - 1) * (int64_t)ALPHA_B < 3 * (int64_t)Q,
+        "b - agen must lie in (-q, 3q)");
+    for (i = 0; i < EM; ++i) {
+#ifdef SHUTTLE_SIGN_SIMD
+        simd_sub_modq_u16(bhat[i].coeffs, b[i].coeffs, agen[i].coeffs, N);
+#else
+        unsigned k;
+        for (k = 0; k < N; ++k) {
+            int32_t d = b[i].coeffs[k] - (int32_t)agen[i].coeffs[k];
+            uint32_t r = (uint32_t)(d + (Q & (d >> 31)));
+            r -= (uint32_t)Q & (0u - (uint32_t)(r >= (uint32_t)Q));
+            r -= (uint32_t)Q & (0u - (uint32_t)(r >= (uint32_t)Q));
+            bhat[i].coeffs[k] = (uint16_t)r;
+        }
+#endif
+        poly_ntt_cache(&bhat[i]);
+    }
+}
+
+#ifdef SHUTTLE_BENCH
+/* Opt-in benchmark/diagnostic attempt counters (compiled only under
+ * -DSHUTTLE_BENCH and thread-local so concurrent callers never race). */
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic push
+#        pragma GCC diagnostic ignored "-Wpedantic"
+#    endif
+#    if defined(_MSC_VER)
+#        define SHUTTLE_TLS __declspec(thread)
+#    else
+#        define SHUTTLE_TLS _Thread_local
+#    endif
+SHUTTLE_TLS uint32_t shuttle_last_keygen_attempts = 0;
+SHUTTLE_TLS uint32_t shuttle_last_sign_attempts = 0;
+#    if defined(__GNUC__) || defined(__clang__)
+#        pragma GCC diagnostic pop
+#    endif
+#endif
+
+#ifdef SHUTTLE_PROBE
+/* Opt-in parameter probe (compiled only under -DSHUTTLE_PROBE, used by
+ * test/probe_sign.c): cumulative per-thread counts of every Sign restart
+ * cause and the moments of the response squared norm at the B_v gate, so
+ * the measured restart rates can be compared with the parameter model. */
+#    include "probe.h"
+_Thread_local shuttle_probe_t shuttle_probe;
+#endif
+
+/* ===================================================================== *
+ *  KeyGen  (crypto_sign_keypair) -- alg:keygen-internal                 *
+ * ===================================================================== *
+ * Deterministic given xi.  kappa timing: kappa starts at 0 and is
+ * incremented to 1 BEFORE the first ExpandSeeds (first attempt uses
+ * kappa=1, OPPOSITE to Sign).  Each norm-window failure loops back with
+ * kappa incremented again.  KeyGen is over a PUBLIC key statistic, so the
+ * window retry is a public-data branch.
+ */
+static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
+                          const uint8_t xi[SECRETSEEDBYTES])
+{
+    uint32_t kappa = 0;
+    int iter;
+
+    uint8_t T[EXPAND_SEEDS_BYTES];
+    const uint8_t *seedA, *seedsk, *masterK;
+    poly16 agen[EM];
+    poly16 hAgen[EM * ELL];
+    poly s1s2[ELL + EM]; /* aliased: s = s1s2[0..ELL), e = s1s2[ELL..) */
+    poly *s = s1s2;
+    poly *e = s1s2 + ELL;
+    poly b0[EM];
+    poly b[EM];
+    poly ep[EM];
+    poly stretched[KVEC];
+    uint8_t tr[CHALLENGESEEDBYTES];
+    int j;
+    int ret = -3;
+
+    for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
+        kappa += 1; /* increment BEFORE use: first attempt kappa=1 */
+
+        /* Step 2: T = ExpandSeeds(...); slice seedA | seedsk | K. */
+        expand_seeds(T, xi, kappa);
+        seedA = T;
+        seedsk = T + SEEDBYTES;
+        masterK = T + SEEDBYTES + CHALLENGESEEDBYTES;
+
+        /* Step 3: (a_gen, A-hat_gen) = ExpandA(seedA). */
+        PROF_CTX(PC_A);
+        {
+            PROF_START(t_kga);
+            expand_a(agen, hAgen, seedA);
+            PROF_STOP(PT_KG_EXPAND_A, t_kga);
+        }
+
+        /* Step 4: (s, e) = ExpandS(seedsk). */
+        PROF_CTX(PC_NOISE);
+        {
+            PROF_START(t_kgn);
+            expand_s(s1s2, seedsk);
+            PROF_STOP(PT_KG_NOISE, t_kgn);
+        }
+        PROF_CTX(PC_OTHER);
+
+        /* Step 5: b_0 = a_gen + iNTT(A-hat_gen o NTT(s)) + e (mod q).
+         * Routed through rounding.c keygen_bproduct: the scalar (ref)
+         * build runs the canonical NTT oracle; the avx2/avx512 forks route
+         * the matrix-vector product through the SIMD NTT (byte-exact). */
+        {
+            PROF_START(t_kgb);
+            keygen_bproduct(b0, agen, hAgen, s, e);
+            PROF_STOP(PT_KG_BPRODUCT, t_kgb);
+        }
+
+        /* Steps 6-9: b = RoundB(b_0); e' = e + (b-b0) bmodpm q (fused). */
+        {
+            PROF_START(t_kgr);
+            roundB_update_s2(b, ep, b0, e);
+            PROF_STOP(PT_KG_ROUNDB, t_kgr);
+        }
+
+        /* Step 10: norm-window gate over StretchS(1, s, e'). */
+        {
+            poly full[KVEC];
+            PROF_START(t_kgs);
+            poly_set_one(&full[0]);
+            for (j = 0; j < ELL; ++j)
+                full[1 + j] = s[j];
+            for (j = 0; j < EM; ++j)
+                full[1 + ELL + j] = ep[j];
+            stretch_s(stretched, full);
+            shuttle_zeroize(full, sizeof full);
+            PROF_STOP(PT_KG_STRETCH, t_kgs);
+        }
+        {
+            int ok;
+            PROF_START(t_kgw);
+            ok = keygen_norm_ok(stretched);
+            PROF_STOP(PT_KG_NORM, t_kgw);
+            if (!ok)
+                continue; /* loop back, kappa increments again */
+        }
+
+        /* Steps 11-13: pkEncode, HashPK(tr), skEncode. */
+        {
+            PROF_START(t_kgp);
+            /* Step 11: pk = pkEncode(seedA, b). */
+            pack_pk(pk, seedA, b);
+
+            /* Step 12: tr = HashPK(pk) over the ALREADY-ENCODED pk (0x05).
+             */
+            hash_pk(tr, pk);
+
+            /* Step 13: sk = skEncode(seedA, b, K, tr, s, e'). */
+            pack_sk(sk, seedA, b, masterK, tr, s, ep);
+            PROF_STOP(PT_KG_PACK, t_kgp);
+        }
+#ifdef SHUTTLE_BENCH
+        shuttle_last_keygen_attempts = kappa;
+#endif
+        ret = 0;
+        break;
+    }
+
+    shuttle_zeroize(T, sizeof T);
+    shuttle_zeroize(s1s2, sizeof s1s2);
+    shuttle_zeroize(b0, sizeof b0);
+    shuttle_zeroize(ep, sizeof ep);
+    shuttle_zeroize(stretched, sizeof stretched);
+    return ret;
+}
+
+/* Exposed xi-driven KeyGen so the NGCC adapter and the test harness can
+ * inject the DRNG-drawn / KAT-fixed seed.  Mangled via namespace.h. */
+int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
+                           const uint8_t xi[SECRETSEEDBYTES])
+{
+    if (pk == NULL || sk == NULL || xi == NULL)
+        return -2;
+    return keygen_from_xi(pk, sk, xi);
+}
+
+#ifdef SHUTTLE_EXTERNAL_RANDOMBYTES
+extern int randombytes(uint8_t *out, size_t outlen);
+#endif
+
+/* Draw fresh entropy for the standalone NIST crypto_sign_keypair entry.
+ * Returns 0 on success and -1 if the OS or external CSPRNG fails. */
+static int shuttle_randombytes(uint8_t *out, size_t outlen)
+{
+    if (outlen == 0)
+        return 0;
+#if defined(SHUTTLE_EXTERNAL_RANDOMBYTES)
+    return (randombytes(out, outlen) == 0) ? 0 : -1;
+#elif defined(_WIN32)
+    return (BCryptGenRandom(NULL, out, (ULONG)outlen,
+                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0)
+               ? 0
+               : -1;
+#else
+    {
+        FILE *fp = fopen("/dev/urandom", "rb");
+        size_t got = 0;
+        if (fp == NULL)
+            return -1;
+        (void)setvbuf(fp, NULL, _IONBF, 0);
+        while (got < outlen) {
+            size_t n = fread(out + got, 1, outlen - got, fp);
+            if (n == 0) {
+                fclose(fp);
+                return -1;
+            }
+            got += n;
+        }
+        if (fclose(fp) != 0)
+            return -1;
+        return 0;
+    }
+#endif
+}
+
+int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
+{
+    uint8_t xi[SECRETSEEDBYTES];
+    int rc;
+    if (pk == NULL || sk == NULL)
+        return -2;
+    if (shuttle_randombytes(xi, sizeof xi) != 0) {
+        shuttle_zeroize(xi, sizeof xi);
+        return -10;
+    }
+    rc = keygen_from_xi(pk, sk, xi);
+    shuttle_zeroize(xi, sizeof xi);
+    return rc;
+}
+
+/* ===================================================================== *
+ *  Sign  (crypto_sign_signature) -- alg:sign-internal                   *
+ * ===================================================================== */
+
+static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
+                         size_t mlen, const uint8_t *sk,
+                         const uint8_t rnd[RNDBYTES])
+{
+    uint8_t seedA[SEEDBYTES];
+    poly b[EM];
+    uint8_t masterK[CHALLENGESEEDBYTES];
+    uint8_t tr[CHALLENGESEEDBYTES];
+
+    poly16 agen[EM];
+    poly16 hAgen[EM * ELL];
+    poly16 bhat[EM];
+    poly sk_full[KVEC];
+    poly sk_tilde[KVEC];
+    uint8_t mu[CHALLENGESEEDBYTES];
+    uint8_t seedY[SECRETSEEDBYTES];
+    poly y[KVEC];
+    poly yp[KVEC];
+    poly comY[EM];
+    poly z_tilde[KVEC];
+    poly z[KVEC];
+    poly *const z1 = z;
+    poly *const z2 = z + Z1LEN;
+    uint8_t irs_coin[IRS_COIN_BYTES];
+    /* Per-attempt working state.  It lives at function scope so that the
+     * values of a rejected attempt (challenge, response, hint, commitment
+     * pieces) are wiped on every exit path and never stay on the stack. */
+    poly comY_h[EM];
+    poly comY_0;
+    uint8_t seedC[CHALLENGESEEDBYTES];
+    poly c;
+    poly hint[EM];
+    uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
+#if !defined(SHUTTLE_SIGN_SIMD) || defined(SHUTTLE_PROBE)
+    poly z2p[EM];
+#endif
+#ifndef SHUTTLE_SIGN_SIMD
+    poly wh_chk[EM];
+    poly comY0p_sig;
+    poly comY_tilde_sig[EM];
+#endif
+
+    uint32_t kappa;
+    int iter, j, exhausted;
+    int ret = -5;
+
+    if (sig == NULL || siglen == NULL || sk == NULL || rnd == NULL ||
+        (mlen != 0 && m == NULL))
+        return -2;
+
+    /* Pre-loop step 1-2: skDecode directly into sk_full = [1, s, e']^T. */
+    PROF_CTX(PC_SETUP);
+    {
+        PROF_START(t_su);
+        poly_set_one(&sk_full[0]);
+        if (unpack_sk(seedA, b, masterK, tr, &sk_full[1],
+                      &sk_full[1 + ELL], sk) != 0) {
+            /* The decoded fields hold key material even when a range
+             * check failed: wipe them like every other exit. */
+            ret = -2;
+            goto cleanup;
+        }
+        PROF_STOP(PT_SETUP, t_su);
+    }
+
+    /* Pre-loop step 3-4: (a_gen, A-hat_gen) = ExpandA(seedA), cached bhat.
+     */
+    PROF_CTX(PC_A);
+    {
+        PROF_START(t_ea);
+        expand_a(agen, hAgen, seedA);
+        build_cached_bhat(bhat, b, agen);
+        PROF_STOP(PT_EXPAND_A, t_ea);
+    }
+    PROF_CTX(PC_SETUP);
+
+    /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06), streamed directly
+     * without copying M onto the stack. */
+    {
+        uint8_t ds = DS_HASH_MSG;
+        const uint8_t *parts[3];
+        size_t lens[3];
+        xof_ctx hctx;
+        parts[0] = &ds;
+        lens[0] = 1;
+        parts[1] = tr;
+        lens[1] = CHALLENGESEEDBYTES;
+        parts[2] = m;
+        lens[2] = mlen;
+        xof256_init_parts(&hctx, parts, lens, 3);
+        xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
+    }
+
+    /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant). */
+    {
+        PROF_START(t_st);
+        stretch_s(sk_tilde, sk_full);
+        PROF_STOP(PT_SETUP, t_st);
+    }
+    PROF_CTX(PC_OTHER);
+
+    kappa = 0; /* Step 6 */
+    for (iter = 0; iter < SIGN_MAX_ITER; ++iter) {
+        /* Step a: seed_y = ExpandSigningSeeds(K||rnd||mu||I2B(kappa,4))
+         * (0x01).  Uses the CURRENT kappa. */
+        PROF_CTX(PC_GAUSS);
+        {
+            PROF_START(t_sy);
+            expand_signing_seeds(seedY, masterK, rnd, mu, kappa);
+
+            /* Step b: kappa++ AFTER use.  Both restart causes below
+             * re-enter with kappa already advanced; there is NO reset. */
+            kappa += 1;
+
+            /* Step c: y = SampleY(seed_y) (0x08).  A lane whose pool ran
+             * out restarts the attempt (kappa already advanced); the flag
+             * depends only on this attempt's discarded randomness. */
+            exhausted = sample_y(y, seedY);
+
+            /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
+            compress_y(yp, y);
+            PROF_STOP(PT_SAMPLE_Y, t_sy);
+        }
+#ifdef SHUTTLE_PROBE
+        shuttle_probe.attempts++;
+        shuttle_probe.y_exhausted += (uint64_t)(exhausted != 0);
+#endif
+        if (exhausted)
+            continue;
+
+        /* Steps e-g: commitment via the FULL matrix.  mat_mul_2q does
+         *   bar_w = iNTT(A-hat o NTT(y')) mod q, then
+         *   w = LiftToModTwoQ(bar_w, LSB(y'_0)*j), in [0,2q). */
+        PROF_CTX(PC_OTHER);
+        {
+            PROF_START(t_cm);
+            mat_mul_2q(comY, yp, bhat, hAgen);
+            PROF_STOP(PT_COMMIT, t_cm);
+        }
+
+        /* w_0 = LSB(w) (only slot 0 can be nonzero); w_h =
+         * round(w/alpha_h) mod H_h. */
+        {
+            PROF_START(t_hb);
+#ifdef SHUTTLE_SIGN_SIMD
+            for (j = 0; j < EM; ++j)
+                simd_commit_split_poly((j == 0) ? comY_0.coeffs : NULL,
+                                       comY_h[j].coeffs, comY[j].coeffs,
+                                       N);
+#else
+            unsigned k;
+            for (k = 0; k < N; ++k)
+                comY_0.coeffs[k] = lsb_coeff(comY[0].coeffs[k]);
+            for (j = 0; j < EM; ++j)
+                for (k = 0; k < N; ++k)
+                    comY_h[j].coeffs[k] =
+                        highbits_reduced(comY[j].coeffs[k]);
+#endif
+            PROF_STOP(PT_HIGHBITS, t_hb);
+        }
+
+        /* Steps h-i: seed_c = HashCh(EncodeCom(w_h, w_0) || mu) (0x04);
+         * c = SampleC(seed_c) (0x07, weight tau, all +1). */
+        PROF_CTX(PC_CHALLENGE);
+        {
+            PROF_START(t_ch);
+            encode_com_vec(encbuf + 1, comY_h, &comY_0);
+            memcpy(encbuf + 1 + ENCODECOM_VEC_BYTES, mu,
+                   CHALLENGESEEDBYTES);
+            hash_ch(seedC, encbuf);
+            sample_c(&c, seedC);
+            PROF_STOP(PT_CHALLENGE, t_ch);
+        }
+
+        /* Steps j-l: IRS coins from seed_y (tag 0x09); RejectSample
+         * [IRS]; z = CompressY(z_tilde). */
+        PROF_CTX(PC_IRS);
+        {
+            PROF_START(t_irs);
+            irs_coins(irs_coin, seedY);
+
+            /* NOTE: passes y (uncompressed), NOT y'. */
+            reject_sample(irs_coin, z_tilde, y, &c, sk_tilde);
+            compress_y(z, z_tilde);
+            PROF_STOP(PT_IRS, t_irs);
+        }
+        PROF_CTX(PC_OTHER);
+
+        /* Steps m-p: z = (z1, z2) via in-place pointers; fused MakeHint,
+         * UseHint z2' reconstruction, and B_v squared-norm gate. */
+#ifdef SHUTTLE_SIGN_SIMD
+        {
+            int ok;
+            int64_t nsq;
+            PROF_START(t_mh);
+            nsq = 0;
+            for (j = 0; j < EM; ++j)
+                nsq += simd_sign_hint_z2p_poly(
+                    hint[j].coeffs,
+#    ifdef SHUTTLE_PROBE
+                    z2p[j].coeffs,
+#    else
+                    NULL,
+#    endif
+                    comY[j].coeffs, comY_h[j].coeffs, z2[j].coeffs,
+                    z1[0].coeffs, c.coeffs, N, j == 0);
+            PROF_STOP(PT_MAKEHINT, t_mh);
+            PROF_START(t_nc);
+            nsq += poly_array_sqnorm(z1, (unsigned)Z1LEN);
+            ok = (nsq <= BV_SQ);
+            PROF_STOP(PT_NORMCHECK, t_nc);
+#    ifdef SHUTTLE_PROBE
+            {
+                double d = (double)nsq;
+                shuttle_probe.gated++;
+                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.nsq_sum += d;
+                shuttle_probe.nsq_sumsq += d * d;
+                if (nsq > shuttle_probe.nsq_max)
+                    shuttle_probe.nsq_max = nsq;
+            }
+#    endif
+            if (!ok)
+                continue; /* kappa already advanced */
+        }
+#else
+        /* Step n: h = MakeHint(z2, w). */
+        {
+            PROF_START(t_mh);
+            make_hint(hint, comY, z2);
+            PROF_STOP(PT_MAKEHINT, t_mh);
+        }
+
+        /* Step o-p: z2' via verifier reconstruction and B_v gate. */
+        {
+            int ok;
+            unsigned kk;
+            PROF_START(t_nc);
+            recon_comY0p(&comY0p_sig, &z1[0], &c);
+            for (j = 0; j < EM; ++j)
+                for (kk = 0; kk < N; ++kk)
+                    comY_tilde_sig[j].coeffs[kk] = reduce_mod_2q(
+                        comY[j].coeffs[kk] - 2 * z2[j].coeffs[kk]);
+            use_hint(wh_chk, z2p, hint, comY_tilde_sig, &comY0p_sig);
+
+            /* Step p: B_v gate on (z1, z2') -- NOT z2. */
+            ok = response_norm_ok(z1, z2p);
+            PROF_STOP(PT_NORMCHECK, t_nc);
+#    ifdef SHUTTLE_PROBE
+            {
+                int64_t nsq = poly_array_sqnorm(z1, (unsigned)Z1LEN) +
+                              poly_array_sqnorm(z2p, (unsigned)EM);
+                double d = (double)nsq;
+                shuttle_probe.gated++;
+                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.nsq_sum += d;
+                shuttle_probe.nsq_sumsq += d * d;
+                if (nsq > shuttle_probe.nsq_max)
+                    shuttle_probe.nsq_max = nsq;
+            }
+#    endif
+            if (!ok)
+                continue; /* kappa already advanced */
+        }
+#endif
+
+        /* Step q: sigEncode.  RAW path never fails; rANS may return
+         * bottom (out of support) -> restart with kappa advanced.  The
+         * rANS arithmetic + byte layout are timed together as PT_RANS
+         * (the variable-cost block; PT_PACK is reserved for a future
+         * split of the non-rANS layout work). */
+#if defined(SIG_RAW)
+        {
+            PROF_START(t_pk);
+            pack_sig_raw(sig, seedC, z1, hint);
+            PROF_STOP(PT_RANS, t_pk);
+        }
+        *siglen = SIG_RAW_PACKED_BYTES;
+#    ifdef SHUTTLE_BENCH
+        shuttle_last_sign_attempts = (uint32_t)iter + 1;
+#    endif
+        ret = 0;
+        break;
+#else
+        {
+            int rc;
+            PROF_START(t_pk);
+            rc = pack_sig(sig, seedC, z1, hint);
+            PROF_STOP(PT_RANS, t_pk);
+#    ifdef SHUTTLE_PROBE
+            shuttle_probe.encoded++;
+            shuttle_probe.rans_fail += (uint64_t)(rc != 0);
+#    endif
+            if (rc == 0) {
+                *siglen = SIG_PACKED_BYTES;
+#    ifdef SHUTTLE_BENCH
+                shuttle_last_sign_attempts = (uint32_t)iter + 1;
+#    endif
+                ret = 0;
+                break;
+            }
+        }
+        continue;
+#endif
+    }
+
+cleanup:
+    shuttle_zeroize(masterK, sizeof masterK);
+    shuttle_zeroize(sk_full, sizeof sk_full);
+    shuttle_zeroize(sk_tilde, sizeof sk_tilde);
+    shuttle_zeroize(seedY, sizeof seedY);
+    shuttle_zeroize(y, sizeof y);
+    shuttle_zeroize(yp, sizeof yp);
+    shuttle_zeroize(comY, sizeof comY);
+    shuttle_zeroize(z_tilde, sizeof z_tilde);
+    shuttle_zeroize(z, sizeof z);
+    shuttle_zeroize(irs_coin, sizeof irs_coin);
+    shuttle_zeroize(comY_h, sizeof comY_h);
+    shuttle_zeroize(&comY_0, sizeof comY_0);
+    shuttle_zeroize(seedC, sizeof seedC);
+    shuttle_zeroize(&c, sizeof c);
+    shuttle_zeroize(hint, sizeof hint);
+    shuttle_zeroize(encbuf, sizeof encbuf);
+#if !defined(SHUTTLE_SIGN_SIMD) || defined(SHUTTLE_PROBE)
+    shuttle_zeroize(z2p, sizeof z2p);
+#endif
+#ifndef SHUTTLE_SIGN_SIMD
+    shuttle_zeroize(wh_chk, sizeof wh_chk);
+    shuttle_zeroize(&comY0p_sig, sizeof comY0p_sig);
+    shuttle_zeroize(comY_tilde_sig, sizeof comY_tilde_sig);
+#endif
+    return ret;
+}
+
+int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
+                          size_t mlen, const uint8_t *sk)
+{
+    /* In-tree NIST entry: deterministic signing (rnd = 0), KAT convention.
+     * The NGCC adapter draws rnd from drng_algorithm (hedged) and calls
+     * crypto_sign_signature_rnd directly. */
+    uint8_t rnd[RNDBYTES];
+    int rc;
+    memset(rnd, 0, sizeof rnd);
+    rc = sign_internal(sig, siglen, m, mlen, sk, rnd);
+    shuttle_zeroize(rnd, sizeof rnd);
+    return rc;
+}
+
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk,
+                              const uint8_t rnd[RNDBYTES])
+{
+    return sign_internal(sig, siglen, m, mlen, sk, rnd);
+}
+
+/* ===================================================================== *
+ *  Verify  (crypto_sign_verify) -- alg:verify-internal                  *
+ * ===================================================================== *
+ * Return contract: 0 valid, -1 invalid, -2..-99 other error.
+ */
+int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
+                       size_t mlen, const uint8_t *pk)
+{
+    uint8_t seedA[SEEDBYTES];
+    poly b[EM];
+    uint8_t tr[CHALLENGESEEDBYTES];
+    uint8_t mu[CHALLENGESEEDBYTES];
+    uint8_t seedC[CHALLENGESEEDBYTES];
+    uint8_t seedCp[CHALLENGESEEDBYTES];
+    poly z1[Z1LEN];
+    poly hint[EM];
+    poly c;
+    poly16 agen[EM];
+    poly16 hAgen[EM * ELL];
+    poly16 bhat[EM];
+    poly comY0p;
+    poly comY_tilde[EM];
+    poly comY_h[EM];
+    poly z2p[EM];
+
+#if defined(SIG_RAW)
+    const size_t expected_siglen = SIG_RAW_PACKED_BYTES;
+#else
+    const size_t expected_siglen = SIG_PACKED_BYTES;
+#endif
+    if (sig == NULL || pk == NULL || (mlen != 0 && m == NULL))
+        return -2;
+    if (siglen != expected_siglen)
+        return -2; /* length mismatch: usage error, not invalid-sig */
+
+    /* Step 1: (seedA, b) = pkDecode(pk); Step 3: sigDecode(sig).
+     * Any decode rejection (malformed pk or non-canonical sig) returns -1
+     * (reject).  Both decode stages are timed together under PT_VF_UNPACK.
+     */
+    PROF_CTX(PC_OTHER);
+    {
+        int rc;
+        PROF_START(t_up);
+        rc = unpack_pk(seedA, b, pk);
+        if (rc == 0) {
+#if defined(SIG_RAW)
+            rc = (unpack_sig_raw(seedC, z1, hint, sig) != 0) ? -1 : 0;
+#else
+            rc = (unpack_sig(seedC, z1, hint, sig) != 0) ? -1 : 0;
+#endif
+            PROF_STOP(PT_VF_UNPACK, t_up);
+            if (rc != 0)
+                return -1; /* sigDecode rejection */
+        } else {
+            PROF_STOP(PT_VF_UNPACK, t_up);
+            return -1; /* pkDecode rejection */
+        }
+    }
+
+    /* Step 2: tr = HashPK(pk) (0x05); mu = HashMsg(tr || M) (0x06). */
+    PROF_CTX(PC_SETUP);
+    {
+        PROF_START(t_su);
+        hash_pk(tr, pk);
+        {
+            uint8_t ds = DS_HASH_MSG;
+            const uint8_t *parts[3];
+            size_t lens[3];
+            xof_ctx hctx2;
+            parts[0] = &ds;
+            lens[0] = 1;
+            parts[1] = tr;
+            lens[1] = CHALLENGESEEDBYTES;
+            parts[2] = m;
+            lens[2] = mlen;
+            xof256_init_parts(&hctx2, parts, lens, 3);
+            xof256_squeeze(&hctx2, mu, CHALLENGESEEDBYTES);
+        }
+        PROF_STOP(PT_VF_SETUP, t_su);
+    }
+
+    /* Step 4: c = SampleC(seed_c) (0x07). */
+    PROF_CTX(PC_CHALLENGE);
+    {
+        PROF_START(t_sc);
+        sample_c(&c, seedC);
+        PROF_STOP(PT_VF_CHALLENGE, t_sc);
+    }
+
+    /* Steps 5,7: ExpandA + cached bhat build (NO 2*I_m). */
+    PROF_CTX(PC_A);
+    {
+        PROF_START(t_va);
+        expand_a(agen, hAgen, seedA);
+        build_cached_bhat(bhat, b, agen);
+        PROF_STOP(PT_VF_A, t_va);
+    }
+    PROF_CTX(PC_OTHER);
+
+    /* Step 6: w_0' = LSB(z0 - c) * j (only poly 0 carries the bit). */
+    recon_comY0p(&comY0p, &z1[0], &c);
+
+    /* Step 8a: commitment reconstruction (1+ELL columns). */
+    {
+        PROF_START(t_mm);
+        mat_mul_z1_2q(comY_tilde, z1, &c, bhat, hAgen);
+        PROF_STOP(PT_VF_MATMUL, t_mm);
+    }
+
+    /* Step 8b: (w_h, z2') = UseHint(...). */
+    {
+        PROF_START(t_uh);
+        use_hint(comY_h, z2p, hint, comY_tilde, &comY0p);
+        PROF_STOP(PT_VF_HINT, t_uh);
+    }
+
+    /* Step 9: seed_c' = HashCh(EncodeCom(w_h, w_0') || mu) (0x04). */
+    PROF_CTX(PC_CHALLENGE);
+    {
+        uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
+        PROF_START(t_cp);
+        encode_com_vec(encbuf + 1, comY_h, &comY0p);
+        memcpy(encbuf + 1 + ENCODECOM_VEC_BYTES, mu, CHALLENGESEEDBYTES);
+        hash_ch(seedCp, encbuf);
+        PROF_STOP(PT_VF_CHALLENGE, t_cp);
+    }
+    PROF_CTX(PC_OTHER);
+
+    /* Step 10: accept iff seed_c' == seed_c (constant-time) AND
+     * ||(z1,z2')||^2 <= BV_SQ. */
+    {
+        int ok;
+        PROF_START(t_vn);
+        ok = ct_bytes_equal(seedCp, seedC, CHALLENGESEEDBYTES) &&
+             response_norm_ok(z1, z2p);
+        PROF_STOP(PT_VF_NORM, t_vn);
+        if (!ok)
+            return -1;
+    }
+    return 0;
+}

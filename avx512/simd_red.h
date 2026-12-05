@@ -200,4 +200,115 @@ static inline void simd_widen_u16_to_i32(int32_t *t, const uint16_t *a,
     }
 }
 
+/* simd_sub_modq_u16: dst[k] = (b[k] - agen[k]) mod q in [0, q) as uint16,
+ * for b[k] - agen[k] in (-q, 3q). */
+static inline void simd_sub_modq_u16(uint16_t *dst, const int32_t *b,
+                                     const uint16_t *agen, unsigned n)
+{
+    const __m512i vq = _mm512_set1_epi32((int)Q);
+    const __m512i vz = _mm512_setzero_si512();
+    unsigned k;
+    for (k = 0; k < n; k += 16) {
+        __m512i vb = _mm512_loadu_si512((const void *)&b[k]);
+        __m512i va = _mm512_cvtepu16_epi32(
+            _mm256_loadu_si256((const __m256i *)&agen[k]));
+        __m512i d = _mm512_sub_epi32(vb, va);
+        __mmask16 lt = _mm512_cmplt_epi32_mask(d, vz);
+        __m512i r = _mm512_mask_add_epi32(d, lt, d, vq);
+        __mmask16 ge1 = _mm512_cmpge_epi32_mask(r, vq);
+        r = _mm512_mask_sub_epi32(r, ge1, r, vq);
+        __mmask16 ge2 = _mm512_cmpge_epi32_mask(r, vq);
+        r = _mm512_mask_sub_epi32(r, ge2, r, vq);
+        _mm256_storeu_si256((__m256i *)&dst[k], _mm512_cvtepi32_epi16(r));
+    }
+}
+
+/* simd_commit_split_poly: split comY in [0, 2q) into highbits (comY_h) and
+ * optional low bit (comY_0 != NULL, only slot 0 can be nonzero). */
+static inline void simd_commit_split_poly(int32_t *comY_0, int32_t *comY_h,
+                                          const int32_t *comY, unsigned n)
+{
+    const __m512i vone = _mm512_set1_epi32(1);
+    unsigned k;
+    if (comY_0 != NULL) {
+        for (k = 0; k < n; k += 16) {
+            __m512i w = _mm512_loadu_si512((const void *)&comY[k]);
+            _mm512_storeu_si512((void *)&comY_0[k],
+                                _mm512_and_si512(w, vone));
+            _mm512_storeu_si512((void *)&comY_h[k],
+                                simd_highbits_reduced(w));
+        }
+    } else {
+        for (k = 0; k < n; k += 16) {
+            __m512i w = _mm512_loadu_si512((const void *)&comY[k]);
+            _mm512_storeu_si512((void *)&comY_h[k],
+                                simd_highbits_reduced(w));
+        }
+    }
+}
+
+/* Fused signer MakeHint + UseHint + z2p squared-norm accumulation for one
+ * commitment polynomial slot (p0 != 0 for slot 0 where c0 = LSB(z0 - c)).
+ * Reuses comY_h = highbits_reduced(comY): for all 0 <= a, b < H_h,
+ * addmod_Hh(centermod_Hh(a - b) + b) == a identically, so UseHint recovers
+ * comY_h exactly and z2p = bmodpm_q(((comY_h << LOG2_ALPHA_H) + c0 - wt)
+ * >> 1) is bit-exact to running make_hint + reduce_mod_2q + use_hint. */
+static inline int64_t simd_sign_hint_z2p_poly(
+    int32_t *hint, int32_t *z2p, const int32_t *comY,
+    const int32_t *comY_h, const int32_t *z2, const int32_t *z0,
+    const int32_t *c, unsigned n, int p0)
+{
+    const __m512i vone = _mm512_set1_epi32(1);
+    const __m512i vmask32 = _mm512_set1_epi64(0xFFFFFFFFLL);
+    __m512i acc = _mm512_setzero_si512();
+    unsigned k;
+    for (k = 0; k < n; k += 32) {
+        __m512i w0 = _mm512_loadu_si512((const void *)&comY[k]);
+        __m512i w1 = _mm512_loadu_si512((const void *)&comY[k + 16]);
+        __m512i z2_0 = _mm512_loadu_si512((const void *)&z2[k]);
+        __m512i z2_1 = _mm512_loadu_si512((const void *)&z2[k + 16]);
+        __m512i wt0 = simd_reduce_mod_2q(
+            _mm512_sub_epi32(w0, _mm512_slli_epi32(z2_0, 1)));
+        __m512i wt1 = simd_reduce_mod_2q(
+            _mm512_sub_epi32(w1, _mm512_slli_epi32(z2_1, 1)));
+        __m512i hbw0 = _mm512_loadu_si512((const void *)&comY_h[k]);
+        __m512i hbw1 = _mm512_loadu_si512((const void *)&comY_h[k + 16]);
+        __m512i hbwt0 = simd_highbits_reduced(wt0);
+        __m512i hbwt1 = simd_highbits_reduced(wt1);
+        _mm512_storeu_si512(
+            (void *)&hint[k],
+            simd_centermod_Hh(_mm512_sub_epi32(hbw0, hbwt0)));
+        _mm512_storeu_si512(
+            (void *)&hint[k + 16],
+            simd_centermod_Hh(_mm512_sub_epi32(hbw1, hbwt1)));
+
+        __m512i app0 = _mm512_slli_epi32(hbw0, LOG2_ALPHA_H);
+        __m512i app1 = _mm512_slli_epi32(hbw1, LOG2_ALPHA_H);
+        if (p0) {
+            __m512i d0 =
+                _mm512_sub_epi32(_mm512_loadu_si512((const void *)&z0[k]),
+                                 _mm512_loadu_si512((const void *)&c[k]));
+            __m512i d1 = _mm512_sub_epi32(
+                _mm512_loadu_si512((const void *)&z0[k + 16]),
+                _mm512_loadu_si512((const void *)&c[k + 16]));
+            app0 = _mm512_add_epi32(app0, _mm512_and_si512(d0, vone));
+            app1 = _mm512_add_epi32(app1, _mm512_and_si512(d1, vone));
+        }
+        __m512i r0 = simd_bmodpm_q(
+            _mm512_srai_epi32(_mm512_sub_epi32(app0, wt0), 1));
+        __m512i r1 = simd_bmodpm_q(
+            _mm512_srai_epi32(_mm512_sub_epi32(app1, wt1), 1));
+        if (z2p != NULL) {
+            _mm512_storeu_si512((void *)&z2p[k], r0);
+            _mm512_storeu_si512((void *)&z2p[k + 16], r1);
+        }
+        __m512i r16 = _mm512_packs_epi32(r0, r1);
+        __m512i sq = _mm512_madd_epi16(r16, r16);
+        __m512i lo = _mm512_and_si512(sq, vmask32);
+        __m512i hi = _mm512_srli_epi64(sq, 32);
+        acc = _mm512_add_epi64(acc, _mm512_add_epi64(lo, hi));
+    }
+    return _mm512_reduce_add_epi64(acc);
+}
+
 #endif /* SHUTTLE_SIMD_RED_H */

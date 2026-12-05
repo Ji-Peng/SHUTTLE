@@ -228,4 +228,126 @@ static inline int64_t simd_hsum_epi64(__m256i v)
     return a + b;
 }
 
+/* simd_sub_modq_u16: dst[k] = (b[k] - agen[k]) mod q in [0, q) as uint16,
+ * for b[k] - agen[k] in (-q, 3q). */
+static inline void simd_sub_modq_u16(uint16_t *dst, const int32_t *b,
+                                     const uint16_t *agen, unsigned n)
+{
+    const __m256i vq = _mm256_set1_epi32((int)Q);
+    const __m256i vqm1 = _mm256_set1_epi32((int)Q - 1);
+    unsigned k;
+    for (k = 0; k < n; k += 16) {
+        __m256i vb0 = _mm256_loadu_si256((const __m256i *)&b[k]);
+        __m256i va0 = _mm256_cvtepu16_epi32(
+            _mm_loadu_si128((const __m128i *)&agen[k]));
+        __m256i d0 = _mm256_sub_epi32(vb0, va0);
+        __m256i r0 = _mm256_add_epi32(
+            d0, _mm256_and_si256(_mm256_srai_epi32(d0, 31), vq));
+        r0 = _mm256_sub_epi32(
+            r0, _mm256_and_si256(_mm256_cmpgt_epi32(r0, vqm1), vq));
+        r0 = _mm256_sub_epi32(
+            r0, _mm256_and_si256(_mm256_cmpgt_epi32(r0, vqm1), vq));
+
+        __m256i vb1 = _mm256_loadu_si256((const __m256i *)&b[k + 8]);
+        __m256i va1 = _mm256_cvtepu16_epi32(
+            _mm_loadu_si128((const __m128i *)&agen[k + 8]));
+        __m256i d1 = _mm256_sub_epi32(vb1, va1);
+        __m256i r1 = _mm256_add_epi32(
+            d1, _mm256_and_si256(_mm256_srai_epi32(d1, 31), vq));
+        r1 = _mm256_sub_epi32(
+            r1, _mm256_and_si256(_mm256_cmpgt_epi32(r1, vqm1), vq));
+        r1 = _mm256_sub_epi32(
+            r1, _mm256_and_si256(_mm256_cmpgt_epi32(r1, vqm1), vq));
+
+        __m256i pk = _mm256_packus_epi32(r0, r1);
+        pk = _mm256_permute4x64_epi64(pk, 0xD8);
+        _mm256_storeu_si256((__m256i *)&dst[k], pk);
+    }
+}
+
+/* simd_commit_split_poly: split comY in [0, 2q) into highbits (comY_h) and
+ * optional low bit (comY_0 != NULL, only slot 0 can be nonzero). */
+static inline void simd_commit_split_poly(int32_t *comY_0, int32_t *comY_h,
+                                          const int32_t *comY, unsigned n)
+{
+    const __m256i vone = _mm256_set1_epi32(1);
+    unsigned k;
+    if (comY_0 != NULL) {
+        for (k = 0; k < n; k += 8) {
+            __m256i w = _mm256_loadu_si256((const __m256i *)&comY[k]);
+            _mm256_storeu_si256((__m256i *)&comY_0[k],
+                                _mm256_and_si256(w, vone));
+            _mm256_storeu_si256((__m256i *)&comY_h[k],
+                                simd_highbits_reduced(w));
+        }
+    } else {
+        for (k = 0; k < n; k += 8) {
+            __m256i w = _mm256_loadu_si256((const __m256i *)&comY[k]);
+            _mm256_storeu_si256((__m256i *)&comY_h[k],
+                                simd_highbits_reduced(w));
+        }
+    }
+}
+
+/* Fused signer MakeHint + UseHint + z2p squared-norm accumulation for one
+ * commitment polynomial slot (p0 != 0 for slot 0 where c0 = LSB(z0 - c)).
+ */
+static inline int64_t simd_sign_hint_z2p_poly(
+    int32_t *hint, int32_t *z2p, const int32_t *comY,
+    const int32_t *comY_h, const int32_t *z2, const int32_t *z0,
+    const int32_t *c, unsigned n, int p0)
+{
+    const __m256i vone = _mm256_set1_epi32(1);
+    const __m256i vmask32 = _mm256_set1_epi64x(0xFFFFFFFFLL);
+    __m256i acc = _mm256_setzero_si256();
+    unsigned k;
+    for (k = 0; k < n; k += 16) {
+        __m256i w0 = _mm256_loadu_si256((const __m256i *)&comY[k]);
+        __m256i w1 = _mm256_loadu_si256((const __m256i *)&comY[k + 8]);
+        __m256i z2_0 = _mm256_loadu_si256((const __m256i *)&z2[k]);
+        __m256i z2_1 = _mm256_loadu_si256((const __m256i *)&z2[k + 8]);
+        __m256i wt0 = simd_reduce_mod_2q(
+            _mm256_sub_epi32(w0, _mm256_slli_epi32(z2_0, 1)));
+        __m256i wt1 = simd_reduce_mod_2q(
+            _mm256_sub_epi32(w1, _mm256_slli_epi32(z2_1, 1)));
+        __m256i hbw0 = _mm256_loadu_si256((const __m256i *)&comY_h[k]);
+        __m256i hbw1 = _mm256_loadu_si256((const __m256i *)&comY_h[k + 8]);
+        __m256i hbwt0 = simd_highbits_reduced(wt0);
+        __m256i hbwt1 = simd_highbits_reduced(wt1);
+        _mm256_storeu_si256(
+            (__m256i *)&hint[k],
+            simd_centermod_Hh(_mm256_sub_epi32(hbw0, hbwt0)));
+        _mm256_storeu_si256(
+            (__m256i *)&hint[k + 8],
+            simd_centermod_Hh(_mm256_sub_epi32(hbw1, hbwt1)));
+
+        __m256i app0 = _mm256_slli_epi32(hbw0, LOG2_ALPHA_H);
+        __m256i app1 = _mm256_slli_epi32(hbw1, LOG2_ALPHA_H);
+        if (p0) {
+            __m256i d0 = _mm256_sub_epi32(
+                _mm256_loadu_si256((const __m256i *)&z0[k]),
+                _mm256_loadu_si256((const __m256i *)&c[k]));
+            __m256i d1 = _mm256_sub_epi32(
+                _mm256_loadu_si256((const __m256i *)&z0[k + 8]),
+                _mm256_loadu_si256((const __m256i *)&c[k + 8]));
+            app0 = _mm256_add_epi32(app0, _mm256_and_si256(d0, vone));
+            app1 = _mm256_add_epi32(app1, _mm256_and_si256(d1, vone));
+        }
+        __m256i r0 = simd_bmodpm_q(
+            _mm256_srai_epi32(_mm256_sub_epi32(app0, wt0), 1));
+        __m256i r1 = simd_bmodpm_q(
+            _mm256_srai_epi32(_mm256_sub_epi32(app1, wt1), 1));
+        if (z2p != NULL) {
+            _mm256_storeu_si256((__m256i *)&z2p[k], r0);
+            _mm256_storeu_si256((__m256i *)&z2p[k + 8], r1);
+        }
+        __m256i r16 = _mm256_packs_epi32(r0, r1);
+        __m256i sq = _mm256_madd_epi16(r16, r16);
+        __m256i lo = _mm256_and_si256(sq, vmask32);
+        __m256i hi = _mm256_srli_epi64(sq, 32);
+        acc = _mm256_add_epi64(acc, _mm256_add_epi64(lo, hi));
+    }
+    return simd_hsum_epi64(acc);
+}
+
 #endif /* SHUTTLE_SIMD_RED_H */
