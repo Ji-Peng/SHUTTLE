@@ -38,6 +38,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ct.h"
 #include "params.h"
 #include "poly.h"
 #include "sampler_u.h"
@@ -557,10 +558,190 @@ static __int128 sampler_u_to_u_q44(sampler_u_res ell)
     return (__int128)u_frac - u_a;
 }
 
+/*
+ * Convert u (Q44, __int128) to u_ceil = ceil(u / 2^44) in int64_t.
+ * For any integer boundary B, (B * 2^44 < u) <=> (B < u_ceil) and
+ * (u <= B * 2^44) <=> (u_ceil <= B), so the 15-pair boundary test runs
+ * directly in int64_t without __int128 scaling or comparisons.
+ * Uses an unsigned biased shift so negative values never trigger
+ * signed-shift UB.
+ */
+static inline int64_t u_q44_to_ceil(__int128 u)
+{
+    unsigned __int128 biased =
+        (unsigned __int128)(u + (((__int128)1 << R2LN2_QSHIFT) - 1) +
+                            ((__int128)1 << (R2LN2_QSHIFT + 60)));
+    return (int64_t)((biased >> R2LN2_QSHIFT) -
+                     ((unsigned __int128)1 << 60));
+}
+
 /* ===================================================================== *
  *  One R transition (Algorithm alg:Ryv)                                 *
  * ===================================================================== */
 
+#if defined(SHUTTLE_IRS_SIMD)
+/*
+ * Precomputed -m^2 * V vectors for the 15 boundary pairs (m = 0..29).
+ * V = ||sk_tilde||^2 is invariant across all TAU transitions, so these
+ * vectors are built once per reject_sample call.
+ */
+#    if defined(__AVX512F__)
+typedef struct {
+    __m512i vsq_hi0, vsq_hi1;
+    __m512i vsq_lo0, vsq_lo1;
+} irs_bdry_ctx;
+
+static inline void irs_bdry_init(irs_bdry_ctx *ctx, int64_t V)
+{
+    const int64_t nv = -V;
+    const __m512i vnv = _mm512_set1_epi64(nv);
+    const __m512i sq_hi0 =
+        _mm512_set_epi64(196, 144, 100, 64, 36, 16, 4, 0);
+    const __m512i sq_hi1 =
+        _mm512_set_epi64(0, 784, 676, 576, 484, 400, 324, 256);
+    const __m512i sq_lo0 =
+        _mm512_set_epi64(225, 169, 121, 81, 49, 25, 9, 1);
+    const __m512i sq_lo1 =
+        _mm512_set_epi64(0, 841, 729, 625, 529, 441, 361, 289);
+    ctx->vsq_hi0 = _mm512_mullo_epi64(vnv, sq_hi0);
+    ctx->vsq_hi1 = _mm512_mullo_epi64(vnv, sq_hi1);
+    ctx->vsq_lo0 = _mm512_mullo_epi64(vnv, sq_lo0);
+    ctx->vsq_lo1 = _mm512_mullo_epi64(vnv, sq_lo1);
+}
+
+static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
+                                      int64_t u_ceil)
+{
+    int64_t flagmask, t2, t4, t8, t12, t16, t32;
+    __m256i q0, q1;
+    __m512i h0_t, h1_t, vt2, vu, hi0, lo0, hi1, lo1;
+    __mmask8 m0, m1;
+    uint32_t any, hit;
+    int64_t flag64;
+
+    flagmask = (t - 1) >> 63;
+    t = (t ^ flagmask) - flagmask;
+
+    t2 = -(t + t);
+    t4 = t2 + t2;
+    t8 = t4 + t4;
+    t12 = t8 + t4;
+    t16 = t8 + t8;
+    t32 = t16 + t16;
+
+    q0 = _mm256_set_epi64x(t12, t8, t4, 0);
+    q1 = _mm256_add_epi64(q0, _mm256_set1_epi64x(t16));
+    h0_t = _mm512_inserti64x4(_mm512_castsi256_si512(q0), q1, 1);
+    h1_t = _mm512_add_epi64(h0_t, _mm512_set1_epi64(t32));
+    vt2 = _mm512_set1_epi64(t2);
+    vu = _mm512_set1_epi64(u_ceil);
+
+    hi0 = _mm512_add_epi64(h0_t, ctx->vsq_hi0);
+    lo0 = _mm512_add_epi64(_mm512_add_epi64(h0_t, vt2), ctx->vsq_lo0);
+    hi1 = _mm512_add_epi64(h1_t, ctx->vsq_hi1);
+    lo1 = _mm512_add_epi64(_mm512_add_epi64(h1_t, vt2), ctx->vsq_lo1);
+
+    m0 = _mm512_cmplt_epi64_mask(lo0, vu) &
+         _mm512_cmple_epi64_mask(vu, hi0);
+    m1 = _mm512_cmplt_epi64_mask(lo1, vu) &
+         _mm512_cmple_epi64_mask(vu, hi1) & (__mmask8)0x7Fu;
+    any = (uint32_t)(m0 | m1);
+    /* ct: no branch */
+    hit = ct_barrier_u32((any | (0u - any)) >> 31);
+    flag64 = (int64_t)(hit + hit) - 1;
+    return (int32_t)(flag64 * (1 + 2 * flagmask));
+}
+#    else
+typedef struct {
+    __m256i vsq_hi[4];
+    __m256i vsq_lo[4];
+} irs_bdry_ctx;
+
+static inline void irs_bdry_init(irs_bdry_ctx *ctx, int64_t V)
+{
+    const int64_t nv = -V;
+    ctx->vsq_hi[0] = _mm256_set_epi64x(36 * nv, 16 * nv, 4 * nv, 0);
+    ctx->vsq_hi[1] =
+        _mm256_set_epi64x(196 * nv, 144 * nv, 100 * nv, 64 * nv);
+    ctx->vsq_hi[2] =
+        _mm256_set_epi64x(484 * nv, 400 * nv, 324 * nv, 256 * nv);
+    ctx->vsq_hi[3] = _mm256_set_epi64x(0, 784 * nv, 676 * nv, 576 * nv);
+
+    ctx->vsq_lo[0] = _mm256_set_epi64x(49 * nv, 25 * nv, 9 * nv, nv);
+    ctx->vsq_lo[1] =
+        _mm256_set_epi64x(225 * nv, 169 * nv, 121 * nv, 81 * nv);
+    ctx->vsq_lo[2] =
+        _mm256_set_epi64x(529 * nv, 441 * nv, 361 * nv, 289 * nv);
+    ctx->vsq_lo[3] = _mm256_set_epi64x(0, 841 * nv, 729 * nv, 625 * nv);
+}
+
+static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
+                                      int64_t u_ceil)
+{
+    int64_t flagmask, t2, t4, t8, t12, t16;
+    __m256i q0, q1, q2, q3, vt2, vt16, vu;
+    __m256i hi0, lo0, hi1, lo1, hi2, lo2, hi3, lo3;
+    __m256i in0, in1, in2, in3, any_v;
+    const __m256i mask_lo3 = _mm256_set_epi64x(0, -1, -1, -1);
+    uint32_t any, hit;
+    int64_t flag64;
+
+    flagmask = (t - 1) >> 63;
+    t = (t ^ flagmask) - flagmask;
+
+    t2 = -(t + t);
+    t4 = t2 + t2;
+    t8 = t4 + t4;
+    t12 = t8 + t4;
+    t16 = t8 + t8;
+
+    q0 = _mm256_set_epi64x(t12, t8, t4, 0);
+    vt16 = _mm256_set1_epi64x(t16);
+    vt2 = _mm256_set1_epi64x(t2);
+    vu = _mm256_set1_epi64x(u_ceil);
+
+    q1 = _mm256_add_epi64(q0, vt16);
+    q2 = _mm256_add_epi64(q1, vt16);
+    q3 = _mm256_add_epi64(q2, vt16);
+
+    hi0 = _mm256_add_epi64(q0, ctx->vsq_hi[0]);
+    lo0 = _mm256_add_epi64(_mm256_add_epi64(q0, vt2), ctx->vsq_lo[0]);
+    in0 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi0),
+                              _mm256_cmpgt_epi64(vu, lo0));
+
+    hi1 = _mm256_add_epi64(q1, ctx->vsq_hi[1]);
+    lo1 = _mm256_add_epi64(_mm256_add_epi64(q1, vt2), ctx->vsq_lo[1]);
+    in1 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi1),
+                              _mm256_cmpgt_epi64(vu, lo1));
+
+    hi2 = _mm256_add_epi64(q2, ctx->vsq_hi[2]);
+    lo2 = _mm256_add_epi64(_mm256_add_epi64(q2, vt2), ctx->vsq_lo[2]);
+    in2 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi2),
+                              _mm256_cmpgt_epi64(vu, lo2));
+
+    hi3 = _mm256_add_epi64(q3, ctx->vsq_hi[3]);
+    lo3 = _mm256_add_epi64(_mm256_add_epi64(q3, vt2), ctx->vsq_lo[3]);
+    in3 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi3),
+                              _mm256_cmpgt_epi64(vu, lo3));
+    in3 = _mm256_and_si256(in3, mask_lo3);
+
+    any_v = _mm256_or_si256(_mm256_or_si256(in0, in1),
+                            _mm256_or_si256(in2, in3));
+    any = (uint32_t)_mm256_movemask_epi8(any_v);
+    /* ct: no branch */
+    hit = ct_barrier_u32((any | (0u - any)) >> 31);
+    flag64 = (int64_t)(hit + hit) - 1;
+    return (int32_t)(flag64 * (1 + 2 * flagmask));
+}
+#    endif
+
+static inline int32_t R_decide(int64_t t, const irs_bdry_ctx *ctx,
+                               sampler_u_res ell)
+{
+    int64_t u_ceil = u_q44_to_ceil(sampler_u_to_u_q44(ell));
+    return R_decide_u_ceil(t, ctx, u_ceil);
+}
+#else
 /*
  * R_decide: given t = <z, v> for the unnormalized shift v = sk_tilde.X^j,
  * V = ||v||^2 and the SamplerU draw ell, return the signed step e in
@@ -577,49 +758,30 @@ static __int128 sampler_u_to_u_q44(sampler_u_res ell)
  */
 static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
 {
-    __int128 u = sampler_u_to_u_q44(ell);
+    int64_t u_ceil = u_q44_to_ceil(sampler_u_to_u_q44(ell));
     int64_t flagmask; /* sign-normalize: flip iff t <= 0 (spec uses <=) */
     int64_t flag64;
     unsigned i;
 
-    /*
-     * Sign-normalize so t > 0.  The spec condition is t <= 0 (inclusive at
-     * 0).  flagmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
-     * (for in-range t); it MUST flip at t == 0 to match the spec's <=.
-     */
     flagmask = (t - 1) >> 63;      /* -1 iff t <= 0, else 0 */
     t = (t ^ flagmask) - flagmask; /* |t| (now t > 0) */
 
-    /*
-     * 15 boundary pairs cover the N=29 truncated terms m=0..28.  Pair i
-     * tests lo = -2(2i+1)t - (2i+1)^2 V   (the m=2i+1 side) hi = -4 i t -
-     * 4 i^2 V        (the m=2i   side) and sets flag=1 iff (lo<<F) < u <=
-     * (hi<<F).  At most one i matches, but we run ALL 15 and OR the
-     * condition (CT).  flag starts at -1.
-     */
     flag64 = -1;
     for (i = 0; i < IRS_BDRY; ++i) {
-        int64_t two_i1 = (int64_t)(2u * i + 1u); /* 2i+1 */
-        int64_t four_i = (int64_t)(4u * i);      /* 4i   */
+        int64_t two_i1 = (int64_t)(2u * i + 1u);
+        int64_t four_i = (int64_t)(4u * i);
         int64_t lo = -2 * two_i1 * t - two_i1 * two_i1 * V;
         int64_t hi = -four_i * t - (int64_t)(4u * i * i) * V;
-        /* Scale by 2^R2LN2_QSHIFT with a multiplication: lo and hi are
-         * negative, and left-shifting a negative signed value is undefined
-         * in C.  The product is the same two's-complement value. */
-        __int128 lo_s = (__int128)lo * ((__int128)1 << R2LN2_QSHIFT);
-        __int128 hi_s = (__int128)hi * ((__int128)1 << R2LN2_QSHIFT);
-        /* cond = (lo_s < u) && (u <= hi_s), as a 0/-1 mask. */
-        int64_t c_lo = (int64_t)((lo_s < u) ? 1 : 0);
-        int64_t c_hi = (int64_t)((u <= hi_s) ? 1 : 0);
-        int64_t cond =
-            -(c_lo & c_hi); /* -1 iff in the half-open interval */
-        /* flag = cond ? 1 : flag  (branchless select). */
+        int64_t c_lo = (int64_t)((lo < u_ceil) ? 1 : 0);
+        int64_t c_hi = (int64_t)((u_ceil <= hi) ? 1 : 0);
+        int64_t cond = -(c_lo & c_hi);
         flag64 = (flag64 & ~cond) | ((int64_t)1 & cond);
     }
 
     /* e = flag * sigma with sigma = 1 + 2*flagmask in {+1,-1}. */
     return (int32_t)(flag64 * (1 + 2 * flagmask));
 }
+#endif /* SHUTTLE_IRS_SIMD */
 
 /* ===================================================================== *
  *  RejectSample (Algorithm alg:RejectSample)                            *
@@ -639,6 +801,10 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
+#if defined(SHUTTLE_IRS_SIMD)
+    irs_bdry_ctx bdry;
+    irs_bdry_init(&bdry, V);
+#endif
 
     /*
      * Strict ascending traversal of the indices j with c[j] == 1.  c is
@@ -659,12 +825,19 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
     for (s = 0; s < cnt; ++s) {
         sampler_u_res ell =
             sampler_u_decode(coins + cur, coins + cur + 10);
+#if defined(SHUTTLE_IRS_SIMD)
+        int32_t e = R_decide(t, &bdry, ell);
+#else
         int32_t e = R_decide(t, V, ell);
+#endif
         cur += IRS_BLOCK_BYTES;
         t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
     irs_state_store(z, &st);
     shuttle_zeroize(&st, sizeof(st));
+#if defined(SHUTTLE_IRS_SIMD)
+    shuttle_zeroize(&bdry, sizeof(bdry));
+#endif
 }
 
 #if defined(__GNUC__) || defined(__clang__)
