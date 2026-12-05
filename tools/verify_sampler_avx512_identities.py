@@ -16,9 +16,11 @@ tools/approx_exp_poly.h, tools/rcdt_tables.h, and the scalar reference formulas:
      (f == top[c & 15]) | ((f & ~4) == 0) reproduces c, fz, and amb across all
      2^24 = 16,777,216 24-bit fresh CDT words f, and packed cb | (ctc << 17)
      tie resolution matches the 96-bit RCDT borrow chain.
-  4. Three-limb 32-bit borrow-fold Bernoulli comparison (uh : phi : plo) <_u
-     (th : tl_hi : tl_lo) never wraps 32 bits and matches 63-bit unsigned
-     comparison for both ambiguous (uh == th) and non-ambiguous (uh != th) draws.
+  4. Two-limb 32-bit borrow-fold Bernoulli comparison (((uh << 16) | phi) : plo)
+     <_u (t_odd : tl_lo) never wraps 32 bits over all reachable thresholds
+     (max(t_odd) == 0x80000000) and matches 63-bit unsigned comparison for both
+     ambiguous (uh == th) and non-ambiguous (uh != th) draws, plus opmask
+     zero-fold rejection matches scalar gauss_finalize.
 """
 from __future__ import annotations
 
@@ -118,6 +120,7 @@ def verify_exp63(
     i_hi, i_lo = i80 >> 32, i80 & M32
     lb_hi, lb_lo = lb >> 32, lb & M32
     m_min, m_max = 1 << 60, 0
+    max_t_odd = 0
 
     for x in range(x_max + 1):
         for y in range(y_max + 1):
@@ -169,6 +172,7 @@ def verify_exp63(
             ttab = tab_t[mv & 0xF]
             wv = mulh3(p, ttab)
             thr_simd = (((wv << 1) & M64) >> (mv >> beta)) & M64
+            max_t_odd = max(max_t_odd, thr_ref >> 32)
 
             if mv != m_ref:
                 raise SystemExit(f"mv mismatch at ({x},{y}): got {mv}, want {m_ref}")
@@ -204,10 +208,14 @@ def verify_exp63(
                 c1 = (xpk16 & 0xFF00) | y1
                 if c0 != ((x0 << 8) | y0) or c1 != ((x1 << 8) | y1):
                     raise SystemExit(f"xpk16 unpack mismatch at ({x0}, {x1})")
+    if max_t_odd >= M32:
+        raise SystemExit(f"max_t_odd={max_t_odd:#x} could wrap uint32_t on +1")
     print(
         f"[PASS] exp63 + eval8 packing: 0 mismatches across {(x_max + 1) * (y_max + 1)} "
-        f"(x, y) pairs (m in [{m_min}, {m_max}], EXP63_M_MUL={m_mul:#x} in [{k_lo:#x}, {k_hi:#x}])"
+        f"(x, y) pairs (m in [{m_min}, {m_max}], max_t_odd={max_t_odd:#x}, "
+        f"EXP63_M_MUL={m_mul:#x} in [{k_lo:#x}, {k_hi:#x}])"
     )
+    return max_t_odd
 
 
 def verify_prescan_and_resolve(rows, top7, top15, top16, top_lm):
@@ -307,30 +315,29 @@ def verify_prescan_and_resolve(rows, top7, top15, top16, top_lm):
     )
 
 
-def verify_bernoulli_fold():
+def verify_bernoulli_fold(max_t_odd: int):
+    if max_t_odd > 0x80000000:
+        raise SystemExit(f"unexpected max_t_odd={max_t_odd:#x} > 0x80000000")
     # Exhaustively test boundary values of (uh, th, phi, tl_hi, plo, tl_lo)
-    ths = [0, 1, 0x3FFF, 0x7FFE, 0x7FFF, 0x8000]
-    uhs = [0, 1, 0x3FFF, 0x7FFE, 0x7FFF]
+    # for the 2-limb 32-bit borrow fold (((uh << 16) | phi) <_u (t_odd + b0)).
+    ths = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF, 0x8000]
+    uhs = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF]
     his = [0, 1, 0x7FFF, 0xFFFE, 0xFFFF]
     los = [0, 1, 0x7FFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF]
 
     for th in ths:
-        for uh in uhs:
-            for tl_hi in his:
-                for phi in (0, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0xFFFF):
+        for tl_hi in ([0] if th == 0x8000 else his):
+            t_odd = ((th << 16) | tl_hi) & M32
+            if t_odd > max_t_odd:
+                continue
+            for uh in uhs:
+                for phi in (0, 1, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0xFFFF, 0xFFFF):
+                    u_top = ((uh << 16) | phi) & M32
                     for tl_lo in los:
-                        for b0_case in (0, 1, 2):
-                            if b0_case == 0:
-                                plo = 0
-                            elif b0_case == 1:
-                                plo = tl_lo
-                            else:
-                                plo = 0xFFFFFFFF
+                        for plo in (0, tl_lo, 0xFFFFFFFF):
                             b0 = 1 if plo < tl_lo else 0
-                            s_hi = (tl_hi + b0) & M32
-                            b1 = 1 if phi < s_hi else 0
-                            s_th = (th + b1) & M32
-                            got = 1 if uh < s_th else 0
+                            t_adj = (t_odd + b0) & M32
+                            got = 1 if u_top < t_adj else 0
                             if uh == th:
                                 u63 = (uh << 48) | (phi << 32) | plo
                                 t63 = (th << 48) | (tl_hi << 32) | tl_lo
@@ -339,9 +346,19 @@ def verify_bernoulli_fold():
                                 want = 1 if uh < th else 0
                             if got != want:
                                 raise SystemExit(
-                                    f"bernoulli16 borrow-fold mismatch at uh={uh:#x} th={th:#x}"
+                                    f"bernoulli16 2-limb fold mismatch at uh={uh:#x} "
+                                    f"th={th:#x} tl_hi={tl_hi:#x} phi={phi:#x} b0={b0}"
                                 )
-    print("[PASS] bernoulli16_avx512 3-limb borrow-fold: 0 mismatches")
+    # Verify opmask zero-fold rejection: _kandn(fold & (cand == 0), am)
+    for am in (0, 1):
+        for z0 in (0, 1):
+            for fold in (0, 1):
+                rej_z = fold & z0  # _mm512_mask_testn_epi16_mask(fold, cand, cand)
+                got = (~rej_z & 1) & am
+                want = am & (1 ^ (z0 & fold))
+                if got != want:
+                    raise SystemExit("zero-fold rejection mask mismatch")
+    print("[PASS] bernoulli16_eval_avx512 2-limb borrow-fold + zero-fold mask: 0 mismatches")
 
 
 def main() -> int:
@@ -352,11 +369,11 @@ def main() -> int:
     m_mul, top7, top15, top16, top_lm, c6_lo_k64, c6_hi_k64 = parse_avx512_sampler_consts(
         ROOT / "avx512" / "sampler.c"
     )
-    verify_exp63(
+    max_t_odd = verify_exp63(
         x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul, c6_lo_k64, c6_hi_k64
     )
     verify_prescan_and_resolve(rows, top7, top15, top16, top_lm)
-    verify_bernoulli_fold()
+    verify_bernoulli_fold(max_t_odd)
     print("ALL IDENTITIES VERIFIED")
     return 0
 
