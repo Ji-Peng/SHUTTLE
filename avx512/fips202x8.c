@@ -22,10 +22,15 @@
 #include "fips202.h"
 #include "zeroize.h"
 
-/* 8-way permutation from keccakf1600x8.c (XKCP, AVX-512). */
+/* 8-way permutation from keccakf1600x8.c (AVX-512). */
 #define KeccakF1600_StatePermute8x \
     FIPS202X8_NAMESPACE(KeccakP1600times8_PermuteAll_24rounds)
 extern void KeccakF1600_StatePermute8x(__m512i *s);
+
+#define KeccakF1600_StatePermute8x_and_1x \
+    FIPS202X8_NAMESPACE(KeccakP1600times8_and_1x_PermuteAll_24rounds)
+extern void KeccakF1600_StatePermute8x_and_1x(__m512i *s, uint64_t *g,
+                                              uint64_t *tmp);
 
 static void keccakx8_absorb_once(__m512i s[25], unsigned int r,
                                  const uint8_t *in0, const uint8_t *in1,
@@ -265,6 +270,35 @@ void shake256x8_squeezeblock_contig(uint8_t *dst, keccakx8_state *state)
         dst + 4 * SHAKE256_RATE + 128, dst + 5 * SHAKE256_RATE + 128,
         dst + 6 * SHAKE256_RATE + 128, dst + 7 * SHAKE256_RATE + 128,
         &s[16]);
+}
+
+void shake128x8_squeezeblock_strided_and_1x(uint8_t *dst, size_t stride,
+                                            keccakx8_state *state8,
+                                            uint64_t state1[25],
+                                            uint64_t tmp1[25])
+{
+    __m512i *s = state8->s;
+    uint8_t *o0, *o1, *o2, *o3, *o4, *o5, *o6, *o7;
+
+    KeccakF1600_StatePermute8x_and_1x(s, state1, tmp1);
+    o0 = dst;
+    o1 = o0 + stride;
+    o2 = o1 + stride;
+    o3 = o2 + stride;
+    o4 = o3 + stride;
+    o5 = o4 + stride;
+    o6 = o5 + stride;
+    o7 = o6 + stride;
+    transpose8x8_store64(o0, o1, o2, o3, o4, o5, o6, o7, s[0], s[1], s[2],
+                         s[3], s[4], s[5], s[6], s[7]);
+    transpose8x8_store64(o0 + 64, o1 + 64, o2 + 64, o3 + 64, o4 + 64,
+                         o5 + 64, o6 + 64, o7 + 64, s[8], s[9], s[10],
+                         s[11], s[12], s[13], s[14], s[15]);
+    transpose4x8_store32(o0 + 128, o1 + 128, o2 + 128, o3 + 128, o4 + 128,
+                         o5 + 128, o6 + 128, o7 + 128, s[16], s[17], s[18],
+                         s[19]);
+    store1x8_u64(o0 + 160, o1 + 160, o2 + 160, o3 + 160, o4 + 160,
+                 o5 + 160, o6 + 160, o7 + 160, &s[20]);
 }
 
 void shake128x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,

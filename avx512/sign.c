@@ -575,6 +575,11 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
  *  Sign  (crypto_sign_signature) -- alg:sign-internal                   *
  * ===================================================================== */
 
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512F__) && !defined(__clang__)
+#    define SHUTTLE_SIGN_HYBRID9 1
+#endif
+
 static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                          size_t mlen, const uint8_t *sk,
                          const uint8_t rnd[RNDBYTES])
@@ -614,8 +619,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         poly comY0p_sig;
         poly comY_tilde_sig[EM];
 #endif
-#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
-    defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
+#if defined(SHUTTLE_SIGN_HYBRID9) ||                       \
+    (defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+     defined(__AVX512VL__) && (SHUTTLE_MODE == 512))
         keccak_state ess_base;
 #endif
     } sec;
@@ -645,8 +651,22 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_STOP(PT_SETUP, t_su);
     }
 
-    /* Pre-loop step 3-4: (a_gen, A-hat_gen) = ExpandA(seedA), cached bhat.
-     */
+    /* Pre-loop step 3-5: (a_gen, A-hat_gen) = ExpandA(seedA), cached bhat,
+     * and mu = HashMsg(tr || M) (plus ExpandSigningSeeds(kappa=0)).
+     * Under SHA3 GCC AVX-512, expand_a_and_prehash interleaves the scalar
+     * GPR SHAKE256 permutations with ExpandA's 8-way ZMM SHAKE128 pass. */
+#if defined(SHUTTLE_SIGN_HYBRID9)
+    PROF_CTX(PC_A);
+    {
+        PROF_START(t_ea);
+        expand_a_and_prehash((uint16_t *)agen, (uint16_t *)hAgen, seedA,
+                             mu, sec.seedY, &sec.ess_base, tr, m, mlen,
+                             sec.masterK, rnd);
+        build_cached_bhat(bhat, b, agen);
+        PROF_STOP(PT_EXPAND_A, t_ea);
+    }
+    PROF_CTX(PC_SETUP);
+#else
     PROF_CTX(PC_A);
     {
         PROF_START(t_ea);
@@ -662,8 +682,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
      * not depend on mu, so we run it in lane 1 of a 2-way XMM permutation
      * alongside block 0 of HashMsg (lane 0), saving 1 full Keccak
      * permutation on attempt 0 and 2 on every retry. */
-#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
-    defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
+#    if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+        defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
     {
         keccak_state h_mu;
         uint8_t *b0 = (uint8_t *)h_mu.s;
@@ -708,7 +728,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         shake256_absorb(&sec.ess_base, rnd + 7, RNDBYTES - 7);
         shake256_absorb(&sec.ess_base, mu, CHALLENGESEEDBYTES);
     }
-#else
+#    else
     {
         uint8_t ds = DS_HASH_MSG;
         const uint8_t *parts[3];
@@ -723,6 +743,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         xof256_init_parts(&hctx, parts, lens, 3);
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
+#    endif
 #endif
 
     /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant). */
@@ -740,7 +761,20 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_GAUSS);
         {
             PROF_START(t_sy);
-#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+#if defined(SHUTTLE_SIGN_HYBRID9)
+            if (iter > 0) {
+                keccak_state ess = sec.ess_base;
+                uint8_t kbuf[4];
+                kbuf[0] = (uint8_t)(kappa & 0xFFu);
+                kbuf[1] = (uint8_t)((kappa >> 8) & 0xFFu);
+                kbuf[2] = (uint8_t)((kappa >> 16) & 0xFFu);
+                kbuf[3] = (uint8_t)((kappa >> 24) & 0xFFu);
+                shake256_absorb(&ess, kbuf, sizeof kbuf);
+                shake256_finalize(&ess);
+                shake256_squeeze(sec.seedY, SECRETSEEDBYTES, &ess);
+                shuttle_zeroize(&ess, sizeof ess);
+            }
+#elif defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
     defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
             {
                 keccak_state ess = sec.ess_base;

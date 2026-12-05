@@ -652,6 +652,238 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
     }
 }
 
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \
+    defined(SHA3_MODE)
+static inline void xor_into_keccak_state(uint64_t g[25], size_t pos,
+                                         const uint8_t *src, size_t len)
+{
+    uint8_t *gb = (uint8_t *)g;
+    size_t i = 0;
+    if (pos == 0) {
+        size_t nw = len >> 3;
+        for (i = 0; i < nw; ++i)
+            g[i] ^= load_le64(src + 8 * i);
+        i = nw << 3;
+    }
+    for (; i < len; ++i)
+        gb[pos + i] ^= src[i];
+}
+
+/* Cold fallback for very long messages where HashMsg + ExpandSigningSeeds
+ * exceed all 16-lane ExpandA SHAKE128 blocks. */
+#    if defined(__GNUC__)
+__attribute__((noinline))
+#    endif
+static void
+expand_a_prehash_tail(uint64_t g[25], uint8_t *ess_in, size_t ess_pre_len,
+                      unsigned phase, size_t pos, size_t m_off,
+                      size_t ess_off, uint8_t *mu, uint8_t *seedY0,
+                      keccak_state *ess_base_out, const uint8_t *m,
+                      size_t mlen, const uint8_t *masterK,
+                      const uint8_t *rnd)
+{
+    if (phase == 1) {
+        keccak_state hm;
+        memcpy(hm.s, g, sizeof(hm.s));
+        hm.pos = (unsigned int)pos;
+        if (mlen > m_off)
+            shake256_absorb(&hm, m + m_off, mlen - m_off);
+        shake256_finalize(&hm);
+        shake256_squeeze(mu, CHALLENGESEEDBYTES, &hm);
+        shuttle_zeroize(&hm, sizeof(hm));
+
+        memset(g, 0, 25 * sizeof(uint64_t));
+        ess_in[0] = DS_EXPAND_SIGNING;
+        memcpy(ess_in + 1, masterK, CHALLENGESEEDBYTES);
+        memcpy(ess_in + 1 + CHALLENGESEEDBYTES, rnd, RNDBYTES);
+        memcpy(ess_in + 1 + CHALLENGESEEDBYTES + RNDBYTES, mu,
+               CHALLENGESEEDBYTES);
+        ess_off = 0;
+        phase = 2;
+    }
+    if (phase == 2) {
+        keccak_state ess;
+        static const uint8_t z4[4] = {0, 0, 0, 0};
+        memcpy(ess.s, g, sizeof(ess.s));
+        ess.pos = 0;
+        shake256_absorb(&ess, ess_in + ess_off, ess_pre_len - ess_off);
+        if (ess_base_out != NULL)
+            *ess_base_out = ess;
+        shake256_absorb(&ess, z4, sizeof(z4));
+        shake256_finalize(&ess);
+        shake256_squeeze(seedY0, SECRETSEEDBYTES, &ess);
+        shuttle_zeroize(&ess, sizeof(ess));
+    }
+}
+
+/* Fused ExpandA + Sign pre-loop scalar hashes (HashMsg +
+ * ExpandSigningSeeds(kappa=0)): interleaves the scalar GPR SHAKE256
+ * permutations with ExpandA's 8-way ZMM SHAKE128 permutations so all
+ * pre-loop scalar permutations are absorbed into ExpandA pass 0 (and
+ * pass 1 for very long messages) with byte-identical output. */
+void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
+                          const uint8_t *seedA, uint8_t *mu,
+                          uint8_t *seedY0, keccak_state *ess_base_out,
+                          const uint8_t *tr, const uint8_t *m, size_t mlen,
+                          const uint8_t *masterK, const uint8_t *rnd)
+{
+    enum {
+        ESS_PRE_LEN =
+            1 + CHALLENGESEEDBYTES + RNDBYTES + CHALLENGESEEDBYTES
+    };
+    const size_t na = (size_t)EM * N;
+    const size_t nh = (size_t)EM * ELL * N;
+    const size_t wa = na / XOF_STREAMS;
+    const size_t wh = nh / XOF_STREAMS;
+    uint8_t hdr[SEEDBYTES + 8];
+    uint8_t buf[8][EXPAND_A_SHA3_BLOCKS * SHAKE128_RATE];
+    keccakx8_state st;
+    struct {
+        union {
+            __m512i align[4];
+            uint64_t u[25];
+        } g;
+        union {
+            __m512i align[4];
+            uint64_t u[25];
+        } g_tmp;
+        uint8_t ess_in[ESS_PRE_LEN];
+    } sec;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i rbit = _mm512_set1_epi64((long long)(1ULL << 63));
+    const unsigned hdr_words = (unsigned)(SEEDBYTES / 8 + 1);
+    size_t pos, m_off = 0, ess_off = 0;
+    unsigned phase = 1; /* 1: HashMsg, 2: ExpandSigningSeeds(0), 3: done */
+    unsigned pass, b, k, w, t;
+
+    _Static_assert(1 + CHALLENGESEEDBYTES < SHAKE256_RATE,
+                   "HashMsg prefix must fit inside block 0");
+    _Static_assert((ESS_PRE_LEN % SHAKE256_RATE) + 4 < SHAKE256_RATE,
+                   "ExpandSigningSeeds kappa must fit inside final block");
+
+    /* Prepare ExpandA broadcast header. */
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = DS_EXPAND_A;
+    memcpy(hdr + 1, seedA, SEEDBYTES);
+    hdr[3 + SEEDBYTES] = 0x1Fu;
+
+    /* Prepare HashMsg block 0 prefix: DS_HASH_MSG || tr. */
+    memset(sec.g.u, 0, sizeof(sec.g.u));
+    ((uint8_t *)sec.g.u)[0] = DS_HASH_MSG;
+    memcpy((uint8_t *)sec.g.u + 1, tr, CHALLENGESEEDBYTES);
+    pos = 1 + CHALLENGESEEDBYTES;
+
+    for (pass = 0; pass < 2; pass++) {
+        long long base = (long long)(pass * 8u);
+        for (w = 0; w < hdr_words; w++) {
+            st.s[w] = _mm512_set1_epi64((long long)load_le64(hdr + 8 * w));
+        }
+        st.s[SEEDBYTES / 8] = _mm512_or_si512(
+            st.s[SEEDBYTES / 8],
+            _mm512_set_epi64((base + 7) << 8, (base + 6) << 8,
+                             (base + 5) << 8, (base + 4) << 8,
+                             (base + 3) << 8, (base + 2) << 8,
+                             (base + 1) << 8, (base + 0) << 8));
+        for (w = hdr_words; w < SHAKE128_RATE / 8 - 1; w++)
+            st.s[w] = zero;
+        st.s[SHAKE128_RATE / 8 - 1] = rbit;
+        for (w = SHAKE128_RATE / 8; w < 25; w++)
+            st.s[w] = zero;
+
+        b = 0;
+        while (b < EXPAND_A_SHA3_BLOCKS && phase < 3) {
+            uint8_t *dst_b = buf[0] + (size_t)b * SHAKE128_RATE;
+            if (phase == 1) {
+                size_t space = (size_t)SHAKE256_RATE - pos;
+                size_t m_rem = mlen - m_off;
+                if (m_rem >= space) {
+                    xor_into_keccak_state(sec.g.u, pos, m + m_off, space);
+                    m_off += space;
+                    pos = 0;
+                    shake128x8_squeezeblock_strided_and_1x(
+                        dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
+                } else {
+                    if (m_rem > 0) {
+                        xor_into_keccak_state(sec.g.u, pos, m + m_off,
+                                              m_rem);
+                    }
+                    ((uint8_t *)sec.g.u)[pos + m_rem] ^= 0x1Fu;
+                    ((uint8_t *)sec.g.u)[SHAKE256_RATE - 1] ^= 0x80u;
+                    shake128x8_squeezeblock_strided_and_1x(
+                        dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
+                    memcpy(mu, sec.g.u, CHALLENGESEEDBYTES);
+
+                    /* Transition to ExpandSigningSeeds(kappa=0). */
+                    memset(sec.g.u, 0, sizeof(sec.g.u));
+                    sec.ess_in[0] = DS_EXPAND_SIGNING;
+                    memcpy(sec.ess_in + 1, masterK, CHALLENGESEEDBYTES);
+                    memcpy(sec.ess_in + 1 + CHALLENGESEEDBYTES, rnd,
+                           RNDBYTES);
+                    memcpy(sec.ess_in + 1 + CHALLENGESEEDBYTES + RNDBYTES,
+                           mu, CHALLENGESEEDBYTES);
+                    ess_off = 0;
+                    phase = 2;
+                }
+            } else {
+                /* phase == 2: ExpandSigningSeeds(kappa=0) */
+                if (ess_off + SHAKE256_RATE <= ESS_PRE_LEN) {
+                    xor_into_keccak_state(sec.g.u, 0, sec.ess_in + ess_off,
+                                          SHAKE256_RATE);
+                    ess_off += SHAKE256_RATE;
+                    shake128x8_squeezeblock_strided_and_1x(
+                        dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
+                } else {
+                    size_t rem = (size_t)ESS_PRE_LEN - ess_off;
+                    xor_into_keccak_state(sec.g.u, 0, sec.ess_in + ess_off,
+                                          rem);
+                    if (ess_base_out != NULL) {
+                        memcpy(ess_base_out->s, sec.g.u, sizeof(sec.g.u));
+                        ess_base_out->pos = (unsigned int)rem;
+                    }
+                    /* kappa == 0: 4 zero bytes leave state unchanged. */
+                    ((uint8_t *)sec.g.u)[rem + 4] ^= 0x1Fu;
+                    ((uint8_t *)sec.g.u)[SHAKE256_RATE - 1] ^= 0x80u;
+                    shake128x8_squeezeblock_strided_and_1x(
+                        dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
+                    memcpy(seedY0, sec.g.u, SECRETSEEDBYTES);
+                    phase = 3;
+                }
+            }
+            ++b;
+        }
+
+        if (b < EXPAND_A_SHA3_BLOCKS) {
+            size_t off = (size_t)b * SHAKE128_RATE;
+            shake128x8_squeezeblocks(
+                buf[0] + off, buf[1] + off, buf[2] + off, buf[3] + off,
+                buf[4] + off, buf[5] + off, buf[6] + off, buf[7] + off,
+                (size_t)(EXPAND_A_SHA3_BLOCKS - b), &st);
+        }
+
+        for (k = 0; k < 8; k++) {
+            expand_a_sha3_lane ls;
+            t = pass * 8u + k;
+            ls.src = buf[k];
+            ls.pos = 0;
+            ls.avail = sizeof(buf[k]);
+            ls.st8 = &st;
+            ls.lane = k;
+            ls.ctx_ready = 0;
+            uniform_reject_chunk_sha3(&ls, abar + (size_t)t * wa, wa);
+            uniform_reject_chunk_sha3(&ls, hbar + (size_t)t * wh, wh);
+        }
+    }
+
+    if (phase < 3) {
+        expand_a_prehash_tail(sec.g.u, sec.ess_in, (size_t)ESS_PRE_LEN,
+                              phase, pos, m_off, ess_off, mu, seedY0,
+                              ess_base_out, m, mlen, masterK, rnd);
+    }
+
+    shuttle_zeroize(&sec, sizeof(sec));
+}
+#endif
+
 /* ===================================================================== *
  *  16-lane noise/gauss stream (ExpandS, SampleY) -- one-squeeze-per-fill *
  * ===================================================================== */

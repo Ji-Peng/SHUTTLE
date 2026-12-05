@@ -87,8 +87,23 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                                  uint8_t irs_tag, const uint8_t *seed_y,
                                  size_t seed_y_len);
 
+#include "fips202.h"
+
+#define shake128x8_squeezeblock_strided_and_1x \
+    FIPS202X8_NAMESPACE(shake128x8_squeezeblock_strided_and_1x)
+void shake128x8_squeezeblock_strided_and_1x(uint8_t *dst, size_t stride,
+                                            keccakx8_state *state8,
+                                            uint64_t state1[25],
+                                            uint64_t tmp1[25]);
+
+#define expand_a_and_prehash FIPS202X8_NAMESPACE(expand_a_and_prehash)
+void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
+                          const uint8_t *seedA, uint8_t *mu,
+                          uint8_t *seedY0, keccak_state *ess_base_out,
+                          const uint8_t *tr, const uint8_t *m, size_t mlen,
+                          const uint8_t *masterK, const uint8_t *rnd);
+
 #if defined(__AVX512VL__)
-#    include "fips202.h"
 #    define KeccakF1600_StatePermute2x \
         FIPS202_NAMESPACE(KeccakF1600_StatePermute2x)
 void KeccakF1600_StatePermute2x(uint64_t s0[25], uint64_t s1[25]);
