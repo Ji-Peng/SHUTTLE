@@ -109,7 +109,10 @@ def uniform_draw(mode_sha3, p):
 
 def samplec_draw(mode_sha3, p):
     """SAMPLEC_DRAW (ref/polyvec.h): ceil-to-granularity of 1.25 * TAU * BN,
-    the right-sized SampleC continuation slice."""
+    the right-sized SampleC continuation slice (NGCC_MODE); one SHAKE256
+    block under SHA3_MODE, where the size does not change the bytes."""
+    if mode_sha3:
+        return 136
     raw = (5 * p["TAU"] * p["BN"] + 3) // 4
     return _ceil_to(raw, squeeze_granularity(mode_sha3))
 

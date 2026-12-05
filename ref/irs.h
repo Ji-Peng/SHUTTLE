@@ -37,18 +37,23 @@
  * is an isometry of R = Z[X]/(X^n+1)).  Before the test, v is
  * sign-normalized so t = <y,v> > 0.
  *
- * ============= THE IRS CONTEXT IS A FRESH 0x09||seed_y STREAM
- * =========
+ * ======================== THE IRS COINS ==============================
  *
- * Sign opens a FRESH xof_ctx, absorbs DS_IRS(0x09) || seed_y, and
- * threads it through reject_sample -> R_transition -> sampler_u.  This is
- * the SAME seed_y that SampleY (tag 0x08) used, separated ONLY by the
- * domain tag. Do NOT continue SampleY's context, and do NOT use the
- * 16-lane SampleY ctx structure -- IRS is a SINGLE context, no lane index.
- * Each SamplerU draw consumes a FIXED 18 bytes (10 exponent + 8 mantissa);
- * with tau transitions and no rejection, the IRS stream consumption is
- * EXACTLY 18*tau bytes per signing attempt (deterministic -- this is what
- * makes the byte accounting trivial vs the wide-Gaussian sampler).
+ * The IRS randomness is a coin buffer derived from seed_y under the domain
+ * tag DS_IRS (0x09), the SAME seed_y that SampleY (tag 0x08) used,
+ * separated by the tag.  Each SamplerU draw consumes a FIXED 18 bytes (10
+ * exponent + 8 mantissa); with tau transitions and no rejection,
+ * transition s reads the 18-byte block at byte 18*s, so exactly 18*tau
+ * bytes are read per signing attempt.  The buffer depends only on seed_y
+ * and is computed by irs_coins():
+ *
+ *   NGCC_MODE: one stream, XOF(0x09 || seed_y), first 18*tau bytes.
+ *   SHA3_MODE: four SHAKE256 lanes
+ *                L_i = SHAKE256(0x09 || seed_y || LE16(i)),  i = 0..3,
+ *              each IRS_LANE_BLOCKS * 18 bytes (IRS_LANE_BLOCKS =
+ *              ceil(tau/4)), concatenated in lane order; the last lane is
+ *              read only in part.  The four lanes run as one four-lane
+ *              SHAKE256 (shake256_lanes4).
  *
  * ===================== THE u FIXED-POINT FORM
  * ================
@@ -116,22 +121,42 @@
 #include "poly.h"
 #include "symmetric.h"
 
+/* Bytes of one SamplerU draw (10 exponent + 8 mantissa). */
+#define IRS_BLOCK_BYTES 18
+/* SamplerU draws held by one SHA3 coin lane: ceil(tau/4) = 11 / 15 / 29.
+ */
+#define IRS_LANE_BLOCKS (((size_t)TAU + 3u) / 4u)
+#define IRS_LANE_BYTES (IRS_LANE_BLOCKS * IRS_BLOCK_BYTES)
+/* Coin buffer length (bytes 18*tau.. of the SHA3 buffer are never read).
+ */
+#if defined(SHA3_MODE)
+#    define IRS_COIN_BYTES (4u * IRS_LANE_BYTES)
+#else
+#    define IRS_COIN_BYTES ((size_t)TAU * IRS_BLOCK_BYTES)
+#endif
+
+/* IRS coins of one signing attempt from seed_y (see THE IRS COINS above).
+ * The output is secret; the caller wipes it. */
+void irs_coins(uint8_t coins[IRS_COIN_BYTES],
+               const uint8_t seed_y[SECRETSEEDBYTES]);
+
 /*
  * RejectSample (Algorithm alg:RejectSample).  Apply tau transitions to y,
  * one per nonzero challenge coefficient, in strict ascending index order
  * j = 0..n-1.
  *
- *   ctx       IRS XOF context, ALREADY initialized with
- * DS_IRS(0x09)||seed_y by the caller; mutated by every SamplerU
- * squeeze. z         output response, KVEC polys (z = y + sk_tilde . c').
- *   y         masking sample, KVEC polys (may alias z -> handled: z is
- * filled from y first). c         single binary challenge poly with
- * exactly tau coeffs == 1. sk_tilde  StretchS(sk), KVEC polys (the
- * stretched secret).
+ *   coins     the attempt's IRS coins (irs_coins); transition s reads
+ *             the 18-byte block at byte 18*s.
+ *   z         output response, KVEC polys (z = y + sk_tilde . c').
+ *   y         masking sample, KVEC polys (may alias z: z is written only
+ *             after the last transition).
+ *   c         single binary challenge poly with exactly tau coeffs == 1.
+ *   sk_tilde  StretchS(sk), KVEC polys (the stretched secret).
  *
  * Rejection-FREE: never aborts; runs exactly tau R-transitions.
  */
-void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
-                   const poly *c, const poly sk_tilde[KVEC]);
+void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
+                   const poly y[KVEC], const poly *c,
+                   const poly sk_tilde[KVEC]);
 
 #endif /* SHUTTLE_IRS_H */

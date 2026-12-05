@@ -12,11 +12,14 @@
  * sm3xof.c.
  */
 
+#include "symmetric.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 #include "test/prof.h" /* PROF_SQ -- ((void)0) unless PROF_RAND defined */
 #include "xof.h"
+#include "zeroize.h"
 
 #if defined(SHA3_MODE)
 
@@ -70,6 +73,25 @@ void xof256_squeeze(xof_ctx *ctx, uint8_t *out, size_t out_len)
     PROF_SQ(out_len); /* randomness accounting (PROF_RAND only) */
     shake256_squeeze(out, out_len, ctx);
 }
+
+#    if !defined(SHAKE256_LANES4_SIMD)
+/* Scalar schedule of the four-lane SHAKE256: the lanes one after the
+ * other (the SIMD bodies in symmetric_avx2.c / symmetric_avx512.c produce
+ * the same bytes). */
+void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
+                     const uint8_t *const in[SHAKE256_LANES], size_t inlen)
+{
+    keccak_state st;
+    unsigned i;
+
+    for (i = 0; i < SHAKE256_LANES; i++) {
+        shake256_init(&st);
+        shake256_absorb_once(&st, in[i], inlen);
+        shake256_squeeze(out[i], outlen, &st);
+    }
+    shuttle_zeroize(&st, sizeof st);
+}
+#    endif
 
 #else
 /* NGCC_MODE (default): scheme-owned SM3 Hash_DRBG XOF (sm3xof.{c,h}).

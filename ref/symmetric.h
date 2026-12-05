@@ -114,6 +114,37 @@ static inline unsigned shuttle_xof_stream_of(unsigned pass, unsigned lane,
 }
 
 /* ===================================================================== *
+ *  Four-lane SHAKE256 (SHA3_MODE only)                                  *
+ * ===================================================================== */
+#if defined(SHA3_MODE)
+/* Number of independent SHAKE256 instances in one lane-parallel call. */
+#    define SHAKE256_LANES 4
+
+/* out[i] = the first outlen bytes of SHAKE256(in[i][0..inlen)), i = 0..3.
+ * The four inputs have one common, public length.  This is four ordinary
+ * FIPS 202 SHAKE256 computations; only the schedule differs per backend:
+ * the scalar build runs them one after the other, AVX2 on one four-way
+ * Keccak state (f1600x4) and AVX-512 on four lanes of one eight-way state.
+ * All three produce the same bytes.  The Keccak state and any scratch
+ * block are wiped before returning, so the inputs and outputs may be
+ * secret.  The SIMD absorb loads the last partial input word whole, so
+ * every in[i] must stay readable for SHAKE256_LANES_SLACK bytes past
+ * inlen (the loaded bytes beyond inlen are masked off). */
+#    define SHAKE256_LANES_SLACK 8
+void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
+                     const uint8_t *const in[SHAKE256_LANES],
+                     size_t inlen);
+
+/* The SIMD body lives in symmetric_avx2.c / symmetric_avx512.c (linked
+ * with the N-way XOF kernels); every other build uses the scalar body in
+ * symmetric.c. */
+#    if (defined(USE_AVX2_XOF_NWAY) && defined(__AVX2__)) || \
+        (defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__))
+#        define SHAKE256_LANES4_SIMD 1
+#    endif
+#endif
+
+/* ===================================================================== *
  *  AVX2 / AVX512 lane-batched variant prototypes.                        *
  *                                                                        *
  *  Same xof_ctx mapping per MODE but a LANE-BATCHED ctx.  The signature *

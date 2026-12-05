@@ -66,6 +66,7 @@
 #    define xof256_init SHUTTLE_NAMESPACE(xof256_init)
 #    define xof256_init_parts SHUTTLE_NAMESPACE(xof256_init_parts)
 #    define xof256_squeeze SHUTTLE_NAMESPACE(xof256_squeeze)
+#    define shake256_lanes4 SHUTTLE_NAMESPACE(shake256_lanes4)
 /* ---- AVX2/AVX512 lane-batched XOF variants (symmetric_avx{2,512}.c) ----
  */
 #    define xof128_avx2_init SHUTTLE_NAMESPACE(xof128_avx2_init)
@@ -155,6 +156,7 @@
 #    define sampler_u_decode SHUTTLE_NAMESPACE(sampler_u_decode)
 #    define sampler_u_x2 SHUTTLE_NAMESPACE(sampler_u_x2)
 #    define reject_sample SHUTTLE_NAMESPACE(reject_sample)
+#    define irs_coins SHUTTLE_NAMESPACE(irs_coins)
 
 /* ---- rounding group ---- */
 #    define lsb_coeff SHUTTLE_NAMESPACE(lsb_coeff)

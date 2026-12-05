@@ -141,6 +141,101 @@ static void encode_com_vec(uint8_t *out, const poly comY_h[EM],
 }
 
 /* ===================================================================== *
+ *  HashPK / HashCh                                                      *
+ * ===================================================================== *
+ * NGCC_MODE: one XOF call, tag || input.
+ *
+ * SHA3_MODE: a four-leaf SHAKE256 tree.  The input x (|x| a multiple of 4)
+ * is cut into four equal chunks x_0..x_3 and
+ *
+ *   d_i = SHAKE256(leaf_tag || LE8(i) || x_i, TREE_CV_BYTES)  i = 0..3
+ *   out = SHAKE256(root_tag || d_0 || d_1 || d_2 || d_3, outlen)
+ *
+ * The leaves run as one four-lane SHAKE256 (shake256_lanes4).  The
+ * chaining value is 2*lambda bits, capped at 512 bits: SHAKE256's
+ * capacity already bounds every output at 2^256 collision resistance, so
+ * a longer chaining value would add no strength.  The leaf tags
+ * (DS_HASH_PK_LEAF / DS_HASH_CH_LEAF) differ from every other SHAKE256
+ * tag, so no leaf input is a root input or any other call's input. */
+#if defined(SHA3_MODE)
+#    define TREE_CV_BYTES \
+        (CHALLENGESEEDBYTES < 64 ? (size_t)CHALLENGESEEDBYTES : (size_t)64)
+/* Longest leaf chunk: a quarter of pk or of EncodeCom || mu. */
+#    define TREE_PK_CHUNK ((size_t)CRYPTO_PUBLICKEYBYTES / 4)
+#    define TREE_CH_CHUNK \
+        (((size_t)ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES) / 4)
+#    define TREE_MAX_CHUNK \
+        (TREE_PK_CHUNK > TREE_CH_CHUNK ? TREE_PK_CHUNK : TREE_CH_CHUNK)
+_Static_assert(CRYPTO_PUBLICKEYBYTES % 4 == 0, "pk splits into 4 leaves");
+_Static_assert((ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES) % 4 == 0,
+               "EncodeCom || mu splits into 4 leaves");
+
+static void tree_hash4(uint8_t *out, size_t outlen, uint8_t root_tag,
+                       uint8_t leaf_tag, const uint8_t *x, size_t xlen)
+{
+    uint8_t leaf[SHAKE256_LANES]
+                [2 + TREE_MAX_CHUNK + SHAKE256_LANES_SLACK];
+    uint8_t root[1 + SHAKE256_LANES * TREE_CV_BYTES];
+    uint8_t *dig[SHAKE256_LANES];
+    const uint8_t *inp[SHAKE256_LANES];
+    const size_t chunk = xlen / 4;
+    xof_ctx ctx;
+    unsigned i;
+
+    memset(leaf, 0, sizeof leaf);
+    for (i = 0; i < SHAKE256_LANES; i++) {
+        leaf[i][0] = leaf_tag;
+        leaf[i][1] = (uint8_t)i;
+        memcpy(leaf[i] + 2, x + (size_t)i * chunk, chunk);
+        inp[i] = leaf[i];
+        dig[i] = root + 1 + (size_t)i * TREE_CV_BYTES;
+    }
+    root[0] = root_tag;
+    shake256_lanes4(dig, TREE_CV_BYTES, inp, 2 + chunk);
+    xof256_init(&ctx, root, sizeof root);
+    xof256_squeeze(&ctx, out, outlen);
+    shuttle_zeroize(leaf, sizeof leaf);
+    shuttle_zeroize(root, sizeof root);
+    shuttle_zeroize(&ctx, sizeof ctx);
+}
+#endif
+
+/* tr = HashPK(pk), CHALLENGESEEDBYTES bytes. */
+static void hash_pk(uint8_t tr[CHALLENGESEEDBYTES],
+                    const uint8_t pk[CRYPTO_PUBLICKEYBYTES])
+{
+#if defined(SHA3_MODE)
+    tree_hash4(tr, CHALLENGESEEDBYTES, DS_HASH_PK, DS_HASH_PK_LEAF, pk,
+               CRYPTO_PUBLICKEYBYTES);
+#else
+    uint8_t pkhash_in[1 + CRYPTO_PUBLICKEYBYTES];
+    xof_ctx hctx;
+    pkhash_in[0] = DS_HASH_PK;
+    memcpy(pkhash_in + 1, pk, CRYPTO_PUBLICKEYBYTES);
+    xof256_init(&hctx, pkhash_in, 1 + CRYPTO_PUBLICKEYBYTES);
+    xof256_squeeze(&hctx, tr, CHALLENGESEEDBYTES);
+#endif
+}
+
+/* seed_c = HashCh(EncodeCom(w_h, w_0) || mu).  encbuf[0] is reserved for
+ * the tag; encbuf[1..] holds EncodeCom || mu. */
+static void hash_ch(
+    uint8_t seedC[CHALLENGESEEDBYTES],
+    uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES])
+{
+#if defined(SHA3_MODE)
+    tree_hash4(seedC, CHALLENGESEEDBYTES, DS_HASH_CH, DS_HASH_CH_LEAF,
+               encbuf + 1, ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
+#else
+    xof_ctx hctx;
+    encbuf[0] = DS_HASH_CH;
+    xof256_init(&hctx, encbuf,
+                1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
+    xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
+#endif
+}
+
+/* ===================================================================== *
  *  Local constant-time + small helpers                                  *
  * ===================================================================== */
 
@@ -337,14 +432,7 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
 
             /* Step 12: tr = HashPK(pk) over the ALREADY-ENCODED pk (0x05).
              */
-            {
-                uint8_t pkhash_in[1 + CRYPTO_PUBLICKEYBYTES];
-                xof_ctx hctx;
-                pkhash_in[0] = DS_HASH_PK;
-                memcpy(pkhash_in + 1, pk, CRYPTO_PUBLICKEYBYTES);
-                xof256_init(&hctx, pkhash_in, 1 + CRYPTO_PUBLICKEYBYTES);
-                xof256_squeeze(&hctx, tr, CHALLENGESEEDBYTES);
-            }
+            hash_pk(tr, pk);
 
             /* Step 13: sk = skEncode(seedA, b, K, tr, s, e'). */
             pack_sk(sk, seedA, b, masterK, tr, s, ep);
@@ -458,8 +546,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     poly z_tilde[KVEC];
     poly z[KVEC];
     poly z2[EM];
-    xof_ctx irs_ctx;
-    uint8_t irs_seed[1 + SECRETSEEDBYTES];
+    uint8_t irs_coin[IRS_COIN_BYTES];
     /* Per-attempt working state.  It lives at function scope so that the
      * values of a rejected attempt (challenge, response, hint, commitment
      * pieces) are wiped on every exit path and never stay on the stack. */
@@ -594,31 +681,23 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_CHALLENGE);
         {
             PROF_START(t_ch);
-            encbuf[0] = DS_HASH_CH;
             encode_com_vec(encbuf + 1, comY_h, comY_0);
             memcpy(encbuf + 1 + ENCODECOM_VEC_BYTES, mu,
                    CHALLENGESEEDBYTES);
-            {
-                xof_ctx hctx;
-                xof256_init(&hctx, encbuf,
-                            1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
-                xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
-            }
+            hash_ch(seedC, encbuf);
             sample_c(&c, seedC);
             PROF_STOP(PT_CHALLENGE, t_ch);
         }
 
-        /* Steps j-l: FRESH IRS ctx (0x09||seed_y); RejectSample [IRS];
-         * z = CompressY(z_tilde). */
+        /* Steps j-l: IRS coins from seed_y (tag 0x09); RejectSample
+         * [IRS]; z = CompressY(z_tilde). */
         PROF_CTX(PC_IRS);
         {
             PROF_START(t_irs);
-            irs_seed[0] = DS_IRS;
-            memcpy(irs_seed + 1, seedY, SECRETSEEDBYTES);
-            xof256_init(&irs_ctx, irs_seed, 1 + SECRETSEEDBYTES);
+            irs_coins(irs_coin, seedY);
 
             /* NOTE: passes y (uncompressed), NOT y'. */
-            reject_sample(&irs_ctx, z_tilde, y, &c, sk_tilde);
+            reject_sample(irs_coin, z_tilde, y, &c, sk_tilde);
             compress_y(z, z_tilde);
             PROF_STOP(PT_IRS, t_irs);
         }
@@ -722,8 +801,7 @@ cleanup:
     shuttle_zeroize(z_tilde, sizeof z_tilde);
     shuttle_zeroize(z, sizeof z);
     shuttle_zeroize(z2, sizeof z2);
-    shuttle_zeroize(&irs_ctx, sizeof irs_ctx);
-    shuttle_zeroize(irs_seed, sizeof irs_seed);
+    shuttle_zeroize(irs_coin, sizeof irs_coin);
     shuttle_zeroize(comY_h, sizeof comY_h);
     shuttle_zeroize(comY_0, sizeof comY_0);
     shuttle_zeroize(seedC, sizeof seedC);
@@ -824,13 +902,8 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     /* Step 2: tr = HashPK(pk) (0x05); mu = HashMsg(tr || M) (0x06). */
     PROF_CTX(PC_SETUP);
     {
-        uint8_t pkhash_in[1 + CRYPTO_PUBLICKEYBYTES];
-        xof_ctx hctx;
         PROF_START(t_su);
-        pkhash_in[0] = DS_HASH_PK;
-        memcpy(pkhash_in + 1, pk, CRYPTO_PUBLICKEYBYTES);
-        xof256_init(&hctx, pkhash_in, 1 + CRYPTO_PUBLICKEYBYTES);
-        xof256_squeeze(&hctx, tr, CHALLENGESEEDBYTES);
+        hash_pk(tr, pk);
         {
             uint8_t ds = DS_HASH_MSG;
             const uint8_t *parts[3];
@@ -889,14 +962,10 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     PROF_CTX(PC_CHALLENGE);
     {
         uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
-        xof_ctx hctx;
         PROF_START(t_cp);
-        encbuf[0] = DS_HASH_CH;
         encode_com_vec(encbuf + 1, comY_h, comY0p);
         memcpy(encbuf + 1 + ENCODECOM_VEC_BYTES, mu, CHALLENGESEEDBYTES);
-        xof256_init(&hctx, encbuf,
-                    1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
-        xof256_squeeze(&hctx, seedCp, CHALLENGESEEDBYTES);
+        hash_ch(seedCp, encbuf);
         PROF_STOP(PT_VF_CHALLENGE, t_cp);
     }
     PROF_CTX(PC_OTHER);
