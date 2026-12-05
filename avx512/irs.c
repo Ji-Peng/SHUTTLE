@@ -2,8 +2,8 @@
  * irs.c -- SHUTTLE RejectSample / R reference (scalar, integer-only, CT).
  *
  * The rejection-free inner masking transition (Algorithms alg:RejectSample
- * and alg:Ryv).  See irs.h for the full contract: the fresh 0x09||seed_y
- * context, the ascending-j traversal, the base-2->ln multiply by
+ * and alg:Ryv).  See irs.h for the full contract: the 0x09||seed_y
+ * coins, the ascending-j traversal, the base-2->ln multiply by
  * 2 r^2 ln2, the N=29 / 15-boundary-pair interval test, and the isochrony
  * / secret-vs-public leakage argument.
  *
@@ -58,31 +58,23 @@
  *
  * RejectSample is rejection-FREE: it runs EXACTLY tau transitions (irs.h),
  * each consuming a FIXED 18 bytes (10 exponent + 8 mantissa).  So the
- * IRS needs EXACTLY tau*18 bytes off the 0x09||seed_y stream
- * (756/1044/2070 for SHUTTLE-128/256/512), DETERMINISTIC and PUBLIC in
- * length.
+ * IRS reads EXACTLY tau*18 bytes of coins (756/1044/2070 for
+ * SHUTTLE-128/256/512), DETERMINISTIC and PUBLIC in length.  irs_coins
+ * computes the whole buffer once; reject_sample decodes each transition's
+ * 18-byte slice (ascending j) via sampler_u_decode.
  *
- * Schedule: draw the WHOLE tau*18-byte buffer in ONE xof256_squeeze, then
- * decode each transition's 18-byte slice (ascending j) via
- * sampler_u_decode. This replaces the old per-transition two-squeeze (10
- * then 8) structure.
- *
- *  - Under SHA3_MODE the Keccak squeeze is a continuous rate-buffered
- *    stream, so the bulk tau*18 squeeze is BYTE-IDENTICAL to tau pairs of
- *    (squeeze 10, squeeze 8): the SHA3 IRS KAT is UNCHANGED by this
- * change.
- *  - Under NGCC_MODE each xof256_squeeze is one SM3 Hash-DRBG generate (a
- *    full SM3 block round + a 55-byte state update); the old path did
- * tau*2 generates (32 B produced / 18 used per transition, 44% waste), the
- * new path does ONE generate of ceil(tau*18/32) blocks (no per-transition
- *    state update, ~no waste).  The byte stream therefore CHANGES -- the
- *    NGCC IRS KAT is RE-RECORDED (authorized).
- *
- * The avx2/avx512 backends fill the SAME tau*18 buffer N-way and
- * BYTE-EXACT to this scalar bulk squeeze (see irs_bulk_fill below).
+ *  - Under SHA3_MODE the buffer is four SHAKE256 lanes
+ *    0x09||seed_y||LE16(i) of ceil(tau/4)*18 bytes each, concatenated, and
+ *    computed by one four-lane call (2 / 2 / 4 lane permutations instead
+ * of 6 / 8 / 16 serial ones).
+ *  - Under NGCC_MODE the buffer is the single stream 0x09||seed_y, drawn
+ *    in ONE xof256_squeeze, i.e. one SM3 Hash-DRBG generate of
+ *    ceil(tau*18/32) blocks.  The avx2/avx512 backends compute those
+ *    blocks N-way and BYTE-EXACT to the scalar squeeze (irs_bulk_fill).
  */
-#define IRS_BLOCK_BYTES 18 /* 10 exponent + 8 mantissa */
 #define IRS_BULK_BYTES ((size_t)TAU * IRS_BLOCK_BYTES)
+_Static_assert(IRS_COIN_BYTES >= IRS_BULK_BYTES,
+               "the coin buffer holds every transition's block");
 /* SM3-DRBG blocks for the bulk fill: ceil(tau*18 / 32) (24/33/65 for the
  * three sets).  Bounds the per-block message/digest scratch arrays. */
 #define IRS_BULK_MAX_BLOCKS (((size_t)TAU * IRS_BLOCK_BYTES + 31) / 32)
@@ -172,12 +164,54 @@ static void irs_bulk_fill_nway(xof_ctx *ctx, uint8_t *buf, size_t L)
 
 /* Fill the tau*18 IRS PRNG buffer.  Scalar/SHA3: one xof256_squeeze.  NGCC
  * avx2/avx512: the N-way bulk DRBG generate (byte-exact to the scalar). */
+#if !defined(SHA3_MODE)
 static void irs_bulk_fill(xof_ctx *ctx, uint8_t *buf, size_t L)
 {
-#if defined(IRS_NWAY_BULK)
+#    if defined(IRS_NWAY_BULK)
     irs_bulk_fill_nway(ctx, buf, L);
-#else
+#    else
     xof256_squeeze(ctx, buf, L);
+#    endif
+}
+#endif
+
+/* IRS coins (irs.h).  SHA3: four SHAKE256 lanes 0x09||seed_y||LE16(i) of
+ * IRS_LANE_BYTES each, concatenated; one four-lane call computes them, so
+ * the 2 / 2 / 4 permutations per lane run side by side instead of the
+ * 6 / 8 / 16 serial ones of a single 18*tau-byte stream.  NGCC: one
+ * stream 0x09||seed_y, filled in one bulk squeeze. */
+void irs_coins(uint8_t coins[IRS_COIN_BYTES],
+               const uint8_t seed_y[SECRETSEEDBYTES])
+{
+#if defined(SHA3_MODE)
+    uint8_t in[SHAKE256_LANES]
+              [1 + SECRETSEEDBYTES + 2 + SHAKE256_LANES_SLACK];
+    uint8_t *out[SHAKE256_LANES];
+    const uint8_t *inp[SHAKE256_LANES];
+    unsigned i;
+
+    _Static_assert(SHAKE256_LANES == 4, "IRS_COIN_BYTES assumes 4 lanes");
+    memset(in, 0, sizeof in);
+    for (i = 0; i < SHAKE256_LANES; i++) {
+        in[i][0] = DS_IRS;
+        memcpy(in[i] + 1, seed_y, SECRETSEEDBYTES);
+        in[i][1 + SECRETSEEDBYTES] = (uint8_t)i; /* LE16(i) */
+        in[i][2 + SECRETSEEDBYTES] = 0;
+        inp[i] = in[i];
+        out[i] = coins + (size_t)i * IRS_LANE_BYTES;
+    }
+    shake256_lanes4(out, IRS_LANE_BYTES, inp, 1 + SECRETSEEDBYTES + 2);
+    shuttle_zeroize(in, sizeof in);
+#else
+    uint8_t in[1 + SECRETSEEDBYTES];
+    xof_ctx ctx;
+
+    in[0] = DS_IRS;
+    memcpy(in + 1, seed_y, SECRETSEEDBYTES);
+    xof256_init(&ctx, in, sizeof in);
+    irs_bulk_fill(&ctx, coins, IRS_BULK_BYTES);
+    shuttle_zeroize(in, sizeof in);
+    shuttle_zeroize(&ctx, sizeof ctx);
 #endif
 }
 
@@ -591,38 +625,27 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
  *  RejectSample (Algorithm alg:RejectSample)                            *
  * ===================================================================== */
 
-void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
-                   const poly *c, const poly sk_tilde[KVEC])
+void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
+                   const poly y[KVEC], const poly *c,
+                   const poly sk_tilde[KVEC])
 {
     int64_t V, t;
     unsigned j, cnt = 0, s;
     irs_state st;
     /* Support of the public challenge c in ascending order. */
     unsigned short jl[N];
-    /* ONE bulk PRNG buffer for the whole IRS (tau*18 bytes, deterministic
-     * and public in length).  Drawn once, sliced 18 bytes per transition.
-     */
-    uint8_t buf[IRS_BULK_BYTES];
-    /* Byte cursor into buf; advances by 18 per transition. */
+    /* Byte cursor into coins; advances by 18 per transition. */
     size_t cur = 0;
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
 
-    /* Draw the ENTIRE IRS randomness in one shot (single 0x09 ctx). The
-     * buffer length tau*18 is PUBLIC (tau is the challenge weight), so the
-     * single squeeze is over a data-independent length -- no
-     * secret-dependent squeeze count.  Backends fill this N-way and
-     * byte-exact (irs_bulk_fill).
-     */
-    irs_bulk_fill(ctx, buf, IRS_BULK_BYTES);
-
     /*
      * Strict ascending traversal of the indices j with c[j] == 1.  c is
      * PUBLIC, so the branch that collects them is a whitelisted
      * public-data branch (irs.h leakage note).  Transition s consumes the
-     * NEXT 18-byte slice of buf (10 exponent + 8 mantissa), decodes it to
-     * ell via sampler_u_decode (no XOF, pure CLZ/mantissa/ApproxLog),
+     * NEXT 18-byte slice of coins (10 exponent + 8 mantissa), decodes it
+     * to ell via sampler_u_decode (no XOF, pure CLZ/mantissa/ApproxLog),
      * decides the signed step e from t = <z, sk_tilde . X^j> and applies
      * z <- z - e * sk_tilde . X^j.  Exactly tau slices are consumed
      * (rejection-free), so the cursor ends at tau*18 == IRS_BULK_BYTES.
@@ -634,15 +657,14 @@ void reject_sample(xof_ctx *ctx, poly z[KVEC], const poly y[KVEC],
     irs_state_load(&st, y, sk_tilde);
     t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
     for (s = 0; s < cnt; ++s) {
-        sampler_u_res ell = sampler_u_decode(buf + cur, buf + cur + 10);
+        sampler_u_res ell =
+            sampler_u_decode(coins + cur, coins + cur + 10);
         int32_t e = R_decide(t, V, ell);
         cur += IRS_BLOCK_BYTES;
         t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
     irs_state_store(z, &st);
     shuttle_zeroize(&st, sizeof(st));
-    shuttle_zeroize(buf, sizeof(buf));
-    shuttle_zeroize(ctx, sizeof(*ctx));
 }
 
 #if defined(__GNUC__) || defined(__clang__)

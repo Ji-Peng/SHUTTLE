@@ -170,6 +170,20 @@ class Shuttle:
             c[j] = 1
         return c
 
+    def irs_coins(self, seedY):
+        """IRS coins (irs.c irs_coins).  NGCC: one 0x09||seed_y stream of
+        TAU*18 bytes.  SHA3: four SHAKE256 lanes 0x09||seed_y||LE16(i) of
+        ceil(TAU/4)*18 bytes each, concatenated in lane order."""
+        p = self.p
+        if not self.sha3:
+            return self._xof256_once(bytes([0x09]) + bytes(seedY),
+                                     p["TAU"] * 18)
+        lane = (p["TAU"] + 3) // 4 * 18
+        return b"".join(
+            self._xof256_once(bytes([0x09]) + bytes(seedY)
+                              + i.to_bytes(2, "little"), lane)
+            for i in range(4))
+
     def sample_y(self, seedY):
         """(y, exhausted) = SampleY: KVEC*n wide-Gaussian coeffs over 16
         lanes and the OR of the lanes' pool-exhaustion flags."""
@@ -285,9 +299,7 @@ class Shuttle:
             seedC = self._xof256_once(bytes([0x04]) + enc + bytes(mu),
                                       p["CHALLENGESEEDBYTES"])
             c = self.sample_c(seedC)
-            # FRESH IRS ctx: 0x09 || seed_y; bulk draw TAU*18.
-            irs_buf = self._xof256_once(bytes([0x09]) + bytes(seedY),
-                                        p["TAU"] * 18)
+            irs_buf = self.irs_coins(seedY)
             z_tilde = self.irs.reject_sample(irs_buf, y, c, sk_tilde)
             z = self.rnd.compress_y(z_tilde)
             z1 = [z[j] for j in range(Z1LEN)]

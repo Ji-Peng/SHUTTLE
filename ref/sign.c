@@ -458,8 +458,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     poly z_tilde[KVEC];
     poly z[KVEC];
     poly z2[EM];
-    xof_ctx irs_ctx;
-    uint8_t irs_seed[1 + SECRETSEEDBYTES];
+    uint8_t irs_coin[IRS_COIN_BYTES];
     /* Per-attempt working state.  It lives at function scope so that the
      * values of a rejected attempt (challenge, response, hint, commitment
      * pieces) are wiped on every exit path and never stay on the stack. */
@@ -608,17 +607,15 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_STOP(PT_CHALLENGE, t_ch);
         }
 
-        /* Steps j-l: FRESH IRS ctx (0x09||seed_y); RejectSample [IRS];
-         * z = CompressY(z_tilde). */
+        /* Steps j-l: IRS coins from seed_y (tag 0x09); RejectSample
+         * [IRS]; z = CompressY(z_tilde). */
         PROF_CTX(PC_IRS);
         {
             PROF_START(t_irs);
-            irs_seed[0] = DS_IRS;
-            memcpy(irs_seed + 1, seedY, SECRETSEEDBYTES);
-            xof256_init(&irs_ctx, irs_seed, 1 + SECRETSEEDBYTES);
+            irs_coins(irs_coin, seedY);
 
             /* NOTE: passes y (uncompressed), NOT y'. */
-            reject_sample(&irs_ctx, z_tilde, y, &c, sk_tilde);
+            reject_sample(irs_coin, z_tilde, y, &c, sk_tilde);
             compress_y(z, z_tilde);
             PROF_STOP(PT_IRS, t_irs);
         }
@@ -722,8 +719,7 @@ cleanup:
     shuttle_zeroize(z_tilde, sizeof z_tilde);
     shuttle_zeroize(z, sizeof z);
     shuttle_zeroize(z2, sizeof z2);
-    shuttle_zeroize(&irs_ctx, sizeof irs_ctx);
-    shuttle_zeroize(irs_seed, sizeof irs_seed);
+    shuttle_zeroize(irs_coin, sizeof irs_coin);
     shuttle_zeroize(comY_h, sizeof comY_h);
     shuttle_zeroize(comY_0, sizeof comY_0);
     shuttle_zeroize(seedC, sizeof seedC);

@@ -156,6 +156,7 @@
 #    define sampler_u_decode SHUTTLE_NAMESPACE(sampler_u_decode)
 #    define sampler_u_x2 SHUTTLE_NAMESPACE(sampler_u_x2)
 #    define reject_sample SHUTTLE_NAMESPACE(reject_sample)
+#    define irs_coins SHUTTLE_NAMESPACE(irs_coins)
 
 /* ---- rounding group ---- */
 #    define lsb_coeff SHUTTLE_NAMESPACE(lsb_coeff)
