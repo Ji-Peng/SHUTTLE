@@ -247,6 +247,29 @@ void shake256x8_squeezeblocks(uint8_t *out0, uint8_t *out1, uint8_t *out2,
                            nblocks, SHAKE256_RATE, state->s);
 }
 
+void shake256x8_squeezeblock_contig(uint8_t *dst, keccakx8_state *state)
+{
+    __m512i *s = state->s;
+    KeccakF1600_StatePermute8x(s);
+    transpose8x8_store64(dst + 0 * SHAKE256_RATE, dst + 1 * SHAKE256_RATE,
+                         dst + 2 * SHAKE256_RATE, dst + 3 * SHAKE256_RATE,
+                         dst + 4 * SHAKE256_RATE, dst + 5 * SHAKE256_RATE,
+                         dst + 6 * SHAKE256_RATE, dst + 7 * SHAKE256_RATE,
+                         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    transpose8x8_store64(
+        dst + 0 * SHAKE256_RATE + 64, dst + 1 * SHAKE256_RATE + 64,
+        dst + 2 * SHAKE256_RATE + 64, dst + 3 * SHAKE256_RATE + 64,
+        dst + 4 * SHAKE256_RATE + 64, dst + 5 * SHAKE256_RATE + 64,
+        dst + 6 * SHAKE256_RATE + 64, dst + 7 * SHAKE256_RATE + 64, s[8],
+        s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
+    store1x8_u64(
+        dst + 0 * SHAKE256_RATE + 128, dst + 1 * SHAKE256_RATE + 128,
+        dst + 2 * SHAKE256_RATE + 128, dst + 3 * SHAKE256_RATE + 128,
+        dst + 4 * SHAKE256_RATE + 128, dst + 5 * SHAKE256_RATE + 128,
+        dst + 6 * SHAKE256_RATE + 128, dst + 7 * SHAKE256_RATE + 128,
+        s[16]);
+}
+
 void shake128x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
                 uint8_t *out4, uint8_t *out5, uint8_t *out6, uint8_t *out7,
                 size_t outlen, const uint8_t *in0, const uint8_t *in1,

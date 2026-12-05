@@ -1043,32 +1043,39 @@ void sample_y_stream_init(sample_y_stream *ys,
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
 #    if defined(SHA3_MODE)
     /* Gather-free broadcast absorb of 0x08 || seedY || LE8(j), j = 0..7,
-     * directly into the 8-way Keccak state: the domain tag, seed, 0x1F
-     * pad, and 0x80 rate-end bit are identical across all 8 lanes; only
-     * byte (1 + SECRETSEEDBYTES) varies with j. */
-    uint8_t blk[SHAKE256_RATE];
+     * directly into the 8-way Keccak state: only words
+     * 0..SECRETSEEDBYTES/8 carry seed/tag/pad bytes; remaining rate words
+     * are zero except the trailing 0x80 rate-end bit. */
+    uint8_t hdr[SECRETSEEDBYTES + 8];
     keccakx8_state *st = (keccakx8_state *)(void *)ys->nway_opaque;
+    const __m512i zero = _mm512_setzero_si512();
+    const int hdr_words = (int)(SECRETSEEDBYTES / 8 + 1);
     int i;
 
     _Static_assert((SECRETSEEDBYTES % 8) == 0 &&
                        (2 + SECRETSEEDBYTES) < SHAKE256_RATE,
                    "SampleY SHAKE256 input fits one block with aligned j");
-    memset(blk, 0, sizeof(blk));
-    blk[0] = DS_SAMPLE_Y;
-    memcpy(blk + 1, seedY, SECRETSEEDBYTES);
-    blk[2 + SECRETSEEDBYTES] = 0x1Fu;
-    blk[SHAKE256_RATE - 1] |= 0x80u;
-    for (i = 0; i < SHAKE256_RATE / 8; i++) {
-        st->s[i] = _mm512_set1_epi64((long long)load_le64(blk + 8 * i));
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = DS_SAMPLE_Y;
+    memcpy(hdr + 1, seedY, SECRETSEEDBYTES);
+    hdr[2 + SECRETSEEDBYTES] = 0x1Fu;
+    if (hdr_words == SHAKE256_RATE / 8)
+        hdr[SHAKE256_RATE - 1] |= 0x80u;
+    for (i = 0; i < hdr_words; i++) {
+        st->s[i] = _mm512_set1_epi64((long long)load_le64(hdr + 8 * i));
     }
     st->s[SECRETSEEDBYTES / 8] = _mm512_or_si512(
         st->s[SECRETSEEDBYTES / 8],
         _mm512_set_epi64(7LL << 8, 6LL << 8, 5LL << 8, 4LL << 8, 3LL << 8,
                          2LL << 8, 1LL << 8, 0LL));
-    for (i = SHAKE256_RATE / 8; i < 25; i++) {
-        st->s[i] = _mm512_setzero_si512();
-    }
-    shuttle_zeroize(blk, sizeof(blk));
+    for (i = hdr_words; i < SHAKE256_RATE / 8 - 1; i++)
+        st->s[i] = zero;
+    if (hdr_words < SHAKE256_RATE / 8)
+        st->s[SHAKE256_RATE / 8 - 1] =
+            _mm512_set1_epi64((long long)(1ULL << 63));
+    for (i = SHAKE256_RATE / 8; i < 25; i++)
+        st->s[i] = zero;
+    shuttle_zeroize(hdr, sizeof(hdr));
 #    else
     uint8_t nonces[SAMPLE_Y_LANES][1 + SECRETSEEDBYTES + 1];
     const uint8_t *ptrs[SAMPLE_Y_LANES];
@@ -1117,16 +1124,8 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         {
             PROF_START(ts);
 #    if defined(SHA3_MODE)
-            shake256x8_squeezeblocks(
-                dst + 0 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 1 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 2 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 3 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 4 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 5 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 6 * SAMPLE_Y_LANE_UNIT_BYTES,
-                dst + 7 * SAMPLE_Y_LANE_UNIT_BYTES, 1,
-                (keccakx8_state *)(void *)ys->nway_opaque);
+            shake256x8_squeezeblock_contig(
+                dst, (keccakx8_state *)(void *)ys->nway_opaque);
 #    else
             uint8_t *outp[SAMPLE_Y_LANES];
             unsigned j;
