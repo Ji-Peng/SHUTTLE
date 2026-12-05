@@ -370,9 +370,14 @@ static size_t uniform_reject_block_avx512(uint16_t *dst, size_t *cnt,
             _mm512_loadu_si512((const __m512i *)(src + 2 * in)), maskv);
         /* native unsigned (f < Q) -> 32-bit accept mask */
         __mmask32 acc = _mm512_cmplt_epu16_mask(f, qv);
-        /* compact surviving uint16 to the front of dst (ascending order)
-         */
-        _mm512_mask_compressstoreu_epi16(dst + *cnt, acc, f);
+        /* Compact the surviving uint16 to the front of a register and
+         * store all 32 lanes: the loop condition keeps dst[*cnt, *cnt+32)
+         * inside the request, and the lanes past the accepted ones are
+         * overwritten by later accepted values before the request ends.
+         * A register compress plus a plain store avoids the slow
+         * memory-destination vpcompressw. */
+        _mm512_storeu_si512((void *)(dst + *cnt),
+                            _mm512_maskz_compress_epi16(acc, f));
         *cnt += (size_t)_mm_popcnt_u32((unsigned)acc);
         in += 32;
     }
