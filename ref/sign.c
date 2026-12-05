@@ -234,6 +234,15 @@ SHUTTLE_TLS uint32_t shuttle_last_sign_attempts = 0;
 #    endif
 #endif
 
+#ifdef SHUTTLE_PROBE
+/* Opt-in parameter probe (compiled only under -DSHUTTLE_PROBE, used by
+ * test/probe_sign.c): cumulative per-thread counts of every Sign restart
+ * cause and the moments of the response squared norm at the B_v gate, so
+ * the measured restart rates can be compared with the parameter model. */
+#    include "probe.h"
+_Thread_local shuttle_probe_t shuttle_probe;
+#endif
+
 /* ===================================================================== *
  *  KeyGen  (crypto_sign_keypair) -- alg:keygen-internal                 *
  * ===================================================================== *
@@ -564,6 +573,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             compress_y(yp, y);
             PROF_STOP(PT_SAMPLE_Y, t_sy);
         }
+#ifdef SHUTTLE_PROBE
+        shuttle_probe.attempts++;
+        shuttle_probe.y_exhausted += (uint64_t)(exhausted != 0);
+#endif
         if (exhausted)
             continue;
 
@@ -669,6 +682,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             /* Step p: B_v gate on (z1, z2') -- NOT z2. */
             ok = response_norm_ok(z1, z2p);
             PROF_STOP(PT_NORMCHECK, t_nc);
+#ifdef SHUTTLE_PROBE
+            {
+                int64_t nsq = poly_array_sqnorm(z1, (unsigned)Z1LEN) +
+                              poly_array_sqnorm(z2p, (unsigned)EM);
+                double d = (double)nsq;
+                shuttle_probe.gated++;
+                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.nsq_sum += d;
+                shuttle_probe.nsq_sumsq += d * d;
+                if (nsq > shuttle_probe.nsq_max)
+                    shuttle_probe.nsq_max = nsq;
+            }
+#endif
             if (!ok)
                 continue; /* kappa already advanced */
         }
@@ -696,6 +722,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_START(t_pk);
             rc = pack_sig(sig, seedC, z1, hint);
             PROF_STOP(PT_RANS, t_pk);
+#    ifdef SHUTTLE_PROBE
+            shuttle_probe.encoded++;
+            shuttle_probe.rans_fail += (uint64_t)(rc != 0);
+#    endif
             if (rc == 0) {
                 *siglen = SIG_PACKED_BYTES;
 #    ifdef SHUTTLE_BENCH
