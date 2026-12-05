@@ -137,21 +137,21 @@ static inline void transpose4x8_store32(uint8_t *o0, uint8_t *o1,
     __m256i b1 = _mm512_extracti64x4_epi64(t1, 1);
     __m256i b3 = _mm512_extracti64x4_epi64(t3, 1);
 
-    _mm256_storeu_si256((__m256i *)o0,
+    _mm256_storeu_si256((__m256i_u *)o0,
                         _mm256_permute2x128_si256(a0, a2, 0x20));
-    _mm256_storeu_si256((__m256i *)o2,
+    _mm256_storeu_si256((__m256i_u *)o2,
                         _mm256_permute2x128_si256(a0, a2, 0x31));
-    _mm256_storeu_si256((__m256i *)o4,
+    _mm256_storeu_si256((__m256i_u *)o4,
                         _mm256_permute2x128_si256(b0, b2, 0x20));
-    _mm256_storeu_si256((__m256i *)o6,
+    _mm256_storeu_si256((__m256i_u *)o6,
                         _mm256_permute2x128_si256(b0, b2, 0x31));
-    _mm256_storeu_si256((__m256i *)o1,
+    _mm256_storeu_si256((__m256i_u *)o1,
                         _mm256_permute2x128_si256(a1, a3, 0x20));
-    _mm256_storeu_si256((__m256i *)o3,
+    _mm256_storeu_si256((__m256i_u *)o3,
                         _mm256_permute2x128_si256(a1, a3, 0x31));
-    _mm256_storeu_si256((__m256i *)o5,
+    _mm256_storeu_si256((__m256i_u *)o5,
                         _mm256_permute2x128_si256(b1, b3, 0x20));
-    _mm256_storeu_si256((__m256i *)o7,
+    _mm256_storeu_si256((__m256i_u *)o7,
                         _mm256_permute2x128_si256(b1, b3, 0x31));
 }
 
@@ -413,10 +413,10 @@ static inline void absorb_lo4_4words(__m512i s[25], size_t w,
                                      const uint8_t *p2, const uint8_t *p3)
 {
     __m256i o0, o1, o2, o3;
-    transpose4x4_ymm(_mm256_loadu_si256((const __m256i *)p0),
-                     _mm256_loadu_si256((const __m256i *)p1),
-                     _mm256_loadu_si256((const __m256i *)p2),
-                     _mm256_loadu_si256((const __m256i *)p3), &o0, &o1,
+    transpose4x4_ymm(_mm256_loadu_si256((const __m256i_u *)p0),
+                     _mm256_loadu_si256((const __m256i_u *)p1),
+                     _mm256_loadu_si256((const __m256i_u *)p2),
+                     _mm256_loadu_si256((const __m256i_u *)p3), &o0, &o1,
                      &o2, &o3);
     s[w + 0] = _mm512_xor_si512(s[w + 0], _mm512_zextsi256_si512(o0));
     s[w + 1] = _mm512_xor_si512(s[w + 1], _mm512_zextsi256_si512(o1));
@@ -439,10 +439,10 @@ static inline void extract_lo4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
                          _mm512_castsi512_si256(s[w + 2]),
                          _mm512_castsi512_si256(s[w + 3]), &v0, &v1, &v2,
                          &v3);
-        _mm256_storeu_si256((__m256i *)(o0 + 8 * w), v0);
-        _mm256_storeu_si256((__m256i *)(o1 + 8 * w), v1);
-        _mm256_storeu_si256((__m256i *)(o2 + 8 * w), v2);
-        _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
+        _mm256_storeu_si256((__m256i_u *)(o0 + 8 * w), v0);
+        _mm256_storeu_si256((__m256i_u *)(o1 + 8 * w), v1);
+        _mm256_storeu_si256((__m256i_u *)(o2 + 8 * w), v2);
+        _mm256_storeu_si256((__m256i_u *)(o3 + 8 * w), v3);
     }
     for (; w < nwords; ++w) {
         const uint8_t *p = (const uint8_t *)&s[w];
@@ -475,10 +475,10 @@ static inline void extract_hi4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
                          _mm512_extracti64x4_epi64(s[w + 2], 1),
                          _mm512_extracti64x4_epi64(s[w + 3], 1), &v0, &v1,
                          &v2, &v3);
-        _mm256_storeu_si256((__m256i *)(o0 + 8 * w), v0);
-        _mm256_storeu_si256((__m256i *)(o1 + 8 * w), v1);
-        _mm256_storeu_si256((__m256i *)(o2 + 8 * w), v2);
-        _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
+        _mm256_storeu_si256((__m256i_u *)(o0 + 8 * w), v0);
+        _mm256_storeu_si256((__m256i_u *)(o1 + 8 * w), v1);
+        _mm256_storeu_si256((__m256i_u *)(o2 + 8 * w), v2);
+        _mm256_storeu_si256((__m256i_u *)(o3 + 8 * w), v3);
     }
     for (; w < nwords; ++w) {
         const uint8_t *p = (const uint8_t *)&s[w];
