@@ -170,6 +170,48 @@ class Shuttle:
             c[j] = 1
         return c
 
+    def tree_hash4(self, root_tag, leaf_tag, x, outlen):
+        """Four-leaf SHAKE256 tree (sign.c tree_hash4, SHA3_MODE):
+        d_i = SHAKE256(leaf_tag || LE8(i) || x_i, cv), cv = min(2*lambda/8,
+        64); out = SHAKE256(root_tag || d_0 || .. || d_3, outlen)."""
+        cv = min(self.p["CHALLENGESEEDBYTES"], 64)
+        assert len(x) % 4 == 0
+        L = len(x) // 4
+        digs = b"".join(
+            self._xof256_once(bytes([leaf_tag, i]) + bytes(x[i * L:(i + 1) * L]),
+                              cv)
+            for i in range(4))
+        return self._xof256_once(bytes([root_tag]) + digs, outlen)
+
+    def hash_pk(self, pk):
+        """tr = HashPK(pk): flat 0x05||pk (NGCC), four-leaf tree (SHA3)."""
+        n = self.p["CHALLENGESEEDBYTES"]
+        if self.sha3:
+            return self.tree_hash4(0x05, 0x0A, pk, n)
+        return self._xof256_once(bytes([0x05]) + bytes(pk), n)
+
+    def hash_ch(self, enc, mu):
+        """seed_c = HashCh(EncodeCom || mu): flat 0x04||.. (NGCC), four-leaf
+        tree over EncodeCom || mu (SHA3)."""
+        n = self.p["CHALLENGESEEDBYTES"]
+        if self.sha3:
+            return self.tree_hash4(0x04, 0x0B, bytes(enc) + bytes(mu), n)
+        return self._xof256_once(bytes([0x04]) + bytes(enc) + bytes(mu), n)
+
+    def irs_coins(self, seedY):
+        """IRS coins (irs.c irs_coins).  NGCC: one 0x09||seed_y stream of
+        TAU*18 bytes.  SHA3: four SHAKE256 lanes 0x09||seed_y||LE16(i) of
+        ceil(TAU/4)*18 bytes each, concatenated in lane order."""
+        p = self.p
+        if not self.sha3:
+            return self._xof256_once(bytes([0x09]) + bytes(seedY),
+                                     p["TAU"] * 18)
+        lane = (p["TAU"] + 3) // 4 * 18
+        return b"".join(
+            self._xof256_once(bytes([0x09]) + bytes(seedY)
+                              + i.to_bytes(2, "little"), lane)
+            for i in range(4))
+
     def sample_y(self, seedY):
         """(y, exhausted) = SampleY: KVEC*n wide-Gaussian coeffs over 16
         lanes and the OR of the lanes' pool-exhaustion flags."""
@@ -244,7 +286,7 @@ class Shuttle:
                 continue                                 # (K4) loop, kappa++
             # Steps 11-13: pkEncode, HashPK(tr), skEncode.
             pk = self.pack.pack_pk(seedA, b)
-            tr = self._xof256_once(bytes([0x05]) + pk, p["CHALLENGESEEDBYTES"])
+            tr = self.hash_pk(pk)
             sk = self.pack.pack_sk(seedA, b, masterK, tr, s, ep)
             return pk, sk
         raise RuntimeError("keygen: norm window never accepted")
@@ -282,12 +324,9 @@ class Shuttle:
                       for j in range(EM)]
             # seed_c = HashCh(0x04 || EncodeCom(w_h, w_0) || mu).
             enc = self.pack.encode_com_vec(comY_h, comY_0)
-            seedC = self._xof256_once(bytes([0x04]) + enc + bytes(mu),
-                                      p["CHALLENGESEEDBYTES"])
+            seedC = self.hash_ch(enc, mu)
             c = self.sample_c(seedC)
-            # FRESH IRS ctx: 0x09 || seed_y; bulk draw TAU*18.
-            irs_buf = self._xof256_once(bytes([0x09]) + bytes(seedY),
-                                        p["TAU"] * 18)
+            irs_buf = self.irs_coins(seedY)
             z_tilde = self.irs.reject_sample(irs_buf, y, c, sk_tilde)
             z = self.rnd.compress_y(z_tilde)
             z1 = [z[j] for j in range(Z1LEN)]
@@ -326,7 +365,7 @@ class Shuttle:
         if dec is None:
             return False
         seedC, z1, hint = dec
-        tr = self._xof256_once(bytes([0x05]) + pk, p["CHALLENGESEEDBYTES"])
+        tr = self.hash_pk(pk)
         mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
                                p["CHALLENGESEEDBYTES"])
         c = self.sample_c(seedC)
@@ -336,8 +375,7 @@ class Shuttle:
         comY_tilde = self.rnd.mat_mul_z1_2q(z1, c, bhat, Ahat)
         comY_h, z2p = self.rnd.use_hint(hint, comY_tilde, comY0p0)
         enc = self.pack.encode_com_vec(comY_h, comY0p_pad(comY0p0, EM, n))
-        seedCp = self._xof256_once(bytes([0x04]) + enc + bytes(mu),
-                                   p["CHALLENGESEEDBYTES"])
+        seedCp = self.hash_ch(enc, mu)
         return (bytes(seedCp) == bytes(seedC)
                 and self.rnd.response_norm_ok(z1, z2p))
 

@@ -100,9 +100,18 @@ endif
 # irs.c bulk fill is the plain scalar xof256_squeeze (N-way path #if'd out),
 # so no extra source is required.
 ifeq ($(MODE),SHA3)
-IRS_NWAY_SRC =
+# The SHA3 IRS coins and the test_xof lane check use the four-lane SHAKE256
+# (shake256_lanes4), whose SIMD body sits with the N-way kernels.
+IRS_NWAY_SRC = $(NWAY_XOF)
 else
 IRS_NWAY_SRC = auxfunc_avx2.c
+endif
+
+# test_xof checks shake256_lanes4 under SHA3 (SIMD body in NWAY_XOF).
+ifeq ($(MODE),SHA3)
+LANES_SRC = $(NWAY_XOF)
+else
+LANES_SRC =
 endif
 
 # Per-test source lists (POSIX-sh strings).  Identical scalar source lists to
@@ -113,7 +122,7 @@ endif
 # correctness driver (real test/ source, not in ref).
 SH_SRCS = \
 't_params=' \
-"test_xof=$(XOF_SRCS)" \
+"test_xof=$(XOF_SRCS) $(LANES_SRC)" \
 'test_sm3xof=sm3xof.c ../ref/drng.c' \
 't_reduce=reduce.c' \
 'test_ntt=reduce.c poly_ntt.c' \
@@ -151,9 +160,9 @@ NTTGEN   = ../tools/ntt
 KAT_128_NGCC = 17984380744098568483
 KAT_256_NGCC = 12983574692872071337
 KAT_512_NGCC = 9575835198094288901
-KAT_128_SHA3 = 14920533905319822259
-KAT_256_SHA3 = 12633886135405776852
-KAT_512_SHA3 = 9999635194028989248
+KAT_128_SHA3 = 9474270199720333199
+KAT_256_SHA3 = 16489680417775399227
+KAT_512_SHA3 = 3138565212745572264
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 
 .PHONY: all check check-kat check-ydist check-no-avx512 check-refill check-consts sm3-test \

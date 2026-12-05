@@ -257,6 +257,11 @@
 #define DS_SAMPLE_C 0x07       /* SampleC                        */
 #define DS_SAMPLE_Y 0x08       /* SampleY (seed_y)               */
 #define DS_IRS 0x09            /* IRS / R / SamplerU (seed_y)    */
+/* SHA3_MODE tree-hash leaves (sign.c tree_hash4): the HashPK and HashCh
+ * inputs are split over four SHAKE256 leaves whose digests feed a root
+ * call under the DS_HASH_PK / DS_HASH_CH tag.  Unused under NGCC_MODE. */
+#define DS_HASH_PK_LEAF 0x0A /* HashPK leaf (SHA3_MODE)        */
+#define DS_HASH_CH_LEAF 0x0B /* HashCh leaf (SHA3_MODE)        */
 
 /* ============================================================= *
  *  Shared sampler / convolution constants (no #if)             *

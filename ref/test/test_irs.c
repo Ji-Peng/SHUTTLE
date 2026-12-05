@@ -31,6 +31,9 @@
 #include "params.h"
 #include "sampler_u.h"
 #include "symmetric.h"
+#if defined(SHA3_MODE)
+#    include "fips202.h"
+#endif
 
 /* TEST-ONLY: the high-precision oracles below use GNU __int128 (to mirror
  * the impl's u Q-form bit-exactly) and long double.  __int128 is a
@@ -487,26 +490,72 @@ static void shift_oracle(poly v[KVEC], const poly sk[KVEC], unsigned j)
  * differs from the old per-transition two-squeeze structure (re-recorded
  * KAT); under SHA3 the rate-buffered Keccak squeeze makes the two
  * byte-identical. */
-#define ORACLE_IRS_BULK_BYTES ((size_t)TAU * 18)
-static void irs_oracle_bulk_fill(xof_ctx *ctx, uint8_t *buf)
+/* The IRS coins restated from their definition (irs.h, THE IRS COINS),
+ * with scalar one-shot calls: NGCC one 0x09||seed_y stream of 18*tau
+ * bytes; SHA3 four SHAKE256 lanes 0x09||seed_y||LE16(i) of ceil(tau/4)*18
+ * bytes each, concatenated in lane order. */
+#define ORACLE_LANE_BYTES ((((size_t)TAU + 3) / 4) * 18)
+#if defined(SHA3_MODE)
+#    define ORACLE_IRS_BULK_BYTES (4 * ORACLE_LANE_BYTES)
+#else
+#    define ORACLE_IRS_BULK_BYTES ((size_t)TAU * 18)
+#endif
+static void irs_oracle_coins(const uint8_t seed_y[SECRETSEEDBYTES],
+                             uint8_t *buf)
 {
-    xof256_squeeze(ctx, buf, ORACLE_IRS_BULK_BYTES);
+#if defined(SHA3_MODE)
+    uint8_t in[1 + SECRETSEEDBYTES + 2];
+    unsigned i;
+    in[0] = 0x09;
+    memcpy(in + 1, seed_y, SECRETSEEDBYTES);
+    for (i = 0; i < 4; i++) {
+        in[1 + SECRETSEEDBYTES] = (uint8_t)i;
+        in[2 + SECRETSEEDBYTES] = 0;
+        shake256(buf + i * ORACLE_LANE_BYTES, ORACLE_LANE_BYTES, in,
+                 sizeof in);
+    }
+#else
+    xof_ctx ctx;
+    irs_ctx_init(&ctx, seed_y);
+    xof256_squeeze(&ctx, buf, ORACLE_IRS_BULK_BYTES);
+#endif
+}
+
+/* irs_coins == the restated definition, for a few seeds. */
+static int test_irs_coins(void)
+{
+    uint8_t seed_y[SECRETSEEDBYTES];
+    uint8_t got[IRS_COIN_BYTES], want[ORACLE_IRS_BULK_BYTES];
+    int fail = 0;
+    unsigned r;
+    _Static_assert(IRS_COIN_BYTES == ORACLE_IRS_BULK_BYTES,
+                   "coin buffer length");
+    for (r = 0; r < 4; r++) {
+        fill_seed(seed_y, SECRETSEEDBYTES, (uint8_t)(0x31 + r));
+        irs_coins(got, seed_y);
+        irs_oracle_coins(seed_y, want);
+        if (memcmp(got, want, sizeof want) != 0) {
+            printf("    irs_coins != definition (seed %u)\n", r);
+            fail = 1;
+        }
+    }
+    return fail;
 }
 
 /* Reference RejectSample using the SAME R2LN2_QF/__int128 interval logic
  * but written independently (ascending j, V once, sign-normalize, 15
  * pairs).  Draws the single bulk buffer then slices 18 bytes per
  * transition. */
-static void reject_sample_oracle(xof_ctx *ctx, poly z[KVEC],
-                                 const poly y[KVEC], const poly *c,
-                                 const poly sk[KVEC])
+static void reject_sample_oracle(const uint8_t seed_y[SECRETSEEDBYTES],
+                                 poly z[KVEC], const poly y[KVEC],
+                                 const poly *c, const poly sk[KVEC])
 {
     poly v[KVEC];
     int64_t V = 0;
     unsigned i, k, j;
     uint8_t buf[ORACLE_IRS_BULK_BYTES];
     size_t cur = 0;
-    irs_oracle_bulk_fill(ctx, buf);
+    irs_oracle_coins(seed_y, buf);
     for (i = 0; i < KVEC; ++i)
         for (k = 0; k < N; ++k) {
             int64_t cc = sk[i].coeffs[k];
@@ -567,7 +616,7 @@ static int test_reject_sample(void)
     uint8_t seed_y[SECRETSEEDBYTES];
     poly sk[KVEC], y[KVEC], c;
     poly z1[KVEC], z2[KVEC], zref[KVEC];
-    xof_ctx ctx;
+    uint8_t coins[IRS_COIN_BYTES];
 
     fill_seed(seed_y, SECRETSEEDBYTES, 0x21);
     build_sk_tilde(sk, 0x05);
@@ -581,18 +630,17 @@ static int test_reject_sample(void)
     }
 
     /* determinism: same (seed_y,c,sk) -> same z. */
-    irs_ctx_init(&ctx, seed_y);
-    reject_sample(&ctx, z1, y, &c, sk);
-    irs_ctx_init(&ctx, seed_y);
-    reject_sample(&ctx, z2, y, &c, sk);
+    irs_coins(coins, seed_y);
+    reject_sample(coins, z1, y, &c, sk);
+    irs_coins(coins, seed_y);
+    reject_sample(coins, z2, y, &c, sk);
     if (!polyvec_eq(z1, z2)) {
         printf("    reject_sample NOT deterministic\n");
         fail = 1;
     }
 
     /* matches the independent reference oracle. */
-    irs_ctx_init(&ctx, seed_y);
-    reject_sample_oracle(&ctx, zref, y, &c, sk);
+    reject_sample_oracle(seed_y, zref, y, &c, sk);
     if (!polyvec_eq(z1, zref)) {
         printf("    reject_sample != reference oracle\n");
         fail = 1;
@@ -612,7 +660,6 @@ static int test_reject_sample(void)
         unsigned i, k, j;
         poly v[KVEC];
         int64_t V = 0;
-        xof_ctx cx;
         uint8_t buf[ORACLE_IRS_BULK_BYTES];
         size_t cur = 0;
         memset(cp, 0, sizeof cp);
@@ -622,8 +669,7 @@ static int test_reject_sample(void)
                 V += cc * cc;
             }
         memcpy(acc, y, KVEC * sizeof(poly));
-        irs_ctx_init(&cx, seed_y);
-        irs_oracle_bulk_fill(&cx, buf);
+        irs_oracle_coins(seed_y, buf);
         for (j = 0; j < N; ++j) {
             if (c.coeffs[j] != 1)
                 continue;
@@ -706,7 +752,7 @@ static int test_ascending_j(void)
     uint8_t seed_y[SECRETSEEDBYTES];
     poly sk[KVEC], y[KVEC], c1, c2;
     poly z1[KVEC], z2[KVEC];
-    xof_ctx ctx;
+    uint8_t coins[IRS_COIN_BYTES];
     unsigned k;
     fill_seed(seed_y, SECRETSEEDBYTES, 0x2A);
     build_sk_tilde(sk, 0x0A);
@@ -721,10 +767,9 @@ static int test_ascending_j(void)
     /* sanity: shuffle the *iteration* in the oracle would change nothing;
      * we assert reject_sample uses ascending j by comparing to an oracle
      * that scans ascending. */
-    irs_ctx_init(&ctx, seed_y);
-    reject_sample(&ctx, z1, y, &c1, sk);
-    irs_ctx_init(&ctx, seed_y);
-    reject_sample(&ctx, z2, y, &c2, sk);
+    irs_coins(coins, seed_y);
+    reject_sample(coins, z1, y, &c1, sk);
+    reject_sample(coins, z2, y, &c2, sk);
     if (!polyvec_eq(z1, z2)) {
         printf("    ascending-j: identical support gave different z\n");
         fail = 1;
@@ -878,6 +923,7 @@ int main(void)
            test_sampleru_uniform());
     report("(a) sampler_u_x2 == 2x scalar", test_sampleru_x2());
     report("(b) 2 r^2 ln2 restore constant", test_restore_constant());
+    report("(c0) irs_coins matches its definition", test_irs_coins());
     report("(c) reject_sample determinism+oracle+identity",
            test_reject_sample());
     report("(c) ascending-j support-only", test_ascending_j());

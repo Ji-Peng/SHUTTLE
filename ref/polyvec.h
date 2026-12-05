@@ -147,17 +147,29 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
 
 /* Per-squeeze block size for SampleC (single source of truth across
  * ref/avx2/avx512; derived and verified by tools/gen_draw_sizes.py).
- * ceil(1.25 * TAU * BN) rounded up to XOF_SQUEEZE_GRANULARITY_BYTES:
- *   NGCC (gran=128): 128 / 256 / 384 bytes (modes 128 / 256 / 512)
- *   SHA3 (gran=168): 168 / 168 / 336 bytes (modes 128 / 256 / 512)
+ *
+ * NGCC: ceil(1.25 * TAU * BN) rounded up to the squeeze granularity, 128 /
+ * 256 / 384 bytes (modes 128 / 256 / 512).  Each squeeze is one SM3
+ * Generate, so the size is byte-determining.
+ *
+ * SHA3: one SHAKE256 block (136 bytes).  The SHAKE squeeze is one
+ * continuous stream, so the draw size never changes the bytes, only how
+ * many permutations are computed ahead of the Fisher-Yates loop; one block
+ * per draw computes no block that the loop does not read.
+ *
  * Guarded by #ifndef so unit tests can override to force continuation
  * shortfalls. */
 #define SAMPLEC_DRAW_RAW (((size_t)TAU * (size_t)BN * 5u + 3u) / 4u)
 #ifndef SAMPLEC_DRAW
-#    define SAMPLEC_DRAW                                                    \
-        (((SAMPLEC_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
-          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
-         (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
+#    if defined(SHA3_MODE)
+#        define SAMPLEC_DRAW ((size_t)SHAKE256_RATE)
+#    else
+#        define SAMPLEC_DRAW                                              \
+            (((SAMPLEC_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - \
+               1u) /                                                      \
+              (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                    \
+             (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
+#    endif
 #endif
 
 /* ===================================================================== *

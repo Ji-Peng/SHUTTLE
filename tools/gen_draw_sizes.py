@@ -21,8 +21,12 @@ tools/pyref/xof_ref.py):
   SAMPLEC_DRAW:
       raw          = ceil(1.25 * TAU * BN)
                    = ceil(5 * TAU * BN / 4)
-      SAMPLEC_DRAW = ceil_to(raw, granularity)
-      (Note: ceil(1.25 * exact_mean_bytes) rounds identically for all modes.)
+      SAMPLEC_DRAW = ceil_to(raw, granularity)          (NGCC_MODE)
+      SAMPLEC_DRAW = SHAKE256_RATE = 136               (SHA3_MODE)
+      (Note: ceil(1.25 * exact_mean_bytes) rounds identically for all modes.
+      Under SHA3_MODE the SHAKE squeeze is one continuous stream, so the draw
+      size never changes the bytes; one SHAKE256 block per draw computes no
+      block the Fisher-Yates loop does not read.)
 
 Also reports exact Binomial (ExpandA) and dynamic-programming (SampleC)
 shortfall probabilities so the safety margin of the first squeeze is verified.
@@ -38,6 +42,7 @@ GRANULARITIES = {
     "NGCC": 128,
     "SHA3": 168,
 }
+SHAKE256_RATE = 136
 
 # Primary parameters verbatim from ref/params.h (cross-checked below).
 SETS = {
@@ -187,6 +192,8 @@ def derive_mode(mode, p):
         assert c_new == c_new_from_mean, (
             f"SampleC mismatch for mode {mode} {xof}: {c_new} != {c_new_from_mean}"
         )
+        if xof == "SHA3":
+            c_new = SHAKE256_RATE
         c_p = samplec_shortfall_prob(n, tau, dn_bits, c_new // bn)
         res["samplec"][xof] = dict(old=c_old, new=c_new, p=c_p)
     return res
