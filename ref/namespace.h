@@ -141,6 +141,8 @@
 #    define noise_magnitude_batch SHUTTLE_NAMESPACE(noise_magnitude_batch)
 #    define gauss_pool_load SHUTTLE_NAMESPACE(gauss_pool_load)
 #    define gauss_finalize_batch SHUTTLE_NAMESPACE(gauss_finalize_batch)
+#    define gauss_minibatch_avx512 \
+        SHUTTLE_NAMESPACE(gauss_minibatch_avx512)
 /* ---- sampler-wiring group (polyvec.c + sampler.c) ---- */
 #    define expand_seeds SHUTTLE_NAMESPACE(expand_seeds)
 #    define expand_signing_seeds SHUTTLE_NAMESPACE(expand_signing_seeds)

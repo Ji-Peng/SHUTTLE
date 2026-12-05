@@ -368,4 +368,10 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
                          const uint64_t *thr, const uint8_t *rej,
                          const uint8_t *signs, gauss_pool *pool);
 
+#if defined(USE_AVX512_SAMPLER)
+int gauss_minibatch_avx512(int32_t *r, size_t *coefcnt, size_t len,
+                           const uint8_t *batch, const uint8_t *signs,
+                           gauss_pool *pool);
+#endif
+
 #endif /* SHUTTLE_SAMPLER_H */

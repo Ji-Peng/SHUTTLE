@@ -114,9 +114,21 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
 #define SAMPLE_Y_STREAM_BUF \
     (2u * (size_t)SAMPLE_Y_UNIT_BYTES + (size_t)SAMPLE_Y_MAX_REQ + 64u)
 
+#if defined(USE_AVX512_XOF_NWAY)
+#    if defined(SHA3_MODE)
+#        define SAMPLE_Y_NWAY_U64S 200
+#    else
+#        define SAMPLE_Y_NWAY_U64S 336
+#    endif
+#endif
+
 typedef struct {
+#if defined(USE_AVX512_XOF_NWAY)
+    uint64_t nway_opaque[SAMPLE_Y_NWAY_U64S] __attribute__((aligned(64)));
+#else
     xof_ctx lanes[SAMPLE_Y_LANES];
     unsigned next_lane;
+#endif
     size_t pos;   /* offset of first unread byte in buf */
     size_t avail; /* unread bytes starting at buf + pos */
     uint8_t buf[SAMPLE_Y_STREAM_BUF];

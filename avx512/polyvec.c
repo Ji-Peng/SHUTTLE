@@ -877,10 +877,69 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 
 /* ===================================================================== *
  *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
- * ===================================================================== */
+ * ===================================================================== *
+ * Under USE_AVX512_XOF_NWAY, all SAMPLE_Y_LANES sub-streams (8 SHAKE256
+ * lanes in SHA3_MODE, 16 SM3 XOF lanes in NGCC default mode) are absorbed
+ * and squeezed together in whole SAMPLE_Y_UNIT_BYTES lane-major units
+ * (8 x 136 = 1088 B in SHA3_MODE, 16 x 128 = 2048 B in NGCC mode). */
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+_Static_assert(SAMPLE_Y_LANES == XOF_LANES_AVX512,
+               "SampleY lane count matches XOF_LANES_AVX512");
+_Static_assert(sizeof(xof_ctx_avx512) <=
+                   sizeof(((sample_y_stream *)0)->nway_opaque),
+               "sample_y_stream nway_opaque fits xof_ctx_avx512");
+#endif
+
 void sample_y_stream_init(sample_y_stream *ys,
                           const uint8_t seedY[SECRETSEEDBYTES])
 {
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+#    if defined(SHA3_MODE)
+    /* Gather-free broadcast absorb of 0x08 || seedY || LE8(j), j = 0..7,
+     * directly into the 8-way Keccak state: the domain tag, seed, 0x1F
+     * pad, and 0x80 rate-end bit are identical across all 8 lanes; only
+     * byte (1 + SECRETSEEDBYTES) varies with j. */
+    uint8_t blk[SHAKE256_RATE];
+    keccakx8_state *st = (keccakx8_state *)(void *)ys->nway_opaque;
+    int i;
+
+    _Static_assert((SECRETSEEDBYTES % 8) == 0 &&
+                       (2 + SECRETSEEDBYTES) < SHAKE256_RATE,
+                   "SampleY SHAKE256 input fits one block with aligned j");
+    memset(blk, 0, sizeof(blk));
+    blk[0] = DS_SAMPLE_Y;
+    memcpy(blk + 1, seedY, SECRETSEEDBYTES);
+    blk[2 + SECRETSEEDBYTES] = 0x1Fu;
+    blk[SHAKE256_RATE - 1] |= 0x80u;
+    for (i = 0; i < SHAKE256_RATE / 8; i++) {
+        st->s[i] = _mm512_set1_epi64((long long)load_le64(blk + 8 * i));
+    }
+    st->s[SECRETSEEDBYTES / 8] = _mm512_or_si512(
+        st->s[SECRETSEEDBYTES / 8],
+        _mm512_set_epi64(7LL << 8, 6LL << 8, 5LL << 8, 4LL << 8, 3LL << 8,
+                         2LL << 8, 1LL << 8, 0LL));
+    for (i = SHAKE256_RATE / 8; i < 25; i++) {
+        st->s[i] = _mm512_setzero_si512();
+    }
+    shuttle_zeroize(blk, sizeof(blk));
+#    else
+    uint8_t nonces[SAMPLE_Y_LANES][1 + SECRETSEEDBYTES + 1];
+    const uint8_t *ptrs[SAMPLE_Y_LANES];
+    unsigned j;
+
+    for (j = 0; j < SAMPLE_Y_LANES; j++) {
+        nonces[j][0] = DS_SAMPLE_Y;
+        memcpy(nonces[j] + 1, seedY, SECRETSEEDBYTES);
+        nonces[j][1 + SECRETSEEDBYTES] = (uint8_t)j;
+        ptrs[j] = nonces[j];
+    }
+    xof256_avx512_init((xof_ctx_avx512 *)(void *)ys->nway_opaque, ptrs,
+                       sizeof(nonces[0]));
+    shuttle_zeroize(nonces, sizeof(nonces));
+#    endif
+    ys->pos = 0;
+    ys->avail = 0;
+#else
     uint8_t in[1 + SECRETSEEDBYTES + 1];
     unsigned j;
     in[0] = DS_SAMPLE_Y;
@@ -893,10 +952,51 @@ void sample_y_stream_init(sample_y_stream *ys,
     ys->next_lane = 0;
     ys->pos = 0;
     ys->avail = 0;
+#endif
 }
 
 void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
 {
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+    while (ys->avail < need) {
+        uint8_t *dst;
+        if (ys->pos + ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES >
+            sizeof(ys->buf)) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
+        }
+        dst = ys->buf + ys->pos + ys->avail;
+        {
+            PROF_START(ts);
+#    if defined(SHA3_MODE)
+            shake256x8_squeezeblocks(
+                dst + 0 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 1 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 2 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 3 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 4 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 5 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 6 * SAMPLE_Y_LANE_UNIT_BYTES,
+                dst + 7 * SAMPLE_Y_LANE_UNIT_BYTES, 1,
+                (keccakx8_state *)(void *)ys->nway_opaque);
+#    else
+            uint8_t *outp[SAMPLE_Y_LANES];
+            unsigned j;
+            for (j = 0; j < SAMPLE_Y_LANES; j++) {
+                outp[j] =
+                    dst + (size_t)j * (size_t)SAMPLE_Y_LANE_UNIT_BYTES;
+            }
+            xof256_avx512_squeeze(
+                (xof_ctx_avx512 *)(void *)ys->nway_opaque, outp,
+                SAMPLE_Y_LANE_UNIT_BYTES);
+#    endif
+            PROF_SQ(SAMPLE_Y_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
+        }
+        ys->avail += SAMPLE_Y_UNIT_BYTES;
+    }
+#else
     while (ys->avail < need) {
         if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
             sizeof(ys->buf)) {
@@ -914,6 +1014,7 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);
         ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
+#endif
 }
 
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
@@ -923,11 +1024,16 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     const size_t sign_bytes = (total + 7u) / 8u;
     size_t coefcnt = 0;
     size_t batches = 0;
+    gauss_pool pool;
+    int exhausted;
+#if defined(PROF_TIME) || defined(PROF_RAND) ||              \
+    !(defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
+      defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
+      defined(__BMI2__) && defined(__POPCNT__))
     int32_t x[GAUSS_BATCH];
     uint8_t yv[GAUSS_BATCH];
     uint64_t thr[GAUSS_BATCH];
-    gauss_pool pool;
-    int exhausted;
+#endif
 
     if (total > (size_t)KVEC * (size_t)N)
         return 1;
@@ -951,6 +1057,14 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
         batch = ys->buf + ys->pos;
 
+#if !(defined(PROF_TIME) || defined(PROF_RAND)) &&         \
+    defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
+    defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
+    defined(__BMI2__) && defined(__POPCNT__)
+        consumed = gauss_minibatch_avx512(dst, &coefcnt, total, batch,
+                                          signs, &pool);
+        (void)consumed;
+#else
         {
             PROF_START(tb);
             sampler_sigma2(x, batch, &pool);
@@ -978,6 +1092,7 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
             (void)consumed;
             PROF_STOP(PT_G_FINAL, tf);
         }
+#endif
 
         ys->pos += SAMPLE_Y_BATCH_BYTES;
         ys->avail -= SAMPLE_Y_BATCH_BYTES;
@@ -986,9 +1101,14 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
 
     exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
+#if defined(PROF_TIME) || defined(PROF_RAND) ||              \
+    !(defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
+      defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
+      defined(__BMI2__) && defined(__POPCNT__))
     shuttle_zeroize(x, sizeof(x));
     shuttle_zeroize(yv, sizeof(yv));
     shuttle_zeroize(thr, sizeof(thr));
+#endif
     shuttle_zeroize(&pool, sizeof(pool));
     return exhausted;
 }
