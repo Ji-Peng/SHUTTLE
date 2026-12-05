@@ -162,10 +162,11 @@ def emit_table(name, syms, freqs, prob_bits=PROB_BITS):
              name, prob_scale, _fmt_rows(slot)))
 
 
-def emit_esym(var_name, syms, freqs, prob_bits=PROB_BITS):
-    """Render compile-time static const rans_esym[N] for ref/rans.c."""
+def emit_esym_entries(syms, freqs, prob_bits=PROB_BITS):
+    """Build packed rans_esym initializer strings for one model."""
     prob_scale = 1 << prob_bits
-    n = len(syms)
+    assert prob_bits == 12 and RANS_L == (1 << 23), (
+        "q-lookahead f7m1 layout requires prob_bits=12 and L=2^23")
     cdf = [0]
     for f in freqs:
         cdf.append(cdf[-1] + f)
@@ -174,20 +175,38 @@ def emit_esym(var_name, syms, freqs, prob_bits=PROB_BITS):
     for start, f in zip(cdf, freqs):
         rc, sh, bi = rans_sym_init(start, f, prob_scale=prob_scale)
         verify_sym(start, f, rc, sh, bi, prob_bits=prob_bits)
-        x_max = ((RANS_L >> prob_bits) << 8) * f
+        f7m1 = (f << 7) - 1
         m_freq = prob_scale - f
-        rsh32 = 32 + sh
-        assert 0 <= x_max <= 0xFFFFFFFF
-        assert 0 <= bi <= 0xFFFFFFFF
+        if f == 1:
+            rc_e = 0x80000000
+            rsh32 = 31
+            bi_e = start
+        else:
+            assert bi == start
+            rc_e = rc
+            rsh32 = 32 + sh
+            bi_e = bi
+        assert 0 <= f7m1 <= 0xFFFFFFFF
+        assert 0 <= bi_e <= 0xFFFFFFFF
         assert 0 <= m_freq <= 0xFFFF
-        assert 32 <= rsh32 <= 63
+        assert 31 <= rsh32 <= 63
         entries.append(
-            "{%uu, %uu, %uu, %uu, %uu}" % (x_max, rc, bi, m_freq, rsh32))
+            "{%uu, %uu, %uu, %uu, %uu}" % (f7m1, rc_e, bi_e, m_freq, rsh32))
+    return entries
+
+
+def emit_esym_unified(q0syms, q0freq, qssyms, qsfreq, hsyms, hfreq,
+                      prob_bits=PROB_BITS):
+    """Render unified static const rans_all_esym[Q0+Qs+H] for ref/rans.c."""
+    entries = (emit_esym_entries(q0syms, q0freq, prob_bits=prob_bits)
+               + emit_esym_entries(qssyms, qsfreq, prob_bits=prob_bits)
+               + emit_esym_entries(hsyms, hfreq, prob_bits=prob_bits))
+    assert len(entries) <= 256, "unified slot index must fit in uint8_t"
     rows = []
     for i in range(0, len(entries), 2):
         rows.append("    " + ", ".join(entries[i:i + 2]) + ",")
-    return ("static const rans_esym %s[%d] = {\n%s\n};\n" %
-            (var_name, n, "\n".join(rows)))
+    return ("static const rans_esym rans_all_esym[%d] = {\n%s\n};\n" %
+            (len(entries), "\n".join(rows)))
 
 
 def emit_dsym(var_name, syms, freqs, prob_bits=PROB_BITS):
@@ -375,9 +394,8 @@ def main(argv=None):
         dhead = "#if" if not dsym_blocks else "#elif"
         esym_blocks.append(
             "%s SHUTTLE_MODE == %s\n" % (dhead, sec)
-            + emit_esym("rans_q0_esym", q0syms, q0freq, prob_bits=prob_bits)
-            + emit_esym("rans_qs_esym", qssyms, qsfreq, prob_bits=prob_bits)
-            + emit_esym("rans_hint_esym", hsyms, hfreq, prob_bits=prob_bits))
+            + emit_esym_unified(q0syms, q0freq, qssyms, qsfreq, hsyms, hfreq,
+                                prob_bits=prob_bits))
         dsym_blocks.append(
             "%s SHUTTLE_MODE == %s\n" % (dhead, sec)
             + emit_dsym("rans_q0_dsym", q0syms, q0freq, prob_bits=prob_bits)

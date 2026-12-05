@@ -58,13 +58,18 @@ static void check_table(const char *nm, int lo, int n,
 
     /* T1 */
     for (s = 0; s < n; s++) {
-        uint32_t want_xmax = ((RANS_L >> PB) << 8) * (uint32_t)freq[s];
-        if (freq[s] < 1 || cdf[s] != sum)
+        uint32_t want_f7m1 = ((uint32_t)freq[s] << 7) - 1u;
+        uint32_t want_rcp = (freq[s] == 1) ? 0x80000000u : rcp[s];
+        uint16_t want_rsh32 =
+            (freq[s] == 1) ? 31u : (uint16_t)(32u + rsh[s]);
+        uint32_t want_hbias =
+            (freq[s] == 1) ? (cdf[s] + PSCALE - 1u) : cdf[s];
+        if (freq[s] < 1 || cdf[s] != sum || bias[s] != want_hbias)
             fail("freq/cdf", nm, s, sum);
-        if (et[s].x_max != want_xmax || et[s].rcp != rcp[s] ||
-            et[s].bias != bias[s] || et[s].m_freq != PSCALE - freq[s] ||
-            et[s].rsh32 != 32u + rsh[s])
-            fail("encode entry", nm, s, et[s].x_max);
+        if (et[s].f7m1 != want_f7m1 || et[s].rcp != want_rcp ||
+            et[s].bias != cdf[s] || et[s].m_freq != PSCALE - freq[s] ||
+            et[s].rsh32 != want_rsh32)
+            fail("encode entry", nm, s, et[s].f7m1);
         sum += freq[s];
     }
     if (sum != PSCALE || cdf[n] != PSCALE)
@@ -93,8 +98,8 @@ static void check_table(const char *nm, int lo, int n,
             uint32_t val = e & (PSCALE - 1);
             uint32_t d = rans_dsym_freq(dt[val]) * (e >> PB) +
                          rans_dsym_bias(dt[val]);
-            if (e != want || !rans_state_in_range(e) || d != x ||
-                rans_dsym_sym(dt[val]) != lo + s)
+            if (e != want || !rans_state_in_range(e) || (e >> PB) != q ||
+                d != x || rans_dsym_sym(dt[val]) != lo + s)
                 fail("encode/decode step", nm, s, (unsigned long)x);
             cnt++;
         }
