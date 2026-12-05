@@ -35,6 +35,7 @@
  */
 #include "irs.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -336,11 +337,17 @@ static inline int32_t irs_hsum32(irs_vec v)
 _Static_assert(N % (2 * IRS_VEC) == 0,
                "N is a whole number of 2x-unrolled int16 vectors");
 
-/* 64-byte alignment keeps every z16 row access inside whole cache lines
- * (the window loads at public offsets are unaligned by design). */
+/* One row per component: the window table followed by the z row.  Rows
+ * are contiguous, so the pass kernels walk all components as one flat
+ * stream (see irs_flat_off).  64-byte alignment keeps every z row access
+ * inside whole cache lines (the window loads at public offsets are
+ * unaligned by design). */
 typedef struct {
-    int16_t z[KVEC][N];
-    int16_t ext[KVEC][2 * N];
+    int16_t ext[2 * N];
+    int16_t z[N];
+} irs_row;
+typedef struct {
+    irs_row row[KVEC];
 } __attribute__((aligned(64))) irs_state;
 
 /* Collect ascending indices j where c->coeffs[j] == 1.
@@ -378,22 +385,18 @@ static inline unsigned int irs_collect_jl(unsigned short jl[N],
     return cnt;
 }
 
-/* Fused setup pass: pack y -> st->z and +-sk_tilde -> st->ext, accumulate
- * V = <sk_tilde, sk_tilde> in the same pass, and (if j0 < N) immediately
- * compute t0 = <y, sk_tilde . X^j0> per component while z[i] and ext[i]
- * are hot in L1d. */
-static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
-                                        const poly sk_tilde[KVEC],
-                                        unsigned int j0, int64_t *V_out)
+/* Setup pass: pack y -> st->z and +-sk_tilde -> st->ext, and return
+ * V = <sk_tilde, sk_tilde> accumulated in the same pass. */
+static int64_t irs_state_load_norm2(irs_state *st, const poly y[KVEC],
+                                    const poly sk_tilde[KVEC])
 {
     int64_t V = 0;
-    int64_t t0 = 0;
     unsigned i, k;
 #    if defined(__AVX512F__)
     const __m512i vz = _mm512_setzero_si512();
     for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        int16_t *ei = st->ext[i];
+        int16_t *zi = st->row[i].z;
+        int16_t *ei = st->row[i].ext;
         __m512i v0 = vz, v1 = vz;
         for (k = 0; k < N; k += 64) {
             __m256i y0l = _mm512_cvtepi32_epi16(
@@ -432,28 +435,12 @@ static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
             v1 = _mm512_add_epi32(v1, _mm512_madd_epi16(s1, s1));
         }
         V += irs_hsum32(_mm512_add_epi32(v0, v1));
-        if (j0 < N) {
-            const int16_t *w = ei + (N - j0);
-            __m512i a0 = vz, a1 = vz;
-            for (k = 0; k < N; k += 64) {
-                a0 = _mm512_add_epi32(
-                    a0, _mm512_madd_epi16(
-                            _mm512_load_si512((const void *)(zi + k)),
-                            _mm512_loadu_si512((const void *)(w + k))));
-                a1 = _mm512_add_epi32(
-                    a1,
-                    _mm512_madd_epi16(
-                        _mm512_load_si512((const void *)(zi + k + 32)),
-                        _mm512_loadu_si512((const void *)(w + k + 32))));
-            }
-            t0 += irs_hsum32(_mm512_add_epi32(a0, a1));
-        }
     }
 #    else
     const __m256i vz = _mm256_setzero_si256();
     for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        int16_t *ei = st->ext[i];
+        int16_t *zi = st->row[i].z;
+        int16_t *ei = st->row[i].ext;
         __m256i v0 = vz, v1 = vz;
         for (k = 0; k < N; k += 32) {
             __m256i y0 = _mm256_permute4x64_epi64(
@@ -496,151 +483,268 @@ static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
             v1 = _mm256_add_epi32(v1, _mm256_madd_epi16(s1, s1));
         }
         V += irs_hsum32(_mm256_add_epi32(v0, v1));
-        if (j0 < N) {
-            const int16_t *w = ei + (N - j0);
-            __m256i a0 = vz, a1 = vz;
-            for (k = 0; k < N; k += 32) {
-                a0 = _mm256_add_epi32(
-                    a0, _mm256_madd_epi16(
-                            _mm256_load_si256((const __m256i *)(zi + k)),
-                            _mm256_loadu_si256((const __m256i *)(w + k))));
-                a1 = _mm256_add_epi32(
-                    a1,
-                    _mm256_madd_epi16(
-                        _mm256_load_si256((const __m256i *)(zi + k + 16)),
-                        _mm256_loadu_si256(
-                            (const __m256i *)(w + k + 16))));
-            }
-            t0 += irs_hsum32(_mm256_add_epi32(a0, a1));
-        }
     }
 #    endif
-    *V_out = V;
-    return t0;
+    return V;
 }
 
-/* z16 <- z16 - e * (sk_tilde . X^jp) for e in {-1,+1}, and return
- * t = <z16_new, sk_tilde . X^jn> from the same 2x-unrolled streaming pass
- * (called for transitions s = 0 .. cnt - 2 where jn < N always). */
-static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
-                              unsigned int jn)
-{
-    int64_t acc = 0;
-    unsigned i, k;
-#    if defined(__AVX512F__)
-    const __mmask32 kneg =
-        (__mmask32)ct_barrier_u32(0u - ((uint32_t)e >> 31));
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *z = st->z[i];
-        const int16_t *wp = st->ext[i] + (N - jp);
-        const int16_t *wn = st->ext[i] + (N - jn);
-        __m512i a0 = _mm512_setzero_si512();
-        __m512i a1 = _mm512_setzero_si512();
-        for (k = 0; k < N; k += 64) {
-            __m512i z0 = _mm512_load_si512((const void *)(z + k));
-            __m512i z1 = _mm512_load_si512((const void *)(z + k + 32));
-            __m512i wp0 = _mm512_loadu_si512((const void *)(wp + k));
-            __m512i wp1 = _mm512_loadu_si512((const void *)(wp + k + 32));
-            z0 = _mm512_mask_add_epi16(_mm512_sub_epi16(z0, wp0), kneg, z0,
-                                       wp0);
-            z1 = _mm512_mask_add_epi16(_mm512_sub_epi16(z1, wp1), kneg, z1,
-                                       wp1);
-            _mm512_store_si512((void *)(z + k), z0);
-            _mm512_store_si512((void *)(z + k + 32), z1);
-            a0 = _mm512_add_epi32(
-                a0, _mm512_madd_epi16(
-                        z0, _mm512_loadu_si512((const void *)(wn + k))));
-            a1 = _mm512_add_epi32(
-                a1,
-                _mm512_madd_epi16(
-                    z1, _mm512_loadu_si512((const void *)(wn + k + 32))));
-        }
-        acc += irs_hsum32(_mm512_add_epi32(a0, a1));
-    }
-#    else
-    const __m256i m = _mm256_set1_epi16(
-        (int16_t)ct_barrier_u32(0u - ((uint32_t)e >> 31)));
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *z = st->z[i];
-        const int16_t *wp = st->ext[i] + (N - jp);
-        const int16_t *wn = st->ext[i] + (N - jn);
-        __m256i a0 = _mm256_setzero_si256();
-        __m256i a1 = _mm256_setzero_si256();
-        for (k = 0; k < N; k += 32) {
-            __m256i z0 = _mm256_add_epi16(
-                _mm256_load_si256((const __m256i *)(z + k)), m);
-            __m256i z1 = _mm256_add_epi16(
-                _mm256_load_si256((const __m256i *)(z + k + 16)), m);
-            z0 = _mm256_sub_epi16(
-                z0, _mm256_xor_si256(
-                        _mm256_loadu_si256((const __m256i *)(wp + k)), m));
-            z1 = _mm256_sub_epi16(
-                z1, _mm256_xor_si256(
-                        _mm256_loadu_si256((const __m256i *)(wp + k + 16)),
-                        m));
-            _mm256_store_si256((__m256i *)(z + k), z0);
-            _mm256_store_si256((__m256i *)(z + k + 16), z1);
-            a0 = _mm256_add_epi32(
-                a0, _mm256_madd_epi16(z0, _mm256_loadu_si256(
-                                              (const __m256i *)(wn + k))));
-            a1 = _mm256_add_epi32(
-                a1,
-                _mm256_madd_epi16(z1, _mm256_loadu_si256((
-                                          const __m256i *)(wn + k + 16))));
-        }
-        acc += irs_hsum32(_mm256_add_epi32(a0, a1));
-    }
-#    endif
-    return acc;
-}
-
-/* Fused final transition + output store: compute z_out = st->z - e*wp and
- * widen int16 -> int32 directly into z_out without writing back to st->z.
+/* ===================================================================== *
+ *  Blocked transitions                                                  *
+ * ===================================================================== *
+ *
+ * The transitions run in blocks of IRS_BLK = 2 consecutive steps.  Let z
+ * be the working vector before a block and w_m = sk_tilde . X^{j_m} the
+ * windows of its steps m = 0, 1.  The steps need
+ *   t_0 = <z, w_0>,   t_1 = <z - e_0 w_0, w_1> = <z, w_1> - e_0 <w_0,
+ * w_1>, so one pass over z that returns <z, w_0>, <z, w_1> and the cross
+ * product <w_0, w_1> gives both inner products exactly; the decisions e_0
+ * and e_1 then follow in scalar code.  The same pass also applies the two
+ * updates of the previous block, so z is read and written once per block
+ * instead of once per step, and the pipeline waits for decisions once per
+ * block.  If cnt is odd the last block has one step; its second inner
+ * product uses a valid dummy window and is discarded, and the final pass
+ * applies a single update.
+ *
+ * Every window offset, block boundary and loop bound depends only on the
+ * public challenge; the secret signs enter only as masks.
+ *
+ * Exactness: the update z - e_0 w_0 - e_1 w_1 is computed in wrapping
+ * int16 arithmetic, whose result is exact because the final value lies
+ * within IRS_Z_MAX < 2^15.  The inner products accumulate over all
+ * components in int32 lanes and are widened to int64 only in the final
+ * horizontal sum.  One lane adds at most IRS_LANE_TERMS products per
+ * component: 2N/IRS_VEC products of a z coefficient and a window
+ * coefficient.  Component 0 is ALPHA_1 times the constant 1, so its window
+ * has a single nonzero coefficient, and the other components have
+ * |coeff| <= IRS_S_MAX_SE.  The assertion below bounds the lane sum below
+ * 2^31; the cross products obey the same bound with IRS_Z_MAX replaced by
+ * the smaller IRS_S_MAX.
  */
-static void irs_update_store(poly z_out[KVEC], const irs_state *st,
-                             unsigned int jp, int32_t e)
-{
-    unsigned i, k;
+#    define IRS_BLK 2u
+#    define IRS_LANE_TERMS (2 * N / IRS_VEC)
+_Static_assert(1LL * IRS_Z_MAX *
+                       (ALPHA_1 + 1LL * (KVEC - 1) * IRS_LANE_TERMS *
+                                      IRS_S_MAX_SE) <=
+                   2147483647LL,
+               "cross-component int32 lane sums of the inner products");
+_Static_assert((N & (N - 1)) == 0, "N is a power of two");
+
+/* Horizontal sum of int32 lanes into int64 (the lane total may exceed
+ * int32). */
 #    if defined(__AVX512F__)
-    const __mmask32 kneg =
-        (__mmask32)ct_barrier_u32(0u - ((uint32_t)e >> 31));
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *zi = st->z[i];
-        const int16_t *wp = st->ext[i] + (N - jp);
-        int32_t *zo = z_out[i].coeffs;
-        for (k = 0; k < N; k += 32) {
-            __m512i zk = _mm512_load_si512((const void *)(zi + k));
-            __m512i wpk = _mm512_loadu_si512((const void *)(wp + k));
-            zk = _mm512_mask_add_epi16(_mm512_sub_epi16(zk, wpk), kneg, zk,
-                                       wpk);
-            _mm512_storeu_si512(
-                (void *)(zo + k),
-                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(zk)));
-            _mm512_storeu_si512(
-                (void *)(zo + k + 16),
-                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(zk, 1)));
+static inline int64_t irs_hsum64(__m512i v)
+{
+    __m512i s = _mm512_add_epi64(
+        _mm512_cvtepi32_epi64(_mm512_castsi512_si256(v)),
+        _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(v, 1)));
+    return (int64_t)_mm512_reduce_add_epi64(s);
+}
+#    else
+static inline int64_t irs_hsum64(__m256i v)
+{
+    __m256i s = _mm256_add_epi64(
+        _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v)),
+        _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v, 1)));
+    __m128i s1 = _mm_add_epi64(_mm256_castsi256_si128(s),
+                               _mm256_extracti128_si256(s, 1));
+    return (int64_t)_mm_cvtsi128_si64(s1) +
+           (int64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(s1, s1));
+}
+#    endif
+
+/*
+ * Flat position t = i*N + k (component i, coefficient k) -> int16 offset
+ * of row i plus k from the start of the state.  Rows are 3N entries long,
+ * so the offset is t + 2N*i = t + 2*(t & ~(N - 1)).  Walking t over all
+ * components as one loop (instead of a loop per component) leaves one
+ * loop exit per pass, which the branch predictor otherwise misses once per
+ * component.
+ */
+static inline size_t irs_flat_off(unsigned t)
+{
+    return (size_t)t + 2u * (size_t)(t & ~(unsigned)(N - 1));
+}
+
+/* Address of flat position t in the output polynomials. */
+static inline int32_t *irs_out_at(poly *z_out, unsigned t)
+{
+    return &z_out[t / N].coeffs[t % N];
+}
+
+/* acc + pairwise int16 products summed into int32 lanes. */
+#    if defined(__AVX512F__)
+static inline __m512i irs_dot_acc(__m512i acc, __m512i a, __m512i b)
+{
+#        if defined(__AVX512VNNI__)
+    return _mm512_dpwssd_epi32(acc, a, b);
+#        else
+    return _mm512_add_epi32(acc, _mm512_madd_epi16(a, b));
+#        endif
+}
+#    else
+static inline __m256i irs_dot_acc(__m256i acc, __m256i a, __m256i b)
+{
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(a, b));
+}
+#    endif
+
+/*
+ * One pass over all components of z:
+ *   - if UPD (1 or 2), z <- z - sum_{m < UPD} ep[m] * wp_m with wp_m the
+ *     window at offset op[m] and ep[m] in {-1, +1}; if z_out is not NULL
+ *     the result is widened into z_out instead of being written back;
+ *   - if DOT, dot[m] = <z_new, wn_m> and cross = <wn_0, wn_1> for the
+ *     windows at offsets on[m];
+ * UPD and DOT are compile-time constants at every call site.  Two
+ * accumulator sets, used by alternate vectors, halve the loop-carried
+ * latency chain of the accumulation.
+ */
+static inline __attribute__((always_inline)) void irs_block_pass(
+    irs_state *st, poly *z_out, int UPD, const unsigned op[IRS_BLK],
+    const int32_t ep[IRS_BLK], int DOT, const unsigned on[IRS_BLK],
+    int64_t dot[IRS_BLK], int64_t *cross)
+{
+    const unsigned T = KVEC * N;
+    int16_t *base = (int16_t *)(void *)st;
+    int16_t *zb = base + 2 * N;
+    const int16_t *wp0 = base + op[0], *wp1 = base + op[1];
+    const int16_t *wn0 = base + on[0], *wn1 = base + on[1];
+    unsigned tt, u;
+    /* Hold the stream bases in registers so that every load addresses
+     * base + 2f directly. */
+    __asm__("" : "+r"(zb), "+r"(wp0), "+r"(wp1), "+r"(wn0), "+r"(wn1));
+#    if defined(__AVX512F__)
+    __m512i d0_0 = _mm512_setzero_si512(), d1_0 = d0_0, x_0 = d0_0;
+    __m512i d0_1 = d0_0, d1_1 = d0_0, x_1 = d0_0;
+    /* z - e*w is z + w with the lanes of kp (e = +1) replaced by z - w. */
+    __mmask32 kp0 = 0, kp1 = 0;
+    if (UPD) {
+        kp0 =
+            (__mmask32)ct_barrier_u32(0u - ((0u - (uint32_t)ep[0]) >> 31));
+        kp1 =
+            (__mmask32)ct_barrier_u32(0u - ((0u - (uint32_t)ep[1]) >> 31));
+    }
+    for (tt = 0; tt < T; tt += 2 * IRS_VEC) {
+        size_t fp = irs_flat_off(tt);
+        for (u = 0; u < 2; ++u) {
+            __m512i zk, w, v0, v1;
+            size_t f;
+            /* Both vectors of the pair lie in the same row (N is a
+             * multiple of 2*IRS_VEC), so f moves linearly within it. */
+            f = fp + u * IRS_VEC;
+            zk = _mm512_load_si512((const void *)(zb + f));
+            if (UPD) {
+                w = _mm512_loadu_si512((const void *)(wp0 + f));
+                zk = _mm512_mask_sub_epi16(_mm512_add_epi16(zk, w), kp0,
+                                           zk, w);
+                if (UPD == 2) {
+                    w = _mm512_loadu_si512((const void *)(wp1 + f));
+                    zk = _mm512_mask_sub_epi16(_mm512_add_epi16(zk, w),
+                                               kp1, zk, w);
+                }
+                if (z_out) {
+                    int32_t *zo = irs_out_at(z_out, tt + u * IRS_VEC);
+                    _mm512_storeu_si512(
+                        (void *)zo,
+                        _mm512_cvtepi16_epi32(_mm512_castsi512_si256(zk)));
+                    _mm512_storeu_si512(
+                        (void *)(zo + 16),
+                        _mm512_cvtepi16_epi32(
+                            _mm512_extracti64x4_epi64(zk, 1)));
+                } else {
+                    _mm512_store_si512((void *)(zb + f), zk);
+                }
+            }
+            if (DOT) {
+                v0 = _mm512_loadu_si512((const void *)(wn0 + f));
+                v1 = _mm512_loadu_si512((const void *)(wn1 + f));
+                if (u == 0) {
+                    d0_0 = irs_dot_acc(d0_0, zk, v0);
+                    d1_0 = irs_dot_acc(d1_0, zk, v1);
+                    x_0 = irs_dot_acc(x_0, v0, v1);
+                } else {
+                    d0_1 = irs_dot_acc(d0_1, zk, v0);
+                    d1_1 = irs_dot_acc(d1_1, zk, v1);
+                    x_1 = irs_dot_acc(x_1, v0, v1);
+                }
+            }
         }
+        /* Empty register constraints keep every accumulator in one
+         * register across iterations (without them gcc copies each
+         * accumulator through a temporary every iteration). */
+        __asm__("" : "+v"(d0_0), "+v"(d1_0), "+v"(x_0));
+        __asm__("" : "+v"(d0_1), "+v"(d1_1), "+v"(x_1));
+    }
+    if (DOT) {
+        dot[0] = irs_hsum64(_mm512_add_epi32(d0_0, d0_1));
+        dot[1] = irs_hsum64(_mm512_add_epi32(d1_0, d1_1));
+        *cross = irs_hsum64(_mm512_add_epi32(x_0, x_1));
     }
 #    else
-    const __m256i m = _mm256_set1_epi16(
-        (int16_t)ct_barrier_u32(0u - ((uint32_t)e >> 31)));
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *zi = st->z[i];
-        const int16_t *wp = st->ext[i] + (N - jp);
-        int32_t *zo = z_out[i].coeffs;
-        for (k = 0; k < N; k += 16) {
-            __m256i zk = _mm256_add_epi16(
-                _mm256_load_si256((const __m256i *)(zi + k)), m);
-            zk = _mm256_sub_epi16(
-                zk, _mm256_xor_si256(
-                        _mm256_loadu_si256((const __m256i *)(wp + k)), m));
-            _mm256_storeu_si256(
-                (__m256i *)(zo + k),
-                _mm256_cvtepi16_epi32(_mm256_castsi256_si128(zk)));
-            _mm256_storeu_si256(
-                (__m256i *)(zo + k + 8),
-                _mm256_cvtepi16_epi32(_mm256_extracti128_si256(zk, 1)));
+    __m256i d0_0 = _mm256_setzero_si256(), d1_0 = d0_0, x_0 = d0_0;
+    __m256i d0_1 = d0_0, d1_1 = d0_0, x_1 = d0_0;
+    /* vpsignw multiplies each window entry by e = +1 or -1 without a
+     * branch or a multiply. */
+    __m256i se0 = _mm256_setzero_si256(), se1 = se0;
+    if (UPD) {
+        se0 = _mm256_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[0]));
+        se1 = _mm256_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[1]));
+    }
+    for (tt = 0; tt < T; tt += 2 * IRS_VEC) {
+        size_t fp = irs_flat_off(tt);
+        for (u = 0; u < 2; ++u) {
+            __m256i zk, v0, v1;
+            size_t f;
+            /* Both vectors of the pair lie in the same row (N is a
+             * multiple of 2*IRS_VEC), so f moves linearly within it. */
+            f = fp + u * IRS_VEC;
+            zk = _mm256_load_si256((const __m256i *)(zb + f));
+            if (UPD) {
+                zk = _mm256_sub_epi16(
+                    zk, _mm256_sign_epi16(
+                            _mm256_loadu_si256((const __m256i *)(wp0 + f)),
+                            se0));
+                if (UPD == 2)
+                    zk = _mm256_sub_epi16(
+                        zk,
+                        _mm256_sign_epi16(
+                            _mm256_loadu_si256((const __m256i *)(wp1 + f)),
+                            se1));
+                if (z_out) {
+                    int32_t *zo = irs_out_at(z_out, tt + u * IRS_VEC);
+                    _mm256_storeu_si256(
+                        (__m256i *)zo,
+                        _mm256_cvtepi16_epi32(_mm256_castsi256_si128(zk)));
+                    _mm256_storeu_si256(
+                        (__m256i *)(zo + 8),
+                        _mm256_cvtepi16_epi32(
+                            _mm256_extracti128_si256(zk, 1)));
+                } else {
+                    _mm256_store_si256((__m256i *)(zb + f), zk);
+                }
+            }
+            if (DOT) {
+                v0 = _mm256_loadu_si256((const __m256i *)(wn0 + f));
+                v1 = _mm256_loadu_si256((const __m256i *)(wn1 + f));
+                if (u == 0) {
+                    d0_0 = irs_dot_acc(d0_0, zk, v0);
+                    d1_0 = irs_dot_acc(d1_0, zk, v1);
+                    x_0 = irs_dot_acc(x_0, v0, v1);
+                } else {
+                    d0_1 = irs_dot_acc(d0_1, zk, v0);
+                    d1_1 = irs_dot_acc(d1_1, zk, v1);
+                    x_1 = irs_dot_acc(x_1, v0, v1);
+                }
+            }
         }
+        /* Keep the accumulators in fixed registers (see above). */
+        __asm__("" : "+x"(d0_0), "+x"(d1_0), "+x"(x_0));
+        __asm__("" : "+x"(d0_1), "+x"(d1_1), "+x"(x_1));
+    }
+    if (DOT) {
+        dot[0] = irs_hsum64(_mm256_add_epi32(d0_0, d0_1));
+        dot[1] = irs_hsum64(_mm256_add_epi32(d1_0, d1_1));
+        *cross = irs_hsum64(_mm256_add_epi32(x_0, x_1));
     }
 #    endif
 }
@@ -808,8 +912,8 @@ static inline int64_t u_q44_to_ceil(__int128 u)
 #if defined(SHUTTLE_IRS_SIMD)
 /* Column k of kShuttleLogPoly[4][14]: the four segment coefficients of
  * degree k in one vector (public constants, no gather). */
-#    define IRS_LOG_COL(k)                                                 \
-        _mm256_set_epi64x(kShuttleLogPoly[3][k], kShuttleLogPoly[2][k],   \
+#    define IRS_LOG_COL(k)                                              \
+        _mm256_set_epi64x(kShuttleLogPoly[3][k], kShuttleLogPoly[2][k], \
                           kShuttleLogPoly[1][k], kShuttleLogPoly[0][k])
 
 static inline uint64_t irs_be64(const uint8_t buf[8])
@@ -911,8 +1015,7 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         acc1 = _mm512_permutexvar_epi64(idx1, col);
 
         for (k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; --k) {
-            col = _mm512_castsi256_si512(
-                IRS_LOG_COL(k));
+            col = _mm512_castsi256_si512(IRS_LOG_COL(k));
             acc0 = _mm512_add_epi64(
                 _mm512_permutexvar_epi64(idx0, col),
                 irs_log_mulhi_x8(acc0, x0, x0_hi, mask32, vround, vzero));
@@ -1240,7 +1343,7 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
                    const poly y[KVEC], const poly *c,
                    const poly sk_tilde[KVEC])
 {
-    int64_t V, t;
+    int64_t V;
     unsigned cnt = 0, s;
     irs_state st;
     /* Support of the public challenge c in ascending order. */
@@ -1248,6 +1351,11 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
 #if defined(SHUTTLE_IRS_SIMD)
     int64_t u_ceil[TAU];
     irs_bdry_ctx bdry;
+    /* Window offsets (N - j) and signs of the previous and the current
+     * block; the first pass reads no previous block. */
+    unsigned op[IRS_BLK] = {N, N}, on[IRS_BLK];
+    int32_t ev[IRS_BLK] = {1, 1};
+    int64_t dot[IRS_BLK], cross;
 
     cnt = irs_collect_jl(jl, c);
     if (cnt == 0u) {
@@ -1255,20 +1363,38 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
         return;
     }
     irs_decode_u_ceil_batch(u_ceil, coins, cnt);
-    t = irs_state_load_norm2_dot(&st, y, sk_tilde, jl[0], &V);
+    V = irs_state_load_norm2(&st, y, sk_tilde);
     irs_bdry_init(&bdry, V);
-    for (s = 0; s + 1u < cnt; ++s) {
-        int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[s]);
-        t = irs_update_dot(&st, jl[s], e, jl[s + 1u]);
+    for (s = 0; s < cnt; s += IRS_BLK) {
+        unsigned m;
+        int64_t t1;
+        /* A step past cnt gets a valid dummy window. */
+        for (m = 0; m < IRS_BLK; ++m)
+            on[m] = (s + m < cnt) ? N - jl[s + m] : N;
+        if (s == 0)
+            irs_block_pass(&st, NULL, 0, op, ev, 1, on, dot, &cross);
+        else
+            irs_block_pass(&st, NULL, 2, op, ev, 1, on, dot, &cross);
+        ev[0] = R_decide_u_ceil(dot[0], &bdry, u_ceil[s]);
+        t1 = dot[1] - (int64_t)ev[0] * cross;
+        ev[1] =
+            (s + 1 < cnt) ? R_decide_u_ceil(t1, &bdry, u_ceil[s + 1]) : 1;
+        for (m = 0; m < IRS_BLK; ++m)
+            op[m] = on[m];
     }
-    {
-        int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[cnt - 1u]);
-        irs_update_store(z, &st, jl[cnt - 1u], e);
-    }
+    /* cnt is public: an odd count leaves one step in the last block. */
+    if (cnt & 1u)
+        irs_block_pass(&st, z, 1, op, ev, 0, on, dot, &cross);
+    else
+        irs_block_pass(&st, z, 2, op, ev, 0, on, dot, &cross);
     shuttle_zeroize(&st, sizeof(st));
     shuttle_zeroize(u_ceil, (size_t)cnt * sizeof(u_ceil[0]));
     shuttle_zeroize(&bdry, sizeof(bdry));
+    shuttle_zeroize(ev, sizeof(ev));
+    shuttle_zeroize(dot, sizeof(dot));
+    shuttle_zeroize(&cross, sizeof(cross));
 #else
+    int64_t t;
     unsigned j;
     /* Byte cursor into coins; advances by 18 per transition. */
     size_t cur = 0;
