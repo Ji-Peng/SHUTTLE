@@ -392,6 +392,56 @@ static inline __m256i unpack_d14_vec8(const uint8_t *p)
 }
 #endif /* SHUTTLE_PACK_SIMD */
 
+#if defined(USE_AVX512_NTT) && defined(__AVX512BW__)
+#    define SHUTTLE_PACK_AVX512 1
+/* Unpack 32 consecutive LSB-first d-bit fields (1 <= d <= 15) starting at
+ * in into two zmm of 16 uint32 (fields 0..15 in *lo, 16..31 in *hi).
+ *
+ * Field j starts at bit j*d, i.e. at bit (j*d) mod 16 of 16-bit word
+ * floor(j*d/16); with d <= 15 it ends inside the next word, so vpermw
+ * places that word pair in dword lane j, vpsrlvd aligns it and a mask
+ * keeps d bits.  Fields 16..31 use the same shifts and word indices
+ * offset by d.  The 2d input words are read by a masked load, so nothing
+ * past the 4d-byte group is touched; the highest word index any lane
+ * names is floor(31d/16) + 1 <= 2d < 32, and the word at index 2d (only
+ * ever the upper half of the last pair) loads as zero and lies above the
+ * last field's bits. */
+static inline void unpack32_avx512(__m512i *lo, __m512i *hi,
+                                   const uint8_t *in, unsigned d)
+{
+    const __m512i jv = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6,
+                                        5, 4, 3, 2, 1, 0);
+    const __m512i bit = _mm512_mullo_epi32(jv, _mm512_set1_epi32((int)d));
+    const __m512i w = _mm512_srli_epi32(bit, 4);
+    const __m512i idx = _mm512_or_si512(
+        w,
+        _mm512_slli_epi32(_mm512_add_epi32(w, _mm512_set1_epi32(1)), 16));
+    const __m512i idx2 =
+        _mm512_add_epi16(idx, _mm512_set1_epi16((short)d));
+    const __m512i sh = _mm512_and_si512(bit, _mm512_set1_epi32(15));
+    const __m512i vm = _mm512_set1_epi32((int)((1u << d) - 1u));
+    const __m512i raw = _mm512_maskz_loadu_epi16(
+        (__mmask32)(((uint64_t)1 << (2u * d)) - 1u), in);
+    *lo = _mm512_and_si512(
+        _mm512_srlv_epi32(_mm512_permutexvar_epi16(idx, raw), sh), vm);
+    *hi = _mm512_and_si512(
+        _mm512_srlv_epi32(_mm512_permutexvar_epi16(idx2, raw), sh), vm);
+}
+
+/* Unpack a whole poly of d-bit fields (d <= 15) with unpack32_avx512. */
+static inline void unpack_poly_avx512(poly *w, const uint8_t *in,
+                                      unsigned d)
+{
+    unsigned i;
+    for (i = 0; i < N; i += 32u) {
+        __m512i lo, hi;
+        unpack32_avx512(&lo, &hi, in + (i / 8u) * d, d);
+        _mm512_storeu_si512((void *)&w->coeffs[i], lo);
+        _mm512_storeu_si512((void *)&w->coeffs[i + 16], hi);
+    }
+}
+#endif
+
 #define PACK_GROUPS_IF(D)                                          \
     if (d == (D)) {                                                \
         for (i = 0; i < N; i += 8u)                                \
@@ -474,6 +524,17 @@ void bytes_to_poly(poly *w, const uint8_t *in, unsigned d)
     unsigned inpos = 0;
     unsigned i;
 
+#ifdef SHUTTLE_PACK_AVX512
+    if (d == 5u || d == 12u || d == 14u) {
+        (void)mask;
+        (void)acc;
+        (void)accbits;
+        (void)inpos;
+        (void)i;
+        unpack_poly_avx512(w, in, d);
+        return;
+    }
+#endif
 #ifdef SHUTTLE_PACK_SIMD
     if (d == 5u) {
         for (i = 0; i + 32u <= N; i += 8u)
@@ -687,6 +748,75 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
     memcpy(seedA, sk + cur, SEEDBYTES);
     cur += SEEDBYTES;
 
+#ifdef SHUTTLE_PACK_AVX512
+    if (DB_BITS <= 15 && DS_BITS <= 15 && DE_BITS <= 15) {
+        const __m512i vbs = _mm512_set1_epi32((int)BS_ENC);
+        const __m512i vhi_s = _mm512_set1_epi32((int)(2 * BS_ENC));
+        const __m512i vbe = _mm512_set1_epi32((int)BE_ENC);
+        const __m512i vhi_e = _mm512_set1_epi32((int)(2 * BE_ENC));
+        __mmask16 mfail = 0;
+        __m512i lo, hi;
+
+        /* (2) b/alpha_b -> rescale *alpha_b directly into b[i]. */
+        for (i = 0; i < (unsigned)EM; ++i) {
+            const uint8_t *in = sk + cur;
+            for (k = 0; k < N; k += 32u) {
+                unpack32_avx512(&lo, &hi, in + (k / 8u) * DB_BITS,
+                                DB_BITS);
+                _mm512_storeu_si512((void *)&b[i].coeffs[k],
+                                    _mm512_slli_epi32(lo, LOG2_ALPHA_B));
+                _mm512_storeu_si512((void *)&b[i].coeffs[k + 16],
+                                    _mm512_slli_epi32(hi, LOG2_ALPHA_B));
+            }
+            cur += POLYPK_PACKEDBYTES;
+        }
+
+        /* (3) masterSeed (K) */
+        memcpy(masterSeed, sk + cur, CHALLENGESEEDBYTES);
+        cur += CHALLENGESEEDBYTES;
+
+        /* (4) tr */
+        memcpy(tr, sk + cur, CHALLENGESEEDBYTES);
+        cur += CHALLENGESEEDBYTES;
+
+        /* (5) s : unshift -BS_ENC, range-check u in [0, 2*BS_ENC]; the
+         * failure mask is accumulated without a branch. */
+        for (i = 0; i < (unsigned)ELL; ++i) {
+            const uint8_t *in = sk + cur;
+            for (k = 0; k < N; k += 32u) {
+                unpack32_avx512(&lo, &hi, in + (k / 8u) * DS_BITS,
+                                DS_BITS);
+                mfail |= _mm512_cmpgt_epi32_mask(lo, vhi_s) |
+                         _mm512_cmpgt_epi32_mask(hi, vhi_s);
+                _mm512_storeu_si512((void *)&s[i].coeffs[k],
+                                    _mm512_sub_epi32(lo, vbs));
+                _mm512_storeu_si512((void *)&s[i].coeffs[k + 16],
+                                    _mm512_sub_epi32(hi, vbs));
+            }
+            cur += POLYS_PACKEDBYTES;
+        }
+
+        /* (6) e' : unshift -BE_ENC, range-check u in [0, 2*BE_ENC]. */
+        for (i = 0; i < (unsigned)EM; ++i) {
+            const uint8_t *in = sk + cur;
+            for (k = 0; k < N; k += 32u) {
+                unpack32_avx512(&lo, &hi, in + (k / 8u) * DE_BITS,
+                                DE_BITS);
+                mfail |= _mm512_cmpgt_epi32_mask(lo, vhi_e) |
+                         _mm512_cmpgt_epi32_mask(hi, vhi_e);
+                _mm512_storeu_si512((void *)&ep[i].coeffs[k],
+                                    _mm512_sub_epi32(lo, vbe));
+                _mm512_storeu_si512((void *)&ep[i].coeffs[k + 16],
+                                    _mm512_sub_epi32(hi, vbe));
+            }
+            cur += POLYE_PACKEDBYTES;
+        }
+
+        (void)cur;
+        fail = (uint32_t)(mfail != 0);
+        return fail ? -1 : 0;
+    }
+#endif
 #ifdef SHUTTLE_PACK_SIMD
     if ((DB_BITS == 12 || DB_BITS == 14) && DS_BITS == 5 && DE_BITS == 5) {
         const __m256i vbs = _mm256_set1_epi32((int)BS_ENC);

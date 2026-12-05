@@ -66,6 +66,7 @@ static uint64_t median(uint64_t *v, size_t n)
 
 enum {
     PH_SETUP,
+    PH_UNPACK,
     PH_EXPAND,
     PH_EXPAND_PLAIN,
     PH_EXPAND_SQZ,
@@ -86,6 +87,7 @@ enum {
     PH_COUNT
 };
 static const char *ph_name[PH_COUNT] = {"setup (unpack_sk+stretch)",
+                                        "  unpack_sk only",
                                         "expand_A+prehash",
                                         "  expand_A alone",
                                         "  its 8-way squeezes",
@@ -168,6 +170,9 @@ int main(void)
                               &sk_full[1 + ELL], sk);
             stretch_s(sk_tilde, sk_full);
         });
+        TIME_PHASE(o[PH_UNPACK],
+                   sink += unpack_sk(seedA, b, masterK, tr, &sk_full[1],
+                                     &sk_full[1 + ELL], sk));
 #if defined(SHUTTLE_SIGN_HYBRID9)
         TIME_PHASE(o[PH_EXPAND],
                    expand_a_and_prehash(
