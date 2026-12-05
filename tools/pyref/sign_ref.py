@@ -170,6 +170,26 @@ class Shuttle:
             c[j] = 1
         return c
 
+    def tree_hash4(self, root_tag, leaf_tag, x, outlen):
+        """Four-leaf SHAKE256 tree (sign.c tree_hash4, SHA3_MODE):
+        d_i = SHAKE256(leaf_tag || LE8(i) || x_i, cv), cv = min(2*lambda/8,
+        64); out = SHAKE256(root_tag || d_0 || .. || d_3, outlen)."""
+        cv = min(self.p["CHALLENGESEEDBYTES"], 64)
+        assert len(x) % 4 == 0
+        L = len(x) // 4
+        digs = b"".join(
+            self._xof256_once(bytes([leaf_tag, i]) + bytes(x[i * L:(i + 1) * L]),
+                              cv)
+            for i in range(4))
+        return self._xof256_once(bytes([root_tag]) + digs, outlen)
+
+    def hash_pk(self, pk):
+        """tr = HashPK(pk): flat 0x05||pk (NGCC), four-leaf tree (SHA3)."""
+        n = self.p["CHALLENGESEEDBYTES"]
+        if self.sha3:
+            return self.tree_hash4(0x05, 0x0A, pk, n)
+        return self._xof256_once(bytes([0x05]) + bytes(pk), n)
+
     def irs_coins(self, seedY):
         """IRS coins (irs.c irs_coins).  NGCC: one 0x09||seed_y stream of
         TAU*18 bytes.  SHA3: four SHAKE256 lanes 0x09||seed_y||LE16(i) of
@@ -258,7 +278,7 @@ class Shuttle:
                 continue                                 # (K4) loop, kappa++
             # Steps 11-13: pkEncode, HashPK(tr), skEncode.
             pk = self.pack.pack_pk(seedA, b)
-            tr = self._xof256_once(bytes([0x05]) + pk, p["CHALLENGESEEDBYTES"])
+            tr = self.hash_pk(pk)
             sk = self.pack.pack_sk(seedA, b, masterK, tr, s, ep)
             return pk, sk
         raise RuntimeError("keygen: norm window never accepted")
@@ -338,7 +358,7 @@ class Shuttle:
         if dec is None:
             return False
         seedC, z1, hint = dec
-        tr = self._xof256_once(bytes([0x05]) + pk, p["CHALLENGESEEDBYTES"])
+        tr = self.hash_pk(pk)
         mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
                                p["CHALLENGESEEDBYTES"])
         c = self.sample_c(seedC)
