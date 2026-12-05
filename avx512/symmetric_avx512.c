@@ -21,6 +21,7 @@
 
 #define SHUTTLE_XOF_DECLARE_AVX512 1
 #include "symmetric.h"
+#include "zeroize.h"
 
 #if defined(SHA3_MODE)
 
@@ -107,6 +108,38 @@ void xof256_avx512_squeeze(xof_ctx_avx512 *ctx,
 {
     SHAKEX8_SQUEEZE_BODY(out, out_len, ctx, SHAKE256_RATE,
                          shake256x8_squeezeblocks);
+}
+
+/* Four-lane SHAKE256 on lanes 0-3 of one keccakx8 state (declared in
+ * symmetric.h; the scalar schedule in symmetric.c produces the same
+ * bytes).  Lanes 4-7 repeat the inputs of lanes 0-3 and their output is
+ * discarded: one eight-way permutation costs less than two scalar ones. */
+void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
+                     const uint8_t *const in[SHAKE256_LANES], size_t inlen)
+{
+    keccakx8_state st;
+    uint8_t blk[SHAKE256_LANES][SHAKE256_RATE];
+    uint8_t spare[SHAKE256_RATE];
+    size_t off = 0;
+    unsigned k;
+
+    shake256x8_absorb_once(&st, in[0], in[1], in[2], in[3], in[0], in[1],
+                           in[2], in[3], inlen);
+    while (off + SHAKE256_RATE <= outlen) {
+        shake256x8_squeezeblocks(out[0] + off, out[1] + off, out[2] + off,
+                                 out[3] + off, spare, spare, spare, spare,
+                                 1, &st);
+        off += SHAKE256_RATE;
+    }
+    if (off < outlen) {
+        shake256x8_squeezeblocks(blk[0], blk[1], blk[2], blk[3], spare,
+                                 spare, spare, spare, 1, &st);
+        for (k = 0; k < SHAKE256_LANES; k++)
+            memcpy(out[k] + off, blk[k], outlen - off);
+    }
+    shuttle_zeroize(&st, sizeof st);
+    shuttle_zeroize(blk, sizeof blk);
+    shuttle_zeroize(spare, sizeof spare);
 }
 
 #else /* NGCC_MODE: 16-way SM3 Hash_DRBG XOF ============================ \

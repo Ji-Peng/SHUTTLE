@@ -80,9 +80,18 @@ endif
 # the irs.c bulk fill is the plain scalar xof256_squeeze (N-way path #if'd
 # out), so no extra source is required.
 ifeq ($(MODE),SHA3)
-IRS_NWAY_SRC =
+# The SHA3 IRS coins and the test_xof lane check use the four-lane SHAKE256
+# (shake256_lanes4), whose SIMD body sits with the N-way kernels.
+IRS_NWAY_SRC = $(NWAY_XOF)
 else
 IRS_NWAY_SRC = auxfunc_avx512.c
+endif
+
+# test_xof checks shake256_lanes4 under SHA3 (SIMD body in NWAY_XOF).
+ifeq ($(MODE),SHA3)
+LANES_SRC = $(NWAY_XOF)
+else
+LANES_SRC =
 endif
 
 # Per-test source lists (POSIX-sh strings).  Identical scalar source lists to
@@ -91,7 +100,7 @@ endif
 # polyvec.c) is present.  test_ntt_avx512 is the AVX-512 NTT correctness driver.
 SH_SRCS = \
 't_params=' \
-"test_xof=$(XOF_SRCS)" \
+"test_xof=$(XOF_SRCS) $(LANES_SRC)" \
 'test_sm3xof=sm3xof.c ../ref/drng.c' \
 't_reduce=reduce.c' \
 'test_ntt_avx512=poly_ntt.c reduce.c' \

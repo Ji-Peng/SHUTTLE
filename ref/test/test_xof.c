@@ -31,6 +31,7 @@
 
 #if defined(SHA3_MODE)
 #    include "fips202.h"
+#    include "symmetric.h"
 #else
 #    include "sm3xof.h"
 #endif
@@ -180,6 +181,46 @@ int main(void)
             report("shake128(\"\") matches the known FIPS-202 vector",
                    memcmp(e, kShake128Empty16, 16) == 0);
             hexpfx("shake128(\"\")[0..15] =", e, 16);
+        }
+
+        /* Four-lane SHAKE256 (this backend's schedule) == four one-shot
+         * SHAKE256 calls, across block boundaries of input and output. */
+        {
+            static const size_t inlens[] = {0,   1,   7,   8,   135, 136,
+                                            137, 271, 272, 318, 914};
+            static const size_t outlens[] = {0,   1,   32,  64,  135,
+                                             136, 137, 272, 522, 544};
+            enum { MAXIN = 914, MAXOUT = 544 };
+            static uint8_t inb[SHAKE256_LANES]
+                              [MAXIN + SHAKE256_LANES_SLACK];
+            static uint8_t got[SHAKE256_LANES][MAXOUT], want[MAXOUT];
+            uint8_t *outp[SHAKE256_LANES];
+            const uint8_t *inp[SHAKE256_LANES];
+            uint32_t x = 0x9E3779B9u;
+            size_t a, b, j;
+            unsigned k;
+            int ok = 1;
+
+            for (k = 0; k < SHAKE256_LANES; k++) {
+                for (j = 0; j < sizeof inb[k]; j++) {
+                    x = x * 1664525u + 1013904223u;
+                    inb[k][j] = (uint8_t)(x >> 24);
+                }
+                inp[k] = inb[k];
+                outp[k] = got[k];
+            }
+            for (a = 0; a < sizeof inlens / sizeof inlens[0]; a++)
+                for (b = 0; b < sizeof outlens / sizeof outlens[0]; b++) {
+                    shake256_lanes4(outp, outlens[b], inp, inlens[a]);
+                    for (k = 0; k < SHAKE256_LANES; k++) {
+                        shake256(want, outlens[b], inb[k], inlens[a]);
+                        if (memcmp(got[k], want, outlens[b]) != 0)
+                            ok = 0;
+                    }
+                }
+            report(
+                "shake256_lanes4 == 4 x one-shot shake256 (all lengths)",
+                ok);
         }
 
         hexpfx("xof128[0..15] =", w_128, 16);
