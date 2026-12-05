@@ -987,4 +987,21 @@ int gauss_minibatch_avx512(int32_t *r, size_t *coefcnt, size_t len,
     }
 #    endif
 }
+
+size_t gauss_minibatch_run_avx512(int32_t *r, size_t *coefcnt, size_t len,
+                                  const uint8_t *batches,
+                                  size_t avail_bytes, size_t max_batches,
+                                  const uint8_t *signs, gauss_pool *pool)
+{
+    size_t done = 0;
+    while (*coefcnt < len && done < max_batches &&
+           avail_bytes >= (size_t)SAMPLE_Y_BATCH_BYTES) {
+        (void)gauss_minibatch_avx512(r, coefcnt, len, batches, signs,
+                                     pool);
+        batches += SAMPLE_Y_BATCH_BYTES;
+        avail_bytes -= SAMPLE_Y_BATCH_BYTES;
+        done++;
+    }
+    return done;
+}
 #endif

@@ -1269,6 +1269,37 @@ _Static_assert(sizeof(xof_ctx_avx512) <=
                "sample_y_stream nway_opaque fits xof_ctx_avx512");
 #endif
 
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \
+    defined(__AVX512BW__) && defined(__BMI2__)
+static inline void zeroize_sample_y_avx512(void *ptr, size_t len)
+{
+    uint8_t *p = (uint8_t *)ptr;
+    const __m512i z = _mm512_setzero_si512();
+    while (len >= 256u) {
+        _mm512_storeu_si512((void *)(p + 0), z);
+        _mm512_storeu_si512((void *)(p + 64), z);
+        _mm512_storeu_si512((void *)(p + 128), z);
+        _mm512_storeu_si512((void *)(p + 192), z);
+        p += 256u;
+        len -= 256u;
+    }
+    while (len >= 64u) {
+        _mm512_storeu_si512((void *)p, z);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len) {
+        _mm512_mask_storeu_epi8(
+            p, (__mmask64)_bzhi_u64(~UINT64_C(0), (unsigned)len), z);
+    }
+    __asm__ volatile("" : : "r"(ptr) : "memory");
+}
+#    define SAMPLE_Y_ZEROIZE(ptr, len) \
+        zeroize_sample_y_avx512((ptr), (len))
+#else
+#    define SAMPLE_Y_ZEROIZE(ptr, len) shuttle_zeroize((ptr), (len))
+#endif
+
 void sample_y_stream_init(sample_y_stream *ys,
                           const uint8_t seedY[SECRETSEEDBYTES])
 {
@@ -1307,7 +1338,7 @@ void sample_y_stream_init(sample_y_stream *ys,
             _mm512_set1_epi64((long long)(1ULL << 63));
     for (i = SHAKE256_RATE / 8; i < 25; i++)
         st->s[i] = zero;
-    shuttle_zeroize(hdr, sizeof(hdr));
+    SAMPLE_Y_ZEROIZE(hdr, sizeof(hdr));
 #    else
     uint8_t nonces[SAMPLE_Y_LANES][1 + SECRETSEEDBYTES + 1];
     const uint8_t *ptrs[SAMPLE_Y_LANES];
@@ -1325,6 +1356,7 @@ void sample_y_stream_init(sample_y_stream *ys,
 #    endif
     ys->pos = 0;
     ys->avail = 0;
+    ys->hwm = 0;
 #else
     uint8_t in[1 + SECRETSEEDBYTES + 1];
     unsigned j;
@@ -1341,11 +1373,54 @@ void sample_y_stream_init(sample_y_stream *ys,
 #endif
 }
 
-void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
+static void sample_y_stream_ensure_hint(sample_y_stream *ys, size_t need,
+                                        size_t min_future_bytes)
 {
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+    if (min_future_bytes < need)
+        min_future_bytes = need;
     while (ys->avail < need) {
         uint8_t *dst;
+#    if defined(SHA3_MODE)
+        size_t nunits = 1;
+        size_t covered;
+        size_t used;
+        if (ys->pos > 0 &&
+            (ys->pos + ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES >
+                 sizeof(ys->buf) ||
+             (ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES < min_future_bytes &&
+              ys->pos + ys->avail + 2u * (size_t)SAMPLE_Y_UNIT_BYTES >
+                  sizeof(ys->buf)))) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
+        }
+        covered = ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES;
+        used = ys->pos + covered;
+        while (covered < min_future_bytes &&
+               used + (size_t)SAMPLE_Y_UNIT_BYTES <= sizeof(ys->buf)) {
+            nunits++;
+            covered += (size_t)SAMPLE_Y_UNIT_BYTES;
+            used += (size_t)SAMPLE_Y_UNIT_BYTES;
+        }
+        dst = ys->buf + ys->pos + ys->avail;
+        {
+            PROF_START(ts);
+            if (nunits == 1u) {
+                shake256x8_squeezeblock_contig(
+                    dst, (keccakx8_state *)(void *)ys->nway_opaque);
+            } else {
+                shake256x8_squeezeblocks_contig(
+                    dst, nunits,
+                    (keccakx8_state *)(void *)ys->nway_opaque);
+            }
+            PROF_SQ(nunits * (size_t)SAMPLE_Y_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
+        }
+        ys->avail += nunits * (size_t)SAMPLE_Y_UNIT_BYTES;
+        if (ys->pos + ys->avail > ys->hwm)
+            ys->hwm = ys->pos + ys->avail;
+#    else
         if (ys->pos + ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES >
             sizeof(ys->buf)) {
             if (ys->avail)
@@ -1355,10 +1430,6 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         dst = ys->buf + ys->pos + ys->avail;
         {
             PROF_START(ts);
-#    if defined(SHA3_MODE)
-            shake256x8_squeezeblock_contig(
-                dst, (keccakx8_state *)(void *)ys->nway_opaque);
-#    else
             uint8_t *outp[SAMPLE_Y_LANES];
             unsigned j;
             for (j = 0; j < SAMPLE_Y_LANES; j++) {
@@ -1368,13 +1439,16 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
             xof256_avx512_squeeze(
                 (xof_ctx_avx512 *)(void *)ys->nway_opaque, outp,
                 SAMPLE_Y_LANE_UNIT_BYTES);
-#    endif
             PROF_SQ(SAMPLE_Y_UNIT_BYTES);
             PROF_STOP(PT_G_SHAKE, ts);
         }
         ys->avail += SAMPLE_Y_UNIT_BYTES;
+        if (ys->pos + ys->avail > ys->hwm)
+            ys->hwm = ys->pos + ys->avail;
+#    endif
     }
 #else
+    (void)min_future_bytes;
     while (ys->avail < need) {
         if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
             sizeof(ys->buf)) {
@@ -1393,6 +1467,11 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
 #endif
+}
+
+void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
+{
+    sample_y_stream_ensure_hint(ys, need, need);
 }
 
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
@@ -1416,7 +1495,18 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     if (total > (size_t)KVEC * (size_t)N)
         return 1;
 
-    sample_y_stream_ensure(ys, sign_bytes);
+    /* Each 192-byte mini-batch yields at most 32 coefficients, so at least
+     * min(batch_cap, ceil(total / 32)) mini-batches are guaranteed to be
+     * read before sample_y_stream_vec returns. */
+    {
+        size_t min_batches = (total + (size_t)(GAUSS_BATCH - 1)) >> 5;
+        size_t init_min_bytes;
+        if (min_batches > batch_cap)
+            min_batches = batch_cap;
+        init_min_bytes = sign_bytes + (size_t)SAMPLE_Y_POOL_BYTES +
+                         min_batches * (size_t)SAMPLE_Y_BATCH_BYTES;
+        sample_y_stream_ensure_hint(ys, sign_bytes, init_min_bytes);
+    }
     memcpy(signs, ys->buf + ys->pos, sign_bytes);
     memset(signs + sign_bytes, 0, sizeof(signs) - sign_bytes);
     PROF_USE(PU_SIGNS, sign_bytes);
@@ -1429,65 +1519,77 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     ys->avail -= SAMPLE_Y_POOL_BYTES;
 
     while (coefcnt < total && batches < batch_cap) {
-        const uint8_t *batch;
-        int consumed;
-
-        sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
-        batch = ys->buf + ys->pos;
+        size_t rem_batches =
+            ((total - coefcnt) + (size_t)(GAUSS_BATCH - 1)) >> 5;
+        if (rem_batches > batch_cap - batches)
+            rem_batches = batch_cap - batches;
+        sample_y_stream_ensure_hint(
+            ys, SAMPLE_Y_BATCH_BYTES,
+            rem_batches * (size_t)SAMPLE_Y_BATCH_BYTES);
 
 #if !(defined(PROF_TIME) || defined(PROF_RAND)) &&         \
     defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
     defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
     defined(__BMI2__) && defined(__POPCNT__)
-        consumed = gauss_minibatch_avx512(dst, &coefcnt, total, batch,
-                                          signs, &pool);
-        (void)consumed;
+        {
+            size_t done = gauss_minibatch_run_avx512(
+                dst, &coefcnt, total, ys->buf + ys->pos, ys->avail,
+                batch_cap - batches, signs, &pool);
+            ys->pos += done * (size_t)SAMPLE_Y_BATCH_BYTES;
+            ys->avail -= done * (size_t)SAMPLE_Y_BATCH_BYTES;
+            batches += done;
+        }
 #else
         {
-            PROF_START(tb);
-            sampler_sigma2(x, batch, &pool);
-            PROF_STOP(PT_G_BASESAMP, tb);
-            PROF_USE(PU_SIGMA_S, SAMPLE_Y_CDT_RAND_BYTES);
-        }
+            const uint8_t *batch = ys->buf + ys->pos;
+            int consumed;
+            {
+                PROF_START(tb);
+                sampler_sigma2(x, batch, &pool);
+                PROF_STOP(PT_G_BASESAMP, tb);
+                PROF_USE(PU_SIGMA_S, SAMPLE_Y_CDT_RAND_BYTES);
+            }
 
-        memcpy(yv, batch + SAMPLE_Y_CDT_RAND_BYTES, SAMPLE_Y_Y_RAND_BYTES);
-        PROF_USE(PU_Y, SAMPLE_Y_Y_RAND_BYTES);
+            memcpy(yv, batch + SAMPLE_Y_CDT_RAND_BYTES,
+                   SAMPLE_Y_Y_RAND_BYTES);
+            PROF_USE(PU_Y, SAMPLE_Y_Y_RAND_BYTES);
 
-        {
-            PROF_START(te);
-            sampler_thresh63_batch(thr, x, yv);
-            PROF_STOP(PT_G_APPROXEXP, te);
-        }
+            {
+                PROF_START(te);
+                sampler_thresh63_batch(thr, x, yv);
+                PROF_STOP(PT_G_APPROXEXP, te);
+            }
 
-        {
-            PROF_START(tf);
-            consumed = gauss_finalize_batch(
-                dst, &coefcnt, total, x, yv, thr,
-                batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES,
-                signs, &pool);
-            PROF_USE(PU_GTAIL,
-                     (size_t)consumed * (size_t)SAMPLE_Y_TAIL_FRESH_BYTES);
-            (void)consumed;
-            PROF_STOP(PT_G_FINAL, tf);
+            {
+                PROF_START(tf);
+                consumed =
+                    gauss_finalize_batch(dst, &coefcnt, total, x, yv, thr,
+                                         batch + SAMPLE_Y_CDT_RAND_BYTES +
+                                             SAMPLE_Y_Y_RAND_BYTES,
+                                         signs, &pool);
+                PROF_USE(PU_GTAIL, (size_t)consumed *
+                                       (size_t)SAMPLE_Y_TAIL_FRESH_BYTES);
+                (void)consumed;
+                PROF_STOP(PT_G_FINAL, tf);
+            }
+            ys->pos += SAMPLE_Y_BATCH_BYTES;
+            ys->avail -= SAMPLE_Y_BATCH_BYTES;
+            batches++;
         }
 #endif
-
-        ys->pos += SAMPLE_Y_BATCH_BYTES;
-        ys->avail -= SAMPLE_Y_BATCH_BYTES;
-        batches++;
     }
 
     exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
-    shuttle_zeroize(signs, sizeof(signs));
+    SAMPLE_Y_ZEROIZE(signs, sizeof(signs));
 #if defined(PROF_TIME) || defined(PROF_RAND) ||              \
     !(defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
       defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
       defined(__BMI2__) && defined(__POPCNT__))
-    shuttle_zeroize(x, sizeof(x));
-    shuttle_zeroize(yv, sizeof(yv));
-    shuttle_zeroize(thr, sizeof(thr));
+    SAMPLE_Y_ZEROIZE(x, sizeof(x));
+    SAMPLE_Y_ZEROIZE(yv, sizeof(yv));
+    SAMPLE_Y_ZEROIZE(thr, sizeof(thr));
 #endif
-    shuttle_zeroize(&pool, sizeof(pool));
+    SAMPLE_Y_ZEROIZE(&pool, sizeof(pool));
     return exhausted;
 }
 
@@ -1501,6 +1603,10 @@ int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
     sample_y_stream_init(&ys, seedY);
     exhausted = sample_y_stream_vec(&ys, y[0].coeffs, (size_t)KVEC * N,
                                     SAMPLE_Y_BATCH_CAP);
-    shuttle_zeroize(&ys, sizeof(ys));
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+    SAMPLE_Y_ZEROIZE(&ys, offsetof(sample_y_stream, buf) + ys.hwm);
+#else
+    SAMPLE_Y_ZEROIZE(&ys, sizeof(ys));
+#endif
     return exhausted;
 }

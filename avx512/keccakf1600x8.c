@@ -30,26 +30,33 @@ typedef __m512i V512;
 #define CHI(a, b, c) _mm512_ternarylogic_epi64((a), (b), (c), 0xD2)
 #define CONST8_64(a) _mm512_set1_epi64((long long)(a))
 
+static inline V512 xor_rc64(V512 a, const uint64_t *rcp)
+{
+    __asm__("vpxorq %1%{1to8%}, %0, %0" : "+v"(a) : "m"(*rcp));
+    return a;
+}
+
 /* Export under the fips202x8 namespace (matches the extern in
  * fips202x8.c). */
 #define KeccakP1600times8_PermuteAll_24rounds \
     FIPS202X8_NAMESPACE(KeccakP1600times8_PermuteAll_24rounds)
 
+#define K8_IOTA(x, rn) XOR((x), CONST8_64(KeccakF_RoundConstants[(rn)]))
+
 #if defined(__clang__)
 
-#    define K8_ROW0(a, e, o, i, u, rn)                           \
-        do {                                                     \
-            s##a = XOR(s##a, d0);                                \
-            t0 = ROL(XOR(s##e, d1), 44);                         \
-            t1 = ROL(XOR(s##o, d2), 43);                         \
-            s##i = ROL(XOR(s##i, d3), 21);                       \
-            s##u = ROL(XOR(s##u, d4), 14);                       \
-            s##e = CHI(t0, t1, s##i);                            \
-            s##o = CHI(t1, s##i, s##u);                          \
-            s##i = CHI(s##i, s##u, s##a);                        \
-            s##u = CHI(s##u, s##a, t0);                          \
-            s##a = XOR(CHI(s##a, t0, t1),                        \
-                       CONST8_64(KeccakF_RoundConstants[(rn)])); \
+#    define K8_ROW0(a, e, o, i, u, rn)               \
+        do {                                         \
+            s##a = XOR(s##a, d0);                    \
+            t0 = ROL(XOR(s##e, d1), 44);             \
+            t1 = ROL(XOR(s##o, d2), 43);             \
+            s##i = ROL(XOR(s##i, d3), 21);           \
+            s##u = ROL(XOR(s##u, d4), 14);           \
+            s##e = CHI(t0, t1, s##i);                \
+            s##o = CHI(t1, s##i, s##u);              \
+            s##i = CHI(s##i, s##u, s##a);            \
+            s##u = CHI(s##u, s##a, t0);              \
+            s##a = K8_IOTA(CHI(s##a, t0, t1), (rn)); \
         } while (0)
 
 #    define K8_ROW(a, e, o, i, u, da, de, do_, di, du, r0, r1, r2, r3, \
@@ -107,18 +114,17 @@ typedef __m512i V512;
             s##u = XOR3(s##u, c##prv, ct);        \
         } while (0)
 
-#    define K8_ROW0(a, e, o, i, u, rn)                           \
-        do {                                                     \
-            c1 = ROL(s##e, 44);                                  \
-            c2 = ROL(s##o, 43);                                  \
-            s##i = ROL(s##i, 21);                                \
-            s##u = ROL(s##u, 14);                                \
-            s##e = CHI(c1, c2, s##i);                            \
-            s##o = CHI(c2, s##i, s##u);                          \
-            s##i = CHI(s##i, s##u, s##a);                        \
-            s##u = CHI(s##u, s##a, c1);                          \
-            s##a = XOR(CHI(s##a, c1, c2),                        \
-                       CONST8_64(KeccakF_RoundConstants[(rn)])); \
+#    define K8_ROW0(a, e, o, i, u, rn)               \
+        do {                                         \
+            c1 = ROL(s##e, 44);                      \
+            c2 = ROL(s##o, 43);                      \
+            s##i = ROL(s##i, 21);                    \
+            s##u = ROL(s##u, 14);                    \
+            s##e = CHI(c1, c2, s##i);                \
+            s##o = CHI(c2, s##i, s##u);              \
+            s##i = CHI(s##i, s##u, s##a);            \
+            s##u = CHI(s##u, s##a, c1);              \
+            s##a = K8_IOTA(CHI(s##a, c1, c2), (rn)); \
         } while (0)
 
 #    define K8_ROW(a, e, o, i, u, r0, r1, r2, r3, r4) \
@@ -157,6 +163,60 @@ typedef __m512i V512;
 
 #endif /* __clang__ */
 
+/* Pure pi-renaming across 24 rounds (order-24 cycle returns all 25 state
+ * registers to their starting positions with zero register copies). */
+#define K8_PERMUTE24()                                                   \
+    do {                                                                 \
+        K8_ROUND(00, 01, 02, 03, 04, 10, 11, 12, 13, 14, 20, 21, 22, 23, \
+                 24, 30, 31, 32, 33, 34, 40, 41, 42, 43, 44, 0);         \
+        K8_ROUND(00, 30, 10, 40, 20, 11, 41, 21, 01, 31, 22, 02, 32, 12, \
+                 42, 33, 13, 43, 23, 03, 44, 24, 04, 34, 14, 1);         \
+        K8_ROUND(00, 33, 11, 44, 22, 41, 24, 02, 30, 13, 32, 10, 43, 21, \
+                 04, 23, 01, 34, 12, 40, 14, 42, 20, 03, 31, 2);         \
+        K8_ROUND(00, 23, 41, 14, 32, 24, 42, 10, 33, 01, 43, 11, 34, 02, \
+                 20, 12, 30, 03, 21, 44, 31, 04, 22, 40, 13, 3);         \
+        K8_ROUND(00, 12, 24, 31, 43, 42, 04, 11, 23, 30, 34, 41, 03, 10, \
+                 22, 21, 33, 40, 02, 14, 13, 20, 32, 44, 01, 4);         \
+        K8_ROUND(00, 21, 42, 13, 34, 04, 20, 41, 12, 33, 03, 24, 40, 11, \
+                 32, 02, 23, 44, 10, 31, 01, 22, 43, 14, 30, 5);         \
+        K8_ROUND(00, 02, 04, 01, 03, 20, 22, 24, 21, 23, 40, 42, 44, 41, \
+                 43, 10, 12, 14, 11, 13, 30, 32, 34, 31, 33, 6);         \
+        K8_ROUND(00, 10, 20, 30, 40, 22, 32, 42, 02, 12, 44, 04, 14, 24, \
+                 34, 11, 21, 31, 41, 01, 33, 43, 03, 13, 23, 7);         \
+        K8_ROUND(00, 11, 22, 33, 44, 32, 43, 04, 10, 21, 14, 20, 31, 42, \
+                 03, 41, 02, 13, 24, 30, 23, 34, 40, 01, 12, 8);         \
+        K8_ROUND(00, 41, 32, 23, 14, 43, 34, 20, 11, 02, 31, 22, 13, 04, \
+                 40, 24, 10, 01, 42, 33, 12, 03, 44, 30, 21, 9);         \
+        K8_ROUND(00, 24, 43, 12, 31, 34, 03, 22, 41, 10, 13, 32, 01, 20, \
+                 44, 42, 11, 30, 04, 23, 21, 40, 14, 33, 02, 10);        \
+        K8_ROUND(00, 42, 34, 21, 13, 03, 40, 32, 24, 11, 01, 43, 30, 22, \
+                 14, 04, 41, 33, 20, 12, 02, 44, 31, 23, 10, 11);        \
+        K8_ROUND(00, 04, 03, 02, 01, 40, 44, 43, 42, 41, 30, 34, 33, 32, \
+                 31, 20, 24, 23, 22, 21, 10, 14, 13, 12, 11, 12);        \
+        K8_ROUND(00, 20, 40, 10, 30, 44, 14, 34, 04, 24, 33, 03, 23, 43, \
+                 13, 22, 42, 12, 32, 02, 11, 31, 01, 21, 41, 13);        \
+        K8_ROUND(00, 22, 44, 11, 33, 14, 31, 03, 20, 42, 23, 40, 12, 34, \
+                 01, 32, 04, 21, 43, 10, 41, 13, 30, 02, 24, 14);        \
+        K8_ROUND(00, 32, 14, 41, 23, 31, 13, 40, 22, 04, 12, 44, 21, 03, \
+                 30, 43, 20, 02, 34, 11, 24, 01, 33, 10, 42, 15);        \
+        K8_ROUND(00, 43, 31, 24, 12, 13, 01, 44, 32, 20, 21, 14, 02, 40, \
+                 33, 34, 22, 10, 03, 41, 42, 30, 23, 11, 04, 16);        \
+        K8_ROUND(00, 34, 13, 42, 21, 01, 30, 14, 43, 22, 02, 31, 10, 44, \
+                 23, 03, 32, 11, 40, 24, 04, 33, 12, 41, 20, 17);        \
+        K8_ROUND(00, 03, 01, 04, 02, 30, 33, 31, 34, 32, 10, 13, 11, 14, \
+                 12, 40, 43, 41, 44, 42, 20, 23, 21, 24, 22, 18);        \
+        K8_ROUND(00, 40, 30, 20, 10, 33, 23, 13, 03, 43, 11, 01, 41, 31, \
+                 21, 44, 34, 24, 14, 04, 22, 12, 02, 42, 32, 19);        \
+        K8_ROUND(00, 44, 33, 22, 11, 23, 12, 01, 40, 34, 41, 30, 24, 13, \
+                 02, 14, 03, 42, 31, 20, 32, 21, 10, 04, 43, 20);        \
+        K8_ROUND(00, 14, 23, 32, 41, 12, 21, 30, 44, 03, 24, 33, 42, 01, \
+                 10, 31, 40, 04, 13, 22, 43, 02, 11, 20, 34, 21);        \
+        K8_ROUND(00, 31, 12, 43, 24, 21, 02, 33, 14, 40, 42, 23, 04, 30, \
+                 11, 13, 44, 20, 01, 32, 34, 10, 41, 22, 03, 22);        \
+        K8_ROUND(00, 13, 21, 34, 42, 02, 10, 23, 31, 44, 04, 12, 20, 33, \
+                 41, 01, 14, 22, 30, 43, 03, 11, 24, 32, 40, 23);        \
+    } while (0)
+
 void KeccakP1600times8_PermuteAll_24rounds(void *states)
 {
     V512 *st = (V512 *)states;
@@ -174,57 +234,160 @@ void KeccakP1600times8_PermuteAll_24rounds(void *states)
     V512 ct, c0, c1, c2, c3, c4;
 #endif
 
-    /* Pure pi-renaming across 24 rounds (order-24 cycle returns all 25
-     * state registers to their starting positions with zero register
-     * copies). */
-    K8_ROUND(00, 01, 02, 03, 04, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24,
-             30, 31, 32, 33, 34, 40, 41, 42, 43, 44, 0);
-    K8_ROUND(00, 30, 10, 40, 20, 11, 41, 21, 01, 31, 22, 02, 32, 12, 42,
-             33, 13, 43, 23, 03, 44, 24, 04, 34, 14, 1);
-    K8_ROUND(00, 33, 11, 44, 22, 41, 24, 02, 30, 13, 32, 10, 43, 21, 04,
-             23, 01, 34, 12, 40, 14, 42, 20, 03, 31, 2);
-    K8_ROUND(00, 23, 41, 14, 32, 24, 42, 10, 33, 01, 43, 11, 34, 02, 20,
-             12, 30, 03, 21, 44, 31, 04, 22, 40, 13, 3);
-    K8_ROUND(00, 12, 24, 31, 43, 42, 04, 11, 23, 30, 34, 41, 03, 10, 22,
-             21, 33, 40, 02, 14, 13, 20, 32, 44, 01, 4);
-    K8_ROUND(00, 21, 42, 13, 34, 04, 20, 41, 12, 33, 03, 24, 40, 11, 32,
-             02, 23, 44, 10, 31, 01, 22, 43, 14, 30, 5);
-    K8_ROUND(00, 02, 04, 01, 03, 20, 22, 24, 21, 23, 40, 42, 44, 41, 43,
-             10, 12, 14, 11, 13, 30, 32, 34, 31, 33, 6);
-    K8_ROUND(00, 10, 20, 30, 40, 22, 32, 42, 02, 12, 44, 04, 14, 24, 34,
-             11, 21, 31, 41, 01, 33, 43, 03, 13, 23, 7);
-    K8_ROUND(00, 11, 22, 33, 44, 32, 43, 04, 10, 21, 14, 20, 31, 42, 03,
-             41, 02, 13, 24, 30, 23, 34, 40, 01, 12, 8);
-    K8_ROUND(00, 41, 32, 23, 14, 43, 34, 20, 11, 02, 31, 22, 13, 04, 40,
-             24, 10, 01, 42, 33, 12, 03, 44, 30, 21, 9);
-    K8_ROUND(00, 24, 43, 12, 31, 34, 03, 22, 41, 10, 13, 32, 01, 20, 44,
-             42, 11, 30, 04, 23, 21, 40, 14, 33, 02, 10);
-    K8_ROUND(00, 42, 34, 21, 13, 03, 40, 32, 24, 11, 01, 43, 30, 22, 14,
-             04, 41, 33, 20, 12, 02, 44, 31, 23, 10, 11);
-    K8_ROUND(00, 04, 03, 02, 01, 40, 44, 43, 42, 41, 30, 34, 33, 32, 31,
-             20, 24, 23, 22, 21, 10, 14, 13, 12, 11, 12);
-    K8_ROUND(00, 20, 40, 10, 30, 44, 14, 34, 04, 24, 33, 03, 23, 43, 13,
-             22, 42, 12, 32, 02, 11, 31, 01, 21, 41, 13);
-    K8_ROUND(00, 22, 44, 11, 33, 14, 31, 03, 20, 42, 23, 40, 12, 34, 01,
-             32, 04, 21, 43, 10, 41, 13, 30, 02, 24, 14);
-    K8_ROUND(00, 32, 14, 41, 23, 31, 13, 40, 22, 04, 12, 44, 21, 03, 30,
-             43, 20, 02, 34, 11, 24, 01, 33, 10, 42, 15);
-    K8_ROUND(00, 43, 31, 24, 12, 13, 01, 44, 32, 20, 21, 14, 02, 40, 33,
-             34, 22, 10, 03, 41, 42, 30, 23, 11, 04, 16);
-    K8_ROUND(00, 34, 13, 42, 21, 01, 30, 14, 43, 22, 02, 31, 10, 44, 23,
-             03, 32, 11, 40, 24, 04, 33, 12, 41, 20, 17);
-    K8_ROUND(00, 03, 01, 04, 02, 30, 33, 31, 34, 32, 10, 13, 11, 14, 12,
-             40, 43, 41, 44, 42, 20, 23, 21, 24, 22, 18);
-    K8_ROUND(00, 40, 30, 20, 10, 33, 23, 13, 03, 43, 11, 01, 41, 31, 21,
-             44, 34, 24, 14, 04, 22, 12, 02, 42, 32, 19);
-    K8_ROUND(00, 44, 33, 22, 11, 23, 12, 01, 40, 34, 41, 30, 24, 13, 02,
-             14, 03, 42, 31, 20, 32, 21, 10, 04, 43, 20);
-    K8_ROUND(00, 14, 23, 32, 41, 12, 21, 30, 44, 03, 24, 33, 42, 01, 10,
-             31, 40, 04, 13, 22, 43, 02, 11, 20, 34, 21);
-    K8_ROUND(00, 31, 12, 43, 24, 21, 02, 33, 14, 40, 42, 23, 04, 30, 11,
-             13, 44, 20, 01, 32, 34, 10, 41, 22, 03, 22);
-    K8_ROUND(00, 13, 21, 34, 42, 02, 10, 23, 31, 44, 04, 12, 20, 33, 41,
-             01, 14, 22, 30, 43, 03, 11, 24, 32, 40, 23);
+    K8_PERMUTE24();
+
+    st[0] = s00;
+    st[1] = s10;
+    st[2] = s20;
+    st[3] = s30;
+    st[4] = s40;
+    st[5] = s01;
+    st[6] = s11;
+    st[7] = s21;
+    st[8] = s31;
+    st[9] = s41;
+    st[10] = s02;
+    st[11] = s12;
+    st[12] = s22;
+    st[13] = s32;
+    st[14] = s42;
+    st[15] = s03;
+    st[16] = s13;
+    st[17] = s23;
+    st[18] = s33;
+    st[19] = s43;
+    st[20] = s04;
+    st[21] = s14;
+    st[22] = s24;
+    st[23] = s34;
+    st[24] = s44;
+}
+
+/* Split even/odd 8x8 64-bit transpose using <= 5 temporary ZMMs so all 25
+ * Keccak state ZMMs stay resident with zero stack spills. */
+static inline void transpose8x8_contig_lowreg(uint8_t *dst, size_t off,
+                                              V512 r0, V512 r1, V512 r2,
+                                              V512 r3, V512 r4, V512 r5,
+                                              V512 r6, V512 r7)
+{
+    V512 a = _mm512_unpacklo_epi64(r0, r1);
+    V512 b = _mm512_unpacklo_epi64(r2, r3);
+    V512 u0 = _mm512_shuffle_i64x2(a, b, 0x88);
+    V512 u2 = _mm512_shuffle_i64x2(a, b, 0xDD);
+    a = _mm512_unpacklo_epi64(r4, r5);
+    b = _mm512_unpacklo_epi64(r6, r7);
+    {
+        V512 u4 = _mm512_shuffle_i64x2(a, b, 0x88);
+        V512 u6 = _mm512_shuffle_i64x2(a, b, 0xDD);
+        _mm512_storeu_si512((void *)(dst + 0 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u0, u4, 0x88));
+        _mm512_storeu_si512((void *)(dst + 4 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u0, u4, 0xDD));
+        _mm512_storeu_si512((void *)(dst + 2 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u2, u6, 0x88));
+        _mm512_storeu_si512((void *)(dst + 6 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u2, u6, 0xDD));
+    }
+
+    a = _mm512_unpackhi_epi64(r0, r1);
+    b = _mm512_unpackhi_epi64(r2, r3);
+    u0 = _mm512_shuffle_i64x2(a, b, 0x88);
+    u2 = _mm512_shuffle_i64x2(a, b, 0xDD);
+    a = _mm512_unpackhi_epi64(r4, r5);
+    b = _mm512_unpackhi_epi64(r6, r7);
+    {
+        V512 u4 = _mm512_shuffle_i64x2(a, b, 0x88);
+        V512 u6 = _mm512_shuffle_i64x2(a, b, 0xDD);
+        _mm512_storeu_si512((void *)(dst + 1 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u0, u4, 0x88));
+        _mm512_storeu_si512((void *)(dst + 5 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u0, u4, 0xDD));
+        _mm512_storeu_si512((void *)(dst + 3 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u2, u6, 0x88));
+        _mm512_storeu_si512((void *)(dst + 7 * SHAKE256_RATE + off),
+                            _mm512_shuffle_i64x2(u2, u6, 0xDD));
+    }
+}
+
+static inline void store1x8_contig_u64(uint8_t *dst, V512 v)
+{
+    __m128i x = _mm512_castsi512_si128(v);
+    _mm_storeu_si64(dst + 0 * SHAKE256_RATE + 128, x);
+    _mm_storeu_si64(dst + 1 * SHAKE256_RATE + 128,
+                    _mm_unpackhi_epi64(x, x));
+    x = _mm512_extracti64x2_epi64(v, 1);
+    _mm_storeu_si64(dst + 2 * SHAKE256_RATE + 128, x);
+    _mm_storeu_si64(dst + 3 * SHAKE256_RATE + 128,
+                    _mm_unpackhi_epi64(x, x));
+    x = _mm512_extracti64x2_epi64(v, 2);
+    _mm_storeu_si64(dst + 4 * SHAKE256_RATE + 128, x);
+    _mm_storeu_si64(dst + 5 * SHAKE256_RATE + 128,
+                    _mm_unpackhi_epi64(x, x));
+    x = _mm512_extracti64x2_epi64(v, 3);
+    _mm_storeu_si64(dst + 6 * SHAKE256_RATE + 128, x);
+    _mm_storeu_si64(dst + 7 * SHAKE256_RATE + 128,
+                    _mm_unpackhi_epi64(x, x));
+}
+
+/* Use EVEX memory-broadcast vpxorq for Iota inside the multi-block loop so
+ * neither GCC nor Clang LICM hoists 24 ZMM round constants onto the stack.
+ */
+#undef K8_IOTA
+#define K8_IOTA(x, rn) xor_rc64((x), &KeccakF_RoundConstants[(rn)])
+
+void shake256x8_squeezeblocks_contig(uint8_t *dst, size_t nblocks,
+                                     keccakx8_state *state)
+{
+    V512 *st = state->s;
+    V512 s00, s10, s20, s30, s40;
+    V512 s01, s11, s21, s31, s41;
+    V512 s02, s12, s22, s32, s42;
+    V512 s03, s13, s23, s33, s43;
+    V512 s04, s14, s24, s34, s44;
+#if defined(__clang__)
+    V512 d0, d1, d2, d3, d4, t0, t1;
+#else
+    V512 ct, c0, c1, c2, c3, c4;
+#endif
+
+    if (nblocks == 0)
+        return;
+
+    s00 = st[0];
+    s10 = st[1];
+    s20 = st[2];
+    s30 = st[3];
+    s40 = st[4];
+    s01 = st[5];
+    s11 = st[6];
+    s21 = st[7];
+    s31 = st[8];
+    s41 = st[9];
+    s02 = st[10];
+    s12 = st[11];
+    s22 = st[12];
+    s32 = st[13];
+    s42 = st[14];
+    s03 = st[15];
+    s13 = st[16];
+    s23 = st[17];
+    s33 = st[18];
+    s43 = st[19];
+    s04 = st[20];
+    s14 = st[21];
+    s24 = st[22];
+    s34 = st[23];
+    s44 = st[24];
+
+    do {
+        K8_PERMUTE24();
+        transpose8x8_contig_lowreg(dst, 0, s00, s10, s20, s30, s40, s01,
+                                   s11, s21);
+        transpose8x8_contig_lowreg(dst, 64, s31, s41, s02, s12, s22, s32,
+                                   s42, s03);
+        store1x8_contig_u64(dst, s13);
+        dst += 8 * SHAKE256_RATE;
+    } while (--nblocks > 0);
 
     st[0] = s00;
     st[1] = s10;

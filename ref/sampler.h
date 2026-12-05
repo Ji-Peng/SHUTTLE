@@ -374,6 +374,10 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
 int gauss_minibatch_avx512(int32_t *r, size_t *coefcnt, size_t len,
                            const uint8_t *batch, const uint8_t *signs,
                            gauss_pool *pool);
+size_t gauss_minibatch_run_avx512(int32_t *r, size_t *coefcnt, size_t len,
+                                  const uint8_t *batches,
+                                  size_t avail_bytes, size_t max_batches,
+                                  const uint8_t *signs, gauss_pool *pool);
 #endif
 
 #if defined(USE_AVX2_SAMPLER)
