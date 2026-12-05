@@ -543,6 +543,75 @@ static inline __m512i exp63_hi32_x8(__m512i v)
     return _mm512_shuffle_epi32(v, _MM_PERM_DDBB);
 }
 
+static inline __m512i exp63_add_u64_bcst(__m512i a, const uint64_t *cp)
+{
+    __asm__("vpaddq %1%{1to8%}, %0, %0" : "+v"(a) : "m"(*cp));
+    return a;
+}
+
+static inline __m512i exp63_mul_u32_bcst(__m512i a, const uint64_t *cp)
+{
+    __asm__("vpmuludq %1%{1to8%}, %0, %0" : "+v"(a) : "m"(*cp));
+    return a;
+}
+
+static inline __m512i exp63_and_u64_bcst(__m512i a, const uint64_t *cp)
+{
+    __asm__("vpandq %1%{1to8%}, %0, %0" : "+v"(a) : "m"(*cp));
+    return a;
+}
+
+enum {
+    EXP63_K_ILO = 0,
+    EXP63_K_IHI = 1,
+    EXP63_K_MMUL = 2,
+    EXP63_K_MBIAS = 3,
+    EXP63_K_C15 = 4,
+    EXP63_K_LBL = 5,
+    EXP63_K_LBH = 6,
+    EXP63_K_NOT15 = 7,
+    EXP63_K_C6LO = 8,
+    EXP63_K_C6HI = 9
+};
+
+static const uint64_t EXP63_K64[10] = {
+    SHUTTLE_EXP63_I80 & UINT64_C(0xFFFFFFFF),
+    SHUTTLE_EXP63_I80 >> 32,
+    EXP63_M_MUL,
+    EXP63_M_BIAS,
+    (uint64_t)(SHUTTLE_EXP63_B - 1),
+    SHUTTLE_EXP63_LB &UINT64_C(0xFFFFFFFF),
+    SHUTTLE_EXP63_LB >> 32,
+    UINT64_C(0xFFFFFFFFFFFFFFF0),
+    UINT64_C(0x22672701),
+    UINT64_C(0x0059120C),
+};
+
+static inline __m512i exp63_init_p_x8(__m512i xr, __m512i xrh)
+{
+    __m512i hh = exp63_mul_u32_bcst(xrh, &EXP63_K64[EXP63_K_C6HI]);
+    __m512i hl = exp63_mul_u32_bcst(xr, &EXP63_K64[EXP63_K_C6HI]);
+    __m512i lh = exp63_mul_u32_bcst(xrh, &EXP63_K64[EXP63_K_C6LO]);
+    __m512i s0 = _mm512_add_epi64(hh, exp63_srl32_x8(lh));
+    __m512i s1 =
+        exp63_add_u64_bcst(_mm512_srli_epi64(hl, 32),
+                           &SHUTTLE_EXP63_C[SHUTTLE_EXP63_DEGREE - 1]);
+    return _mm512_add_epi64(s0, s1);
+}
+
+static inline __m512i exp63_horner_step_x8(__m512i p, __m512i xr,
+                                           __m512i xrh,
+                                           const uint64_t *ckp)
+{
+    __m512i ph = exp63_hi32_x8(p);
+    __m512i lh = _mm512_mul_epu32(p, xrh);
+    __m512i hh = _mm512_mul_epu32(ph, xrh);
+    __m512i hl = _mm512_mul_epu32(ph, xr);
+    __m512i s0 = _mm512_add_epi64(hh, exp63_srl32_x8(lh));
+    __m512i s1 = exp63_add_u64_bcst(_mm512_srli_epi64(hl, 32), ckp);
+    return _mm512_add_epi64(s0, s1);
+}
+
 static inline __m512i exp63_mulh3_x8(__m512i a, __m512i ah, __m512i b,
                                      __m512i bh)
 {
@@ -666,6 +735,158 @@ static inline void exp63_thresh_vec32(uint64_t *thr, const int32_t *x,
     exp63_eval4_avx512(tv, x9_h, y);
     for (s = 0; s < EXP63_VEC_NV; s++) {
         _mm512_storeu_si512((void *)(thr + 8 * s), tv[s]);
+    }
+}
+
+/* Eight-chain (64-candidate, two mini-batches) Q63 threshold evaluation
+ * with zero ZMM stack spills: over all reachable (x, y) in [0..36] x
+ * [0..255], cell index m lies in [15, 96] (< 256, m >> 4 <= 6), so all
+ * eight mv[0..7] vectors pack into a single ZMM `mpk` (one byte per chain
+ * per qword), and EVEX {1to8} memory broadcasts keep peak live ZMMs at
+ * 26 + 3 = 29 <= 32. */
+static inline void exp63_eval8_avx512(__m512i tv[2 * EXP63_VEC_NV],
+                                      __m512i xa0_9, __m512i xb0_9,
+                                      const uint8_t *yp0, __m512i xa1_9,
+                                      __m512i xb1_9, const uint8_t *yp1,
+                                      __m512i *keep_live)
+{
+    __m512i xr[8], xrh[8], p[8];
+    __m512i mpk;
+    int k;
+
+#    define EXP63_HEADER_ONE(xr_dst, mv_dst, x9_256, yp_ptr)              \
+        do {                                                              \
+            __m512i yv_ = _mm512_cvtepu8_epi64(                           \
+                _mm_loadl_epi64((const __m128i_u *)(yp_ptr)));            \
+            __m512i num_ = _mm512_mul_epu32(                              \
+                yv_,                                                      \
+                _mm512_add_epi64(yv_, _mm512_cvtepi32_epi64(x9_256)));    \
+            __m512i av4_ = _mm512_add_epi64(                              \
+                _mm512_slli_epi64(                                        \
+                    exp63_mul_u32_bcst(num_, &EXP63_K64[EXP63_K_IHI]),    \
+                    16),                                                  \
+                exp63_and_u64_bcst(                                       \
+                    _mm512_srli_epi64(exp63_mul_u32_bcst(                 \
+                                          num_, &EXP63_K64[EXP63_K_ILO]), \
+                                      16),                                \
+                    &EXP63_K64[EXP63_K_NOT15]));                          \
+            (mv_dst) = exp63_add_u64_bcst(                                \
+                _mm512_srli_epi64(                                        \
+                    exp63_add_u64_bcst(                                   \
+                        exp63_mul_u32_bcst(num_,                          \
+                                           &EXP63_K64[EXP63_K_MMUL]),     \
+                        &EXP63_K64[EXP63_K_MBIAS]),                       \
+                    40),                                                  \
+                &EXP63_K64[EXP63_K_C15]);                                 \
+            (xr_dst) = _mm512_add_epi64(                                  \
+                _mm512_sub_epi64(                                         \
+                    _mm512_slli_epi64(                                    \
+                        exp63_mul_u32_bcst((mv_dst),                      \
+                                           &EXP63_K64[EXP63_K_LBH]),      \
+                        32 - SHUTTLE_EXP63_BETA),                         \
+                    av4_),                                                \
+                _mm512_srli_epi64(exp63_mul_u32_bcst(                     \
+                                      (mv_dst), &EXP63_K64[EXP63_K_LBL]), \
+                                  SHUTTLE_EXP63_BETA));                   \
+        } while (0)
+
+    {
+        __m512i m0, m1, m2, m3;
+        EXP63_HEADER_ONE(xr[0], m0, _mm512_castsi512_si256(xa0_9),
+                         yp0 + 0);
+        EXP63_HEADER_ONE(xr[1], m1, _mm512_extracti64x4_epi64(xa0_9, 1),
+                         yp0 + 8);
+        EXP63_HEADER_ONE(xr[2], m2, _mm512_castsi512_si256(xb0_9),
+                         yp0 + 16);
+        EXP63_HEADER_ONE(xr[3], m3, _mm512_extracti64x4_epi64(xb0_9, 1),
+                         yp0 + 24);
+        mpk =
+            _mm512_or_si512(_mm512_or_si512(m0, _mm512_slli_epi64(m1, 8)),
+                            _mm512_or_si512(_mm512_slli_epi64(m2, 16),
+                                            _mm512_slli_epi64(m3, 24)));
+
+        EXP63_HEADER_ONE(xr[4], m0, _mm512_castsi512_si256(xa1_9),
+                         yp1 + 0);
+        EXP63_HEADER_ONE(xr[5], m1, _mm512_extracti64x4_epi64(xa1_9, 1),
+                         yp1 + 8);
+        EXP63_HEADER_ONE(xr[6], m2, _mm512_castsi512_si256(xb1_9),
+                         yp1 + 16);
+        EXP63_HEADER_ONE(xr[7], m3, _mm512_extracti64x4_epi64(xb1_9, 1),
+                         yp1 + 24);
+        mpk = _mm512_or_si512(
+            mpk,
+            _mm512_or_si512(_mm512_or_si512(_mm512_slli_epi64(m0, 32),
+                                            _mm512_slli_epi64(m1, 40)),
+                            _mm512_or_si512(_mm512_slli_epi64(m2, 48),
+                                            _mm512_slli_epi64(m3, 56))));
+    }
+#    undef EXP63_HEADER_ONE
+
+    xrh[0] = exp63_hi32_x8(xr[0]);
+    xrh[1] = exp63_hi32_x8(xr[1]);
+    xrh[2] = exp63_hi32_x8(xr[2]);
+    xrh[3] = exp63_hi32_x8(xr[3]);
+    xrh[4] = exp63_hi32_x8(xr[4]);
+    xrh[5] = exp63_hi32_x8(xr[5]);
+    xrh[6] = exp63_hi32_x8(xr[6]);
+    xrh[7] = exp63_hi32_x8(xr[7]);
+
+    p[0] = exp63_init_p_x8(xr[0], xrh[0]);
+    p[1] = exp63_init_p_x8(xr[1], xrh[1]);
+    p[2] = exp63_init_p_x8(xr[2], xrh[2]);
+    p[3] = exp63_init_p_x8(xr[3], xrh[3]);
+    p[4] = exp63_init_p_x8(xr[4], xrh[4]);
+    p[5] = exp63_init_p_x8(xr[5], xrh[5]);
+    p[6] = exp63_init_p_x8(xr[6], xrh[6]);
+    p[7] = exp63_init_p_x8(xr[7], xrh[7]);
+
+    for (k = SHUTTLE_EXP63_DEGREE - 2; k >= 0; k--) {
+        const uint64_t *ckp = &SHUTTLE_EXP63_C[k];
+        __asm__("" : "+v"(*keep_live), "+v"(mpk));
+        p[0] = exp63_horner_step_x8(p[0], xr[0], xrh[0], ckp);
+        p[1] = exp63_horner_step_x8(p[1], xr[1], xrh[1], ckp);
+        p[2] = exp63_horner_step_x8(p[2], xr[2], xrh[2], ckp);
+        p[3] = exp63_horner_step_x8(p[3], xr[3], xrh[3], ckp);
+        p[4] = exp63_horner_step_x8(p[4], xr[4], xrh[4], ckp);
+        p[5] = exp63_horner_step_x8(p[5], xr[5], xrh[5], ckp);
+        p[6] = exp63_horner_step_x8(p[6], xr[6], xrh[6], ckp);
+        p[7] = exp63_horner_step_x8(p[7], xr[7], xrh[7], ckp);
+    }
+
+    {
+        const __m512i tab_lo =
+            _mm512_loadu_si512((const void *)SHUTTLE_EXP63_T);
+        const __m512i tab_hi =
+            _mm512_loadu_si512((const void *)(SHUTTLE_EXP63_T + 8));
+        const __m512i mask4 = _mm512_set1_epi64(0xF);
+
+#    define EXP63_FINAL_ONE(tv_dst, p_v, sh_bits)                        \
+        do {                                                             \
+            __m512i ms_ = ((sh_bits) == 0)                               \
+                              ? mpk                                      \
+                              : _mm512_srli_epi64(mpk, (sh_bits));       \
+            __m512i ttab_ =                                              \
+                _mm512_permutex2var_epi64(tab_lo, ms_, tab_hi);          \
+            __m512i wv_ = exp63_mulh3_x8((p_v), exp63_hi32_x8((p_v)),    \
+                                         ttab_, exp63_hi32_x8(ttab_));   \
+            __m512i es_ =                                                \
+                ((sh_bits) == 56)                                        \
+                    ? _mm512_srli_epi64(mpk, 60)                         \
+                    : _mm512_and_si512(                                  \
+                          _mm512_srli_epi64(mpk, (sh_bits) + 4), mask4); \
+            (tv_dst) =                                                   \
+                _mm512_srlv_epi64(_mm512_add_epi64(wv_, wv_), es_);      \
+        } while (0)
+
+        EXP63_FINAL_ONE(tv[0], p[0], 0);
+        EXP63_FINAL_ONE(tv[1], p[1], 8);
+        EXP63_FINAL_ONE(tv[2], p[2], 16);
+        EXP63_FINAL_ONE(tv[3], p[3], 24);
+        EXP63_FINAL_ONE(tv[4], p[4], 32);
+        EXP63_FINAL_ONE(tv[5], p[5], 40);
+        EXP63_FINAL_ONE(tv[6], p[6], 48);
+        EXP63_FINAL_ONE(tv[7], p[7], 56);
+#    undef EXP63_FINAL_ONE
     }
 }
 
@@ -897,6 +1118,173 @@ static inline int gauss_minibatch_fused_avx512(int32_t *r, size_t *coefcnt,
         }
     }
 }
+
+/* Fused two-minibatch (64-candidate) kernel for *coefcnt + GAUSS_BATCH <
+ * len: runs CDT prescan/resolve on batch0 and batch1, evaluates all 8 Q63
+ * threshold vectors in a single interleaved zero-spill exp63_eval8_avx512
+ * pass, then finalizes batch0 (guaranteed full 32-candidate consumption)
+ * followed by batch1 in exact stream order. */
+#    if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#    endif
+static void
+gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt, size_t len,
+                              const uint8_t *batches, const uint8_t *signs,
+                              gauss_pool *pool)
+{
+    const uint8_t *b0 = batches;
+    const uint8_t *b1 = batches + SAMPLE_Y_BATCH_BYTES;
+    const uint8_t *yp0 = b0 + SAMPLE_Y_CDT_RAND_BYTES;
+    const uint8_t *yp1 = b1 + SAMPLE_Y_CDT_RAND_BYTES;
+    __m512i xpk16, xa0_9, xb0_9, xa1_9, xb1_9;
+    __m512i tv[2 * EXP63_VEC_NV];
+
+    {
+        const __m512i top = _mm512_load_si512((const void *)RCDT_Z_TOP_LM);
+        const __m512i cb_vec = _mm512_loadu_si512((const void *)pool->cb);
+        const __m512i iota16 = _mm512_setr_epi32(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i v16 = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+        __m512i fa, fb, ca, cb, ida, idb, xa, xb, xv16_0, xv16_1;
+        __mmask16 fza, fzb, amba, ambb, exa0, exb0, exa1, exb1;
+        uint32_t cnt_a = pool->cnt_s, cnt_b;
+
+        unpack32_le24(b0, &fa, &fb);
+        amba = prescan16_z(fa, top, &ca, &fza);
+        ambb = prescan16_z(fb, top, &cb, &fzb);
+        cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
+        ida = _mm512_maskz_expand_epi32(
+            amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
+        idb = _mm512_maskz_expand_epi32(
+            ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
+        exa0 = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
+        exb0 = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
+        xa = resolve16_z(ca, amba, fza, exa0, ida, cb_vec);
+        xb = resolve16_z(cb, ambb, fzb, exb0, idb, cb_vec);
+        cnt_a = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
+        xv16_0 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm512_cvtepi32_epi16(xa)),
+            _mm512_cvtepi32_epi16(xb), 1);
+        xa0_9 = _mm512_slli_epi32(xa, 9);
+        xb0_9 = _mm512_slli_epi32(xb, 9);
+
+        unpack32_le24(b1, &fa, &fb);
+        amba = prescan16_z(fa, top, &ca, &fza);
+        ambb = prescan16_z(fb, top, &cb, &fzb);
+        cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
+        ida = _mm512_maskz_expand_epi32(
+            amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
+        idb = _mm512_maskz_expand_epi32(
+            ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
+        exa1 = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
+        exb1 = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
+        xa = resolve16_z(ca, amba, fza, exa1, ida, cb_vec);
+        xb = resolve16_z(cb, ambb, fzb, exb1, idb, cb_vec);
+        pool->cnt_s = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
+        pool->exhausted |=
+            1u ^ ct_is_zero_u32((uint32_t)(exa0 | exb0 | exa1 | exb1));
+        xv16_1 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm512_cvtepi32_epi16(xa)),
+            _mm512_cvtepi32_epi16(xb), 1);
+        xpk16 = _mm512_or_si512(xv16_0, _mm512_slli_epi16(xv16_1, 8));
+        xa1_9 = _mm512_slli_epi32(xa, 9);
+        xb1_9 = _mm512_slli_epi32(xb, 9);
+    }
+
+    exp63_eval8_avx512(tv, xa0_9, xb0_9, yp0, xa1_9, xb1_9, yp1, &xpk16);
+
+    {
+        const uint8_t *rej0 =
+            b0 + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES;
+        const uint8_t *rej1 =
+            b1 + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES;
+        const __m512i cand0 = _mm512_or_si512(
+            _mm512_slli_epi16(xpk16, 8),
+            _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256((const __m256i_u *)yp0)));
+        const __m512i cand1 = _mm512_or_si512(
+            _mm512_and_si512(xpk16, _mm512_set1_epi16((short)0xFF00u)),
+            _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256((const __m256i_u *)yp1)));
+        const uint32_t zero_m0 = (uint32_t)_mm512_cmpeq_epi16_mask(
+            cand0, _mm512_setzero_si512());
+        const uint32_t zero_m1 = (uint32_t)_mm512_cmpeq_epi16_mask(
+            cand1, _mm512_setzero_si512());
+        const __m512i pt_lo0 =
+            _mm512_loadu_si512((const void *)(pool->t_lo));
+        const __m512i pt_lo1 =
+            _mm512_loadu_si512((const void *)(pool->t_lo + 16));
+        const __m512i pt_hi0 =
+            _mm512_loadu_si512((const void *)(pool->t_hi));
+        const __m512i pt_hi1 =
+            _mm512_loadu_si512((const void *)(pool->t_hi + 16));
+        const __m512i perm_even = _mm512_setr_epi32(
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i perm_odd = _mm512_setr_epi32(
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        const __m512i iota16 = _mm512_setr_epi32(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i w_all0 = _mm512_loadu_si512((const void *)rej0);
+        const uint32_t foldb0 =
+            (uint32_t)_mm512_test_epi16_mask(w_all0, _mm512_set1_epi16(1));
+        uint32_t cnt_cur = pool->cnt_t;
+        __mmask16 eq0, ex0, am0, eq1, ex1, am1;
+
+        am0 = bernoulli16_avx512(tv[0], tv[1],
+                                 _mm512_castsi512_si256(w_all0), pt_lo0,
+                                 pt_lo1, pt_hi0, pt_hi1, perm_even,
+                                 perm_odd, iota16, &cnt_cur, &eq0, &ex0);
+        am1 = bernoulli16_avx512(tv[2], tv[3],
+                                 _mm512_extracti64x4_epi64(w_all0, 1),
+                                 pt_lo0, pt_lo1, pt_hi0, pt_hi1, perm_even,
+                                 perm_odd, iota16, &cnt_cur, &eq1, &ex1);
+
+        /* Caller guarantees *coefcnt + GAUSS_BATCH < len, so batch0 always
+         * consumes all 32 candidates (naccept0 <= 32 < len - *coefcnt). */
+        {
+            uint32_t accept0 = ((uint32_t)am0 | ((uint32_t)am1 << 16)) &
+                               ~(zero_m0 & foldb0);
+            unsigned nwritten0 = (unsigned)_mm_popcnt_u32(accept0);
+            __m512i comp0 =
+                _mm512_maskz_compress_epi16((__mmask32)accept0, cand0);
+            uint64_t sbits0 =
+                load_le64(signs + (*coefcnt >> 3)) >> (*coefcnt & 7u);
+            __m512i res0 =
+                _mm512_mask_sub_epi16(comp0, (__mmask32)(uint32_t)sbits0,
+                                      _mm512_setzero_si512(), comp0);
+            unsigned nlo0 = nwritten0 < 16u ? nwritten0 : 16u;
+            unsigned nhi0 = nwritten0 > 16u ? nwritten0 - 16u : 0u;
+            _mm512_mask_storeu_epi32(
+                r + *coefcnt, (__mmask16)_bzhi_u32(0xFFFFu, nlo0),
+                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(res0)));
+            _mm512_mask_storeu_epi32(
+                r + *coefcnt + 16, (__mmask16)_bzhi_u32(0xFFFFu, nhi0),
+                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(res0, 1)));
+            *coefcnt += (size_t)nwritten0;
+            pool->cnt_t = cnt_cur;
+            pool->exhausted |= 1u ^ ct_is_zero_u32((uint32_t)(ex0 | ex1));
+        }
+
+        {
+            const __m512i w_all1 = _mm512_loadu_si512((const void *)rej1);
+            const uint32_t foldb1 = (uint32_t)_mm512_test_epi16_mask(
+                w_all1, _mm512_set1_epi16(1));
+            am0 = bernoulli16_avx512(
+                tv[4], tv[5], _mm512_castsi512_si256(w_all1), pt_lo0,
+                pt_lo1, pt_hi0, pt_hi1, perm_even, perm_odd, iota16,
+                &cnt_cur, &eq0, &ex0);
+            am1 = bernoulli16_avx512(
+                tv[6], tv[7], _mm512_extracti64x4_epi64(w_all1, 1), pt_lo0,
+                pt_lo1, pt_hi0, pt_hi1, perm_even, perm_odd, iota16,
+                &cnt_cur, &eq1, &ex1);
+            (void)finalize_compact_avx512(
+                r, coefcnt, len, cand1, zero_m1,
+                (uint32_t)am0 | ((uint32_t)am1 << 16), foldb1,
+                (uint32_t)eq0 | ((uint32_t)eq1 << 16),
+                (uint32_t)ex0 | ((uint32_t)ex1 << 16), signs, pool);
+        }
+    }
+}
 #endif /* SHUTTLE_SAMPLER_Y_AVX512 */
 
 void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
@@ -994,6 +1382,17 @@ size_t gauss_minibatch_run_avx512(int32_t *r, size_t *coefcnt, size_t len,
                                   const uint8_t *signs, gauss_pool *pool)
 {
     size_t done = 0;
+#    if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    while (*coefcnt + (size_t)GAUSS_BATCH < len &&
+           done + 2u <= max_batches &&
+           avail_bytes >= 2u * (size_t)SAMPLE_Y_BATCH_BYTES) {
+        gauss_minibatch2_fused_avx512(r, coefcnt, len, batches, signs,
+                                      pool);
+        batches += 2u * (size_t)SAMPLE_Y_BATCH_BYTES;
+        avail_bytes -= 2u * (size_t)SAMPLE_Y_BATCH_BYTES;
+        done += 2u;
+    }
+#    endif
     while (*coefcnt < len && done < max_batches &&
            avail_bytes >= (size_t)SAMPLE_Y_BATCH_BYTES) {
         (void)gauss_minibatch_avx512(r, coefcnt, len, batches, signs,

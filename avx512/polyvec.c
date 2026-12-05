@@ -1524,7 +1524,8 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         if (rem_batches > batch_cap - batches)
             rem_batches = batch_cap - batches;
         sample_y_stream_ensure_hint(
-            ys, SAMPLE_Y_BATCH_BYTES,
+            ys,
+            (rem_batches >= 2u ? 2u : 1u) * (size_t)SAMPLE_Y_BATCH_BYTES,
             rem_batches * (size_t)SAMPLE_Y_BATCH_BYTES);
 
 #if !(defined(PROF_TIME) || defined(PROF_RAND)) &&         \

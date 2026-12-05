@@ -97,16 +97,27 @@ def parse_avx512_sampler_consts(path: Path):
     top_lm = [int(v.rstrip("Uu"), 16) for v in re.findall(r"0x[0-9A-Fa-f]+U?", lm_blk)]
     if len(top_lm) != 16:
         raise SystemExit(f"expected 16 RCDT_Z_TOP_LM entries, got {len(top_lm)}")
-    return m_mul, top7, top15, top16, top_lm
+    k64_blk = txt.split("EXP63_K64[")[1].split("};")[0]
+    k64_lits = [int(v, 16) for v in re.findall(r"UINT64_C\((0x[0-9A-Fa-f]+)\)", k64_blk)]
+    # Last two UINT64_C(...) entries in EXP63_K64 are C6LO and C6HI.
+    if len(k64_lits) < 3:
+        raise SystemExit("failed to parse EXP63_K64 literals in avx512/sampler.c")
+    c6_lo_k64, c6_hi_k64 = k64_lits[-2], k64_lits[-1]
+    return m_mul, top7, top15, top16, top_lm, c6_lo_k64, c6_hi_k64
 
 
-def verify_exp63(x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul):
+def verify_exp63(
+    x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul, c6_lo_k64, c6_hi_k64
+):
+    if c6_lo_k64 != (coeffs[deg] & M32) or c6_hi_k64 != (coeffs[deg] >> 32):
+        raise SystemExit("EXP63_K64 C6_LO/C6_HI disagrees with SHUTTLE_EXP63_C[6]")
     shift = 40
     bias = (1 << shift) - 1
     k_lo = 0
     k_hi = 1 << 60
     i_hi, i_lo = i80 >> 32, i80 & M32
     lb_hi, lb_lo = lb >> 32, lb & M32
+    m_min, m_max = 1 << 60, 0
 
     for x in range(x_max + 1):
         for y in range(y_max + 1):
@@ -139,6 +150,10 @@ def verify_exp63(x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul)
             x9 = (x << 9) & M32
             num = y * (y + x9)
             mv = ((num * m_mul + bias) >> shift) + (b - 1)
+            m_min = min(m_min, mv)
+            m_max = max(m_max, mv)
+            if not (0 <= mv <= 0xFF and (mv >> beta) <= 0xF):
+                raise SystemExit(f"mv={mv} out of 8-bit mpk / 4-bit exponent range")
             av4 = (
                 ((num * i_hi) << 16) + (((num * i_lo) >> 16) & (~0xF & M64))
             ) & M64
@@ -170,9 +185,28 @@ def verify_exp63(x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul)
         raise SystemExit(
             f"EXP63_M_MUL={m_mul:#x} outside valid interval [{k_lo:#x}, {k_hi:#x}]"
         )
+    # Verify 8-chain mpk byte-packing and xpk16 16-bit candidate packing.
+    test_ms = [m_min, 16, 31, 47, 63, 79, 94, m_max]
+    mpk = 0
+    for s, ms in enumerate(test_ms):
+        mpk |= ms << (8 * s)
+    for s, ms in enumerate(test_ms):
+        sh = 8 * s
+        idx_u = mpk if sh == 0 else (mpk >> sh)
+        exp_u = (mpk >> 60) if sh == 56 else ((mpk >> (sh + 4)) & 0xF)
+        if (idx_u & 0xF) != (ms & 0xF) or exp_u != (ms >> beta):
+            raise SystemExit(f"mpk unpack mismatch at chain {s}")
+    for x0 in range(x_max + 1):
+        for x1 in range(x_max + 1):
+            xpk16 = x0 | ((x1 << 8) & 0xFFFF)
+            for y0, y1 in ((0, 0), (1, 255), (255, 1), (170, 85)):
+                c0 = ((xpk16 << 8) & 0xFFFF) | y0
+                c1 = (xpk16 & 0xFF00) | y1
+                if c0 != ((x0 << 8) | y0) or c1 != ((x1 << 8) | y1):
+                    raise SystemExit(f"xpk16 unpack mismatch at ({x0}, {x1})")
     print(
-        f"[PASS] exp63: 0 mismatches across {(x_max + 1) * (y_max + 1)} (x, y) pairs "
-        f"(EXP63_M_MUL={m_mul:#x} in [{k_lo:#x}, {k_hi:#x}])"
+        f"[PASS] exp63 + eval8 packing: 0 mismatches across {(x_max + 1) * (y_max + 1)} "
+        f"(x, y) pairs (m in [{m_min}, {m_max}], EXP63_M_MUL={m_mul:#x} in [{k_lo:#x}, {k_hi:#x}])"
     )
 
 
@@ -315,10 +349,12 @@ def main() -> int:
         ROOT / "tools" / "approx_exp_poly.h"
     )
     rows = parse_rcdt_z(ROOT / "tools" / "rcdt_tables.h")
-    m_mul, top7, top15, top16, top_lm = parse_avx512_sampler_consts(
+    m_mul, top7, top15, top16, top_lm, c6_lo_k64, c6_hi_k64 = parse_avx512_sampler_consts(
         ROOT / "avx512" / "sampler.c"
     )
-    verify_exp63(x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul)
+    verify_exp63(
+        x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul, c6_lo_k64, c6_hi_k64
+    )
     verify_prescan_and_resolve(rows, top7, top15, top16, top_lm)
     verify_bernoulli_fold()
     print("ALL IDENTITIES VERIFIED")
