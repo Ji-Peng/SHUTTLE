@@ -321,20 +321,6 @@ static inline int32_t irs_hsum32(irs_vec v)
 {
     return (int32_t)_mm512_reduce_add_epi32(v);
 }
-#        if N >= 1024
-static inline int64_t irs_hsum32_i64(irs_vec v)
-{
-    __m512i s = _mm512_add_epi64(
-        _mm512_cvtepi32_epi64(_mm512_castsi512_si256(v)),
-        _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(v, 1)));
-    __m256i s2 = _mm256_add_epi64(_mm512_castsi512_si256(s),
-                                  _mm512_extracti64x4_epi64(s, 1));
-    __m128i s1 = _mm_add_epi64(_mm256_castsi256_si128(s2),
-                               _mm256_extracti128_si256(s2, 1));
-    return (int64_t)_mm_cvtsi128_si64(s1) +
-           (int64_t)_mm_extract_epi64(s1, 1);
-}
-#        endif
 #    else
 #        define IRS_VEC 16
 typedef __m256i irs_vec;
@@ -346,35 +332,15 @@ static inline int32_t irs_hsum32(irs_vec v)
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
     return (int32_t)_mm_cvtsi128_si32(s);
 }
-#        if N >= 1024
-static inline int64_t irs_hsum32_i64(irs_vec v)
-{
-    __m256i s = _mm256_add_epi64(
-        _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v)),
-        _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v, 1)));
-    __m128i s1 = _mm_add_epi64(_mm256_castsi256_si128(s),
-                               _mm256_extracti128_si256(s, 1));
-    return (int64_t)_mm_cvtsi128_si64(s1) +
-           (int64_t)_mm_extract_epi64(s1, 1);
-}
-#        endif
 #    endif
 _Static_assert(N % (2 * IRS_VEC) == 0,
                "N is a whole number of 2x-unrolled int16 vectors");
 
-#    if N >= 1024
-/* At N >= 1024, 64-byte row padding breaks exact 4096-byte 4K-aliasing
- * strides between st->z[i] (2048 B) and st->ext[i] (4096 B). */
-#        define IRS_STATE_PAD 32
-#    else
-#        define IRS_STATE_PAD 0
-#    endif
-
 /* 64-byte alignment keeps every z16 row access inside whole cache lines
  * (the window loads at public offsets are unaligned by design). */
 typedef struct {
-    int16_t z[KVEC][N + IRS_STATE_PAD];
-    int16_t ext[KVEC][2 * N + IRS_STATE_PAD];
+    int16_t z[KVEC][N];
+    int16_t ext[KVEC][2 * N];
 } __attribute__((aligned(64))) irs_state;
 
 /* Collect ascending indices j where c->coeffs[j] == 1.
@@ -412,7 +378,6 @@ static inline unsigned int irs_collect_jl(unsigned short jl[N],
     return cnt;
 }
 
-#    if N < 1024
 /* Fused setup pass: pack y -> st->z and +-sk_tilde -> st->ext, accumulate
  * V = <sk_tilde, sk_tilde> in the same pass, and (if j0 < N) immediately
  * compute t0 = <y, sk_tilde . X^j0> per component while z[i] and ext[i]
@@ -424,7 +389,7 @@ static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
     int64_t V = 0;
     int64_t t0 = 0;
     unsigned i, k;
-#        if defined(__AVX512F__)
+#    if defined(__AVX512F__)
     const __m512i vz = _mm512_setzero_si512();
     for (i = 0; i < KVEC; ++i) {
         int16_t *zi = st->z[i];
@@ -484,7 +449,7 @@ static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
             t0 += irs_hsum32(_mm512_add_epi32(a0, a1));
         }
     }
-#        else
+#    else
     const __m256i vz = _mm256_setzero_si256();
     for (i = 0; i < KVEC; ++i) {
         int16_t *zi = st->z[i];
@@ -549,7 +514,7 @@ static int64_t irs_state_load_norm2_dot(irs_state *st, const poly y[KVEC],
             t0 += irs_hsum32(_mm256_add_epi32(a0, a1));
         }
     }
-#        endif
+#    endif
     *V_out = V;
     return t0;
 }
@@ -562,7 +527,7 @@ static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
 {
     int64_t acc = 0;
     unsigned i, k;
-#        if defined(__AVX512F__)
+#    if defined(__AVX512F__)
     const __mmask32 kneg =
         (__mmask32)ct_barrier_u32(0u - ((uint32_t)e >> 31));
     for (i = 0; i < KVEC; ++i) {
@@ -592,7 +557,7 @@ static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
         }
         acc += irs_hsum32(_mm512_add_epi32(a0, a1));
     }
-#        else
+#    else
     const __m256i m = _mm256_set1_epi16(
         (int16_t)ct_barrier_u32(0u - ((uint32_t)e >> 31)));
     for (i = 0; i < KVEC; ++i) {
@@ -625,7 +590,7 @@ static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
         }
         acc += irs_hsum32(_mm256_add_epi32(a0, a1));
     }
-#        endif
+#    endif
     return acc;
 }
 
@@ -636,7 +601,7 @@ static void irs_update_store(poly z_out[KVEC], const irs_state *st,
                              unsigned int jp, int32_t e)
 {
     unsigned i, k;
-#        if defined(__AVX512F__)
+#    if defined(__AVX512F__)
     const __mmask32 kneg =
         (__mmask32)ct_barrier_u32(0u - ((uint32_t)e >> 31));
     for (i = 0; i < KVEC; ++i) {
@@ -656,7 +621,7 @@ static void irs_update_store(poly z_out[KVEC], const irs_state *st,
                 _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(zk, 1)));
         }
     }
-#        else
+#    else
     const __m256i m = _mm256_set1_epi16(
         (int16_t)ct_barrier_u32(0u - ((uint32_t)e >> 31)));
     for (i = 0; i < KVEC; ++i) {
@@ -677,662 +642,9 @@ static void irs_update_store(poly z_out[KVEC], const irs_state *st,
                 _mm256_cvtepi16_epi32(_mm256_extracti128_si256(zk, 1)));
         }
     }
-#        endif
+#    endif
 }
-#    else /* N >= 1024: B-way transition blocking */
-/*
- * At N >= 1024 (SHUTTLE-512, TAU=115), transitions are grouped into blocks
- * of IRS_BLK (4 on AVX-512, 5 on AVX2).  Because X^j is an isometry of
- * Z[X]/(X^N+1), <sk_tilde . X^jr, sk_tilde . X^jm> = A[jm - jr] depends
- * only on the public difference d = jm - jr.  Each blocked pass over z
- * applies the previous block's IRS_BLK signed updates and computes the
- * next block's IRS_BLK inner products simultaneously, cutting z load/store
- * traffic and store-buffer 4K-aliasing pressure by IRS_BLK times.
- *
- * Constant-time discipline:
- *   - All indices jl[], d, d_list[], max_d, and window offsets N - j
- * derive solely from the PUBLIC challenge c.
- *   - Secret signs e[m] in {-1, +1} are applied branchlessly via
- *     ct_barrier_u32 (vpmullw + vpsubw on AVX-512; XOR-tree on AVX2).
- */
-#        if defined(__AVX512F__)
-#            define IRS_BLK 4u
-_Static_assert(1LL * KVEC * (N / 16) * IRS_Z_MAX * IRS_S_MAX <=
-                   2147483647LL,
-               "per-lane cross-KVEC dot fits int32 on AVX-512");
-#        else
-#            define IRS_BLK 5u
-#        endif
-_Static_assert((long long)IRS_BLK *IRS_S_MAX <= 32767LL,
-               "blocked signed update sum fits int16");
-_Static_assert(1LL * KVEC * N * IRS_S_MAX * IRS_S_MAX <= 2147483647LL,
-               "autocorrelation A[d] fits int32");
-
-/* Fused setup + V = ||sk_tilde||^2 + initial block-0 dots while z[i] and
- * ext[i] are hot in L1d. */
-static void irs_load_norm2_dot0(irs_state *st, const poly y[KVEC],
-                                const poly sk_tilde[KVEC], int64_t *V_out,
-                                const unsigned short *j0,
-                                unsigned int len0, int64_t *t0)
-{
-    unsigned int i, k, m;
-    for (m = 0; m < len0; ++m)
-        t0[m] = 0;
-#        if defined(__AVX512F__)
-    const __m512i vz = _mm512_setzero_si512();
-    __m512i v0 = vz, v1 = vz;
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        int16_t *ei = st->ext[i];
-        const int16_t *w[IRS_BLK];
-        __m512i acc[IRS_BLK];
-        for (k = 0; k < N; k += 64) {
-            __m256i y0l = _mm512_cvtepi32_epi16(
-                _mm512_loadu_si512((const void *)&y[i].coeffs[k]));
-            __m256i y0h = _mm512_cvtepi32_epi16(
-                _mm512_loadu_si512((const void *)&y[i].coeffs[k + 16]));
-            __m256i y1l = _mm512_cvtepi32_epi16(
-                _mm512_loadu_si512((const void *)&y[i].coeffs[k + 32]));
-            __m256i y1h = _mm512_cvtepi32_epi16(
-                _mm512_loadu_si512((const void *)&y[i].coeffs[k + 48]));
-            _mm512_store_si512(
-                (void *)(zi + k),
-                _mm512_inserti64x4(_mm512_castsi256_si512(y0l), y0h, 1));
-            _mm512_store_si512(
-                (void *)(zi + k + 32),
-                _mm512_inserti64x4(_mm512_castsi256_si512(y1l), y1h, 1));
-            __m256i s0l = _mm512_cvtepi32_epi16(
-                _mm512_loadu_si512((const void *)&sk_tilde[i].coeffs[k]));
-            __m256i s0h = _mm512_cvtepi32_epi16(_mm512_loadu_si512(
-                (const void *)&sk_tilde[i].coeffs[k + 16]));
-            __m256i s1l = _mm512_cvtepi32_epi16(_mm512_loadu_si512(
-                (const void *)&sk_tilde[i].coeffs[k + 32]));
-            __m256i s1h = _mm512_cvtepi32_epi16(_mm512_loadu_si512(
-                (const void *)&sk_tilde[i].coeffs[k + 48]));
-            __m512i s0 =
-                _mm512_inserti64x4(_mm512_castsi256_si512(s0l), s0h, 1);
-            __m512i s1 =
-                _mm512_inserti64x4(_mm512_castsi256_si512(s1l), s1h, 1);
-            _mm512_store_si512((void *)(ei + N + k), s0);
-            _mm512_store_si512((void *)(ei + N + k + 32), s1);
-            _mm512_store_si512((void *)(ei + k), _mm512_sub_epi16(vz, s0));
-            _mm512_store_si512((void *)(ei + k + 32),
-                               _mm512_sub_epi16(vz, s1));
-            v0 = _mm512_add_epi32(v0, _mm512_madd_epi16(s0, s0));
-            v1 = _mm512_add_epi32(v1, _mm512_madd_epi16(s1, s1));
-        }
-        for (m = 0; m < len0; ++m) {
-            w[m] = ei + (N - j0[m]);
-            acc[m] = vz;
-        }
-        for (k = 0; k < N; k += 32) {
-            __m512i zv = _mm512_load_si512((const void *)(zi + k));
-            for (m = 0; m < len0; ++m)
-                acc[m] = _mm512_add_epi32(
-                    acc[m],
-                    _mm512_madd_epi16(
-                        zv, _mm512_loadu_si512((const void *)(w[m] + k))));
-        }
-        for (m = 0; m < len0; ++m)
-            t0[m] += irs_hsum32_i64(acc[m]);
-    }
-    *V_out = irs_hsum32_i64(v0) + irs_hsum32_i64(v1);
-#        else
-    const __m256i vz = _mm256_setzero_si256();
-    __m256i v0 = vz, v1 = vz;
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        int16_t *ei = st->ext[i];
-        const int16_t *w[IRS_BLK];
-        __m256i acc[IRS_BLK];
-        for (k = 0; k < N; k += 32) {
-            __m256i y0 = _mm256_permute4x64_epi64(
-                _mm256_packs_epi32(
-                    _mm256_loadu_si256((const __m256i *)&y[i].coeffs[k]),
-                    _mm256_loadu_si256(
-                        (const __m256i *)&y[i].coeffs[k + 8])),
-                0xD8);
-            __m256i y1 = _mm256_permute4x64_epi64(
-                _mm256_packs_epi32(
-                    _mm256_loadu_si256(
-                        (const __m256i *)&y[i].coeffs[k + 16]),
-                    _mm256_loadu_si256(
-                        (const __m256i *)&y[i].coeffs[k + 24])),
-                0xD8);
-            _mm256_store_si256((__m256i *)(zi + k), y0);
-            _mm256_store_si256((__m256i *)(zi + k + 16), y1);
-            __m256i s0 = _mm256_permute4x64_epi64(
-                _mm256_packs_epi32(
-                    _mm256_loadu_si256(
-                        (const __m256i *)&sk_tilde[i].coeffs[k]),
-                    _mm256_loadu_si256(
-                        (const __m256i *)&sk_tilde[i].coeffs[k + 8])),
-                0xD8);
-            __m256i s1 = _mm256_permute4x64_epi64(
-                _mm256_packs_epi32(
-                    _mm256_loadu_si256(
-                        (const __m256i *)&sk_tilde[i].coeffs[k + 16]),
-                    _mm256_loadu_si256(
-                        (const __m256i *)&sk_tilde[i].coeffs[k + 24])),
-                0xD8);
-            _mm256_store_si256((__m256i *)(ei + N + k), s0);
-            _mm256_store_si256((__m256i *)(ei + N + k + 16), s1);
-            _mm256_store_si256((__m256i *)(ei + k),
-                               _mm256_sub_epi16(vz, s0));
-            _mm256_store_si256((__m256i *)(ei + k + 16),
-                               _mm256_sub_epi16(vz, s1));
-            v0 = _mm256_add_epi32(v0, _mm256_madd_epi16(s0, s0));
-            v1 = _mm256_add_epi32(v1, _mm256_madd_epi16(s1, s1));
-        }
-        for (m = 0; m < len0; ++m) {
-            w[m] = ei + (N - j0[m]);
-            acc[m] = vz;
-        }
-        for (k = 0; k < N; k += 16) {
-            __m256i zv = _mm256_load_si256((const __m256i *)(zi + k));
-            for (m = 0; m < len0; ++m)
-                acc[m] = _mm256_add_epi32(
-                    acc[m], _mm256_madd_epi16(
-                                zv, _mm256_loadu_si256(
-                                        (const __m256i *)(w[m] + k))));
-        }
-        for (m = 0; m < len0; ++m)
-            t0[m] += irs_hsum32_i64(acc[m]);
-    }
-    *V_out = irs_hsum32_i64(v0) + irs_hsum32_i64(v1);
-#        endif
-}
-
-/* Compute A[d] = <sk_tilde, sk_tilde . X^d> for a sorted list of public
- * intra-block differences d_list[0..nd-1].  Outer loop over component i
- * keeps each 4 KB st->ext[i] pinned in L1d across all differences. */
-static void irs_autocorr_list(int32_t A[N], const irs_state *st,
-                              const unsigned short *d_list,
-                              unsigned int nd)
-{
-    unsigned int i, b, k;
-    for (b = 0; b < nd; ++b)
-        A[d_list[b]] = 0;
-#        if defined(__AVX512F__)
-    const __m512i vz = _mm512_setzero_si512();
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *sk = st->ext[i] + N;
-        b = 0;
-        for (; b + 8u <= nd; b += 8u) {
-            const int16_t *w0 = sk - d_list[b];
-            const int16_t *w1 = sk - d_list[b + 1u];
-            const int16_t *w2 = sk - d_list[b + 2u];
-            const int16_t *w3 = sk - d_list[b + 3u];
-            const int16_t *w4 = sk - d_list[b + 4u];
-            const int16_t *w5 = sk - d_list[b + 5u];
-            const int16_t *w6 = sk - d_list[b + 6u];
-            const int16_t *w7 = sk - d_list[b + 7u];
-            __m512i a0 = vz, a1 = vz, a2 = vz, a3 = vz;
-            __m512i a4 = vz, a5 = vz, a6 = vz, a7 = vz;
-            for (k = 0; k < N; k += 32) {
-                __m512i sv = _mm512_load_si512((const void *)(sk + k));
-                a0 = _mm512_add_epi32(
-                    a0,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w0 + k))));
-                a1 = _mm512_add_epi32(
-                    a1,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w1 + k))));
-                a2 = _mm512_add_epi32(
-                    a2,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w2 + k))));
-                a3 = _mm512_add_epi32(
-                    a3,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w3 + k))));
-                a4 = _mm512_add_epi32(
-                    a4,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w4 + k))));
-                a5 = _mm512_add_epi32(
-                    a5,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w5 + k))));
-                a6 = _mm512_add_epi32(
-                    a6,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w6 + k))));
-                a7 = _mm512_add_epi32(
-                    a7,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w7 + k))));
-            }
-            A[d_list[b]] += irs_hsum32(a0);
-            A[d_list[b + 1u]] += irs_hsum32(a1);
-            A[d_list[b + 2u]] += irs_hsum32(a2);
-            A[d_list[b + 3u]] += irs_hsum32(a3);
-            A[d_list[b + 4u]] += irs_hsum32(a4);
-            A[d_list[b + 5u]] += irs_hsum32(a5);
-            A[d_list[b + 6u]] += irs_hsum32(a6);
-            A[d_list[b + 7u]] += irs_hsum32(a7);
-        }
-        for (; b + 4u <= nd; b += 4u) {
-            const int16_t *w0 = sk - d_list[b];
-            const int16_t *w1 = sk - d_list[b + 1u];
-            const int16_t *w2 = sk - d_list[b + 2u];
-            const int16_t *w3 = sk - d_list[b + 3u];
-            __m512i a0 = vz, a1 = vz, a2 = vz, a3 = vz;
-            for (k = 0; k < N; k += 32) {
-                __m512i sv = _mm512_load_si512((const void *)(sk + k));
-                a0 = _mm512_add_epi32(
-                    a0,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w0 + k))));
-                a1 = _mm512_add_epi32(
-                    a1,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w1 + k))));
-                a2 = _mm512_add_epi32(
-                    a2,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w2 + k))));
-                a3 = _mm512_add_epi32(
-                    a3,
-                    _mm512_madd_epi16(
-                        sv, _mm512_loadu_si512((const void *)(w3 + k))));
-            }
-            A[d_list[b]] += irs_hsum32(a0);
-            A[d_list[b + 1u]] += irs_hsum32(a1);
-            A[d_list[b + 2u]] += irs_hsum32(a2);
-            A[d_list[b + 3u]] += irs_hsum32(a3);
-        }
-        for (; b < nd; ++b) {
-            const int16_t *w0 = sk - d_list[b];
-            __m512i a0 = vz, a1 = vz;
-            for (k = 0; k < N; k += 64) {
-                a0 = _mm512_add_epi32(
-                    a0, _mm512_madd_epi16(
-                            _mm512_load_si512((const void *)(sk + k)),
-                            _mm512_loadu_si512((const void *)(w0 + k))));
-                a1 = _mm512_add_epi32(
-                    a1,
-                    _mm512_madd_epi16(
-                        _mm512_load_si512((const void *)(sk + k + 32)),
-                        _mm512_loadu_si512((const void *)(w0 + k + 32))));
-            }
-            A[d_list[b]] += irs_hsum32(_mm512_add_epi32(a0, a1));
-        }
-    }
-#        else
-    const __m256i vz = _mm256_setzero_si256();
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *sk = st->ext[i] + N;
-        b = 0;
-        for (; b + 4u <= nd; b += 4u) {
-            const int16_t *w0 = sk - d_list[b];
-            const int16_t *w1 = sk - d_list[b + 1u];
-            const int16_t *w2 = sk - d_list[b + 2u];
-            const int16_t *w3 = sk - d_list[b + 3u];
-            __m256i a0 = vz, a1 = vz, a2 = vz, a3 = vz;
-            for (k = 0; k < N; k += 16) {
-                __m256i sv = _mm256_load_si256((const __m256i *)(sk + k));
-                a0 = _mm256_add_epi32(
-                    a0,
-                    _mm256_madd_epi16(sv, _mm256_loadu_si256(
-                                              (const __m256i *)(w0 + k))));
-                a1 = _mm256_add_epi32(
-                    a1,
-                    _mm256_madd_epi16(sv, _mm256_loadu_si256(
-                                              (const __m256i *)(w1 + k))));
-                a2 = _mm256_add_epi32(
-                    a2,
-                    _mm256_madd_epi16(sv, _mm256_loadu_si256(
-                                              (const __m256i *)(w2 + k))));
-                a3 = _mm256_add_epi32(
-                    a3,
-                    _mm256_madd_epi16(sv, _mm256_loadu_si256(
-                                              (const __m256i *)(w3 + k))));
-            }
-            A[d_list[b]] += irs_hsum32(a0);
-            A[d_list[b + 1u]] += irs_hsum32(a1);
-            A[d_list[b + 2u]] += irs_hsum32(a2);
-            A[d_list[b + 3u]] += irs_hsum32(a3);
-        }
-        for (; b < nd; ++b) {
-            const int16_t *w0 = sk - d_list[b];
-            __m256i a0 = vz, a1 = vz;
-            for (k = 0; k < N; k += 32) {
-                a0 = _mm256_add_epi32(
-                    a0,
-                    _mm256_madd_epi16(
-                        _mm256_load_si256((const __m256i *)(sk + k)),
-                        _mm256_loadu_si256((const __m256i *)(w0 + k))));
-                a1 = _mm256_add_epi32(
-                    a1,
-                    _mm256_madd_epi16(
-                        _mm256_load_si256((const __m256i *)(sk + k + 16)),
-                        _mm256_loadu_si256(
-                            (const __m256i *)(w0 + k + 16))));
-            }
-            A[d_list[b]] += irs_hsum32(_mm256_add_epi32(a0, a1));
-        }
-    }
-#        endif
-}
-
-/* Full-block fused update + dot kernel:
- *   - AVX-512 (IRS_BLK=4): vpmullw + vpsubw fuses the unaligned wp loads
- *     into memory operands with 8 ALU uops/32 coeffs and cross-KVEC
- *     deferred int64 reduction.
- *   - AVX2 (IRS_BLK=5): balanced XOR-tree avoids port-0/1 multiply
- *     contention with vpmaddwd and divides TAU=115 evenly (23x5, no tail).
- */
-static void irs_updot_blk(irs_state *st, const unsigned short jp[IRS_BLK],
-                          const int32_t ep[IRS_BLK],
-                          const unsigned short jn[IRS_BLK],
-                          int64_t t_out[IRS_BLK])
-{
-    unsigned int i, k;
-#        if defined(__AVX512F__)
-    const __m512i e0 =
-        _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[0]));
-    const __m512i e1 =
-        _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[1]));
-    const __m512i e2 =
-        _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[2]));
-    const __m512i e3 =
-        _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[3]));
-    __m512i a0 = _mm512_setzero_si512();
-    __m512i a1 = a0, a2 = a0, a3 = a0;
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        const int16_t *wp0 = st->ext[i] + (N - jp[0]);
-        const int16_t *wp1 = st->ext[i] + (N - jp[1]);
-        const int16_t *wp2 = st->ext[i] + (N - jp[2]);
-        const int16_t *wp3 = st->ext[i] + (N - jp[3]);
-        const int16_t *wn0 = st->ext[i] + (N - jn[0]);
-        const int16_t *wn1 = st->ext[i] + (N - jn[1]);
-        const int16_t *wn2 = st->ext[i] + (N - jn[2]);
-        const int16_t *wn3 = st->ext[i] + (N - jn[3]);
-        for (k = 0; k < N; k += 32) {
-            __m512i d01 = _mm512_add_epi16(
-                _mm512_mullo_epi16(
-                    e0, _mm512_loadu_si512((const void *)(wp0 + k))),
-                _mm512_mullo_epi16(
-                    e1, _mm512_loadu_si512((const void *)(wp1 + k))));
-            __m512i d23 = _mm512_add_epi16(
-                _mm512_mullo_epi16(
-                    e2, _mm512_loadu_si512((const void *)(wp2 + k))),
-                _mm512_mullo_epi16(
-                    e3, _mm512_loadu_si512((const void *)(wp3 + k))));
-            __m512i zk =
-                _mm512_sub_epi16(_mm512_load_si512((const void *)(zi + k)),
-                                 _mm512_add_epi16(d01, d23));
-            _mm512_store_si512((void *)(zi + k), zk);
-            a0 = _mm512_add_epi32(
-                a0, _mm512_madd_epi16(
-                        zk, _mm512_loadu_si512((const void *)(wn0 + k))));
-            a1 = _mm512_add_epi32(
-                a1, _mm512_madd_epi16(
-                        zk, _mm512_loadu_si512((const void *)(wn1 + k))));
-            a2 = _mm512_add_epi32(
-                a2, _mm512_madd_epi16(
-                        zk, _mm512_loadu_si512((const void *)(wn2 + k))));
-            a3 = _mm512_add_epi32(
-                a3, _mm512_madd_epi16(
-                        zk, _mm512_loadu_si512((const void *)(wn3 + k))));
-        }
-    }
-    t_out[0] = irs_hsum32_i64(a0);
-    t_out[1] = irs_hsum32_i64(a1);
-    t_out[2] = irs_hsum32_i64(a2);
-    t_out[3] = irs_hsum32_i64(a3);
-#        else
-    int16_t m0 = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[0] >> 31));
-    int16_t m1 = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[1] >> 31));
-    int16_t m2 = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[2] >> 31));
-    int16_t m3 = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[3] >> 31));
-    int16_t m4 = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[4] >> 31));
-    const __m256i mv0 = _mm256_set1_epi16(m0);
-    const __m256i mv1 = _mm256_set1_epi16(m1);
-    const __m256i mv2 = _mm256_set1_epi16(m2);
-    const __m256i mv3 = _mm256_set1_epi16(m3);
-    const __m256i mv4 = _mm256_set1_epi16(m4);
-    const __m256i vms =
-        _mm256_set1_epi16((int16_t)(m0 + m1 + m2 + m3 + m4));
-    int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        const int16_t *wp0 = st->ext[i] + (N - jp[0]);
-        const int16_t *wp1 = st->ext[i] + (N - jp[1]);
-        const int16_t *wp2 = st->ext[i] + (N - jp[2]);
-        const int16_t *wp3 = st->ext[i] + (N - jp[3]);
-        const int16_t *wp4 = st->ext[i] + (N - jp[4]);
-        const int16_t *wn0 = st->ext[i] + (N - jn[0]);
-        const int16_t *wn1 = st->ext[i] + (N - jn[1]);
-        const int16_t *wn2 = st->ext[i] + (N - jn[2]);
-        const int16_t *wn3 = st->ext[i] + (N - jn[3]);
-        const int16_t *wn4 = st->ext[i] + (N - jn[4]);
-        __m256i a0 = _mm256_setzero_si256();
-        __m256i a1 = a0, a2 = a0, a3 = a0, a4 = a0;
-        for (k = 0; k < N; k += 16) {
-            __m256i d01 = _mm256_add_epi16(
-                _mm256_xor_si256(
-                    _mm256_loadu_si256((const __m256i *)(wp0 + k)), mv0),
-                _mm256_xor_si256(
-                    _mm256_loadu_si256((const __m256i *)(wp1 + k)), mv1));
-            __m256i d23 = _mm256_add_epi16(
-                _mm256_xor_si256(
-                    _mm256_loadu_si256((const __m256i *)(wp2 + k)), mv2),
-                _mm256_xor_si256(
-                    _mm256_loadu_si256((const __m256i *)(wp3 + k)), mv3));
-            __m256i d = _mm256_add_epi16(
-                _mm256_add_epi16(d01, d23),
-                _mm256_xor_si256(
-                    _mm256_loadu_si256((const __m256i *)(wp4 + k)), mv4));
-            __m256i zk = _mm256_sub_epi16(
-                _mm256_add_epi16(
-                    _mm256_load_si256((const __m256i *)(zi + k)), vms),
-                d);
-            _mm256_store_si256((__m256i *)(zi + k), zk);
-            a0 = _mm256_add_epi32(
-                a0,
-                _mm256_madd_epi16(
-                    zk, _mm256_loadu_si256((const __m256i *)(wn0 + k))));
-            a1 = _mm256_add_epi32(
-                a1,
-                _mm256_madd_epi16(
-                    zk, _mm256_loadu_si256((const __m256i *)(wn1 + k))));
-            a2 = _mm256_add_epi32(
-                a2,
-                _mm256_madd_epi16(
-                    zk, _mm256_loadu_si256((const __m256i *)(wn2 + k))));
-            a3 = _mm256_add_epi32(
-                a3,
-                _mm256_madd_epi16(
-                    zk, _mm256_loadu_si256((const __m256i *)(wn3 + k))));
-            a4 = _mm256_add_epi32(
-                a4,
-                _mm256_madd_epi16(
-                    zk, _mm256_loadu_si256((const __m256i *)(wn4 + k))));
-        }
-        s0 += irs_hsum32_i64(a0);
-        s1 += irs_hsum32_i64(a1);
-        s2 += irs_hsum32_i64(a2);
-        s3 += irs_hsum32_i64(a3);
-        s4 += irs_hsum32_i64(a4);
-    }
-    t_out[0] = s0;
-    t_out[1] = s1;
-    t_out[2] = s2;
-    t_out[3] = s3;
-    t_out[4] = s4;
-#        endif
-}
-
-/* Tail-block fused update (plen in 1..IRS_BLK) + dot (clen
- * in 1..IRS_BLK-1).
- */
-static void irs_updot_tail(irs_state *st, const unsigned short *jp,
-                           const int32_t *ep, unsigned int plen,
-                           const unsigned short *jn, unsigned int clen,
-                           int64_t *t_out)
-{
-    unsigned int i, k, m;
-    for (m = 0; m < clen; ++m)
-        t_out[m] = 0;
-#        if defined(__AVX512F__)
-    __m512i ev[IRS_BLK];
-    for (m = 0; m < plen; ++m)
-        ev[m] =
-            _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[m]));
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        const int16_t *wp[IRS_BLK], *wn[IRS_BLK];
-        __m512i acc[IRS_BLK];
-        for (m = 0; m < plen; ++m)
-            wp[m] = st->ext[i] + (N - jp[m]);
-        for (m = 0; m < clen; ++m) {
-            wn[m] = st->ext[i] + (N - jn[m]);
-            acc[m] = _mm512_setzero_si512();
-        }
-        for (k = 0; k < N; k += 32) {
-            __m512i d = _mm512_mullo_epi16(
-                ev[0], _mm512_loadu_si512((const void *)(wp[0] + k)));
-            for (m = 1; m < plen; ++m)
-                d = _mm512_add_epi16(
-                    d, _mm512_mullo_epi16(
-                           ev[m],
-                           _mm512_loadu_si512((const void *)(wp[m] + k))));
-            __m512i zk = _mm512_sub_epi16(
-                _mm512_load_si512((const void *)(zi + k)), d);
-            _mm512_store_si512((void *)(zi + k), zk);
-            for (m = 0; m < clen; ++m)
-                acc[m] = _mm512_add_epi32(
-                    acc[m],
-                    _mm512_madd_epi16(zk, _mm512_loadu_si512(
-                                              (const void *)(wn[m] + k))));
-        }
-        for (m = 0; m < clen; ++m)
-            t_out[m] += irs_hsum32_i64(acc[m]);
-    }
-#        else
-    int32_t msum = 0;
-    __m256i mv[IRS_BLK];
-    for (m = 0; m < plen; ++m) {
-        int16_t mm = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[m] >> 31));
-        msum += mm;
-        mv[m] = _mm256_set1_epi16(mm);
-    }
-    const __m256i vms = _mm256_set1_epi16((int16_t)msum);
-    for (i = 0; i < KVEC; ++i) {
-        int16_t *zi = st->z[i];
-        const int16_t *wp[IRS_BLK], *wn[IRS_BLK];
-        __m256i acc[IRS_BLK];
-        for (m = 0; m < plen; ++m)
-            wp[m] = st->ext[i] + (N - jp[m]);
-        for (m = 0; m < clen; ++m) {
-            wn[m] = st->ext[i] + (N - jn[m]);
-            acc[m] = _mm256_setzero_si256();
-        }
-        for (k = 0; k < N; k += 16) {
-            __m256i d = _mm256_xor_si256(
-                _mm256_loadu_si256((const __m256i *)(wp[0] + k)), mv[0]);
-            for (m = 1; m < plen; ++m)
-                d = _mm256_add_epi16(
-                    d, _mm256_xor_si256(_mm256_loadu_si256(
-                                            (const __m256i *)(wp[m] + k)),
-                                        mv[m]));
-            __m256i zk = _mm256_sub_epi16(
-                _mm256_add_epi16(
-                    _mm256_load_si256((const __m256i *)(zi + k)), vms),
-                d);
-            _mm256_store_si256((__m256i *)(zi + k), zk);
-            for (m = 0; m < clen; ++m)
-                acc[m] = _mm256_add_epi32(
-                    acc[m], _mm256_madd_epi16(
-                                zk, _mm256_loadu_si256(
-                                        (const __m256i *)(wn[m] + k))));
-        }
-        for (m = 0; m < clen; ++m)
-            t_out[m] += irs_hsum32_i64(acc[m]);
-    }
-#        endif
-}
-
-/* Fused final block update + int16 -> int32 widen store directly into
- * z_out.
- */
-static void irs_update_store_blk(poly z_out[KVEC], const irs_state *st,
-                                 const unsigned short *jp,
-                                 const int32_t *ep, unsigned int plen)
-{
-    unsigned int i, k, m;
-#        if defined(__AVX512F__)
-    __m512i ev[IRS_BLK];
-    for (m = 0; m < plen; ++m)
-        ev[m] =
-            _mm512_set1_epi16((int16_t)ct_barrier_u32((uint32_t)ep[m]));
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *zi = st->z[i];
-        const int16_t *wp[IRS_BLK];
-        int32_t *zo = z_out[i].coeffs;
-        for (m = 0; m < plen; ++m)
-            wp[m] = st->ext[i] + (N - jp[m]);
-        for (k = 0; k < N; k += 32) {
-            __m512i d = _mm512_mullo_epi16(
-                ev[0], _mm512_loadu_si512((const void *)(wp[0] + k)));
-            for (m = 1; m < plen; ++m)
-                d = _mm512_add_epi16(
-                    d, _mm512_mullo_epi16(
-                           ev[m],
-                           _mm512_loadu_si512((const void *)(wp[m] + k))));
-            __m512i zk = _mm512_sub_epi16(
-                _mm512_load_si512((const void *)(zi + k)), d);
-            _mm512_storeu_si512(
-                (void *)(zo + k),
-                _mm512_cvtepi16_epi32(_mm512_castsi512_si256(zk)));
-            _mm512_storeu_si512(
-                (void *)(zo + k + 16),
-                _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(zk, 1)));
-        }
-    }
-#        else
-    int32_t msum = 0;
-    __m256i mv[IRS_BLK];
-    for (m = 0; m < plen; ++m) {
-        int16_t mm = (int16_t)ct_barrier_u32(0u - ((uint32_t)ep[m] >> 31));
-        msum += mm;
-        mv[m] = _mm256_set1_epi16(mm);
-    }
-    const __m256i vms = _mm256_set1_epi16((int16_t)msum);
-    for (i = 0; i < KVEC; ++i) {
-        const int16_t *zi = st->z[i];
-        const int16_t *wp[IRS_BLK];
-        int32_t *zo = z_out[i].coeffs;
-        for (m = 0; m < plen; ++m)
-            wp[m] = st->ext[i] + (N - jp[m]);
-        for (k = 0; k < N; k += 16) {
-            __m256i d = _mm256_xor_si256(
-                _mm256_loadu_si256((const __m256i *)(wp[0] + k)), mv[0]);
-            for (m = 1; m < plen; ++m)
-                d = _mm256_add_epi16(
-                    d, _mm256_xor_si256(_mm256_loadu_si256(
-                                            (const __m256i *)(wp[m] + k)),
-                                        mv[m]));
-            __m256i zk = _mm256_sub_epi16(
-                _mm256_add_epi16(
-                    _mm256_load_si256((const __m256i *)(zi + k)), vms),
-                d);
-            _mm256_storeu_si256(
-                (__m256i *)(zo + k),
-                _mm256_cvtepi16_epi32(_mm256_castsi256_si128(zk)));
-            _mm256_storeu_si256(
-                (__m256i *)(zo + k + 8),
-                _mm256_cvtepi16_epi32(_mm256_extracti128_si256(zk, 1)));
-        }
-    }
-#        endif
-}
-#    endif /* N < 1024 / N >= 1024 */
-#else      /* scalar kernels, identical to ref */
+#else  /* scalar kernels, identical to ref */
 /*
  * V = <sk_tilde, sk_tilde> = sum over KVEC polys, n coeffs each.  sk_tilde
  * = StretchS(sk) is norm-bounded (||sk_tilde|| <= B_k ~ 296, so V ~ 88000
@@ -1435,7 +747,7 @@ static int64_t irs_update_dot(irs_state *st, unsigned int jp, int32_t e,
     }
     return acc;
 }
-#endif     /* SHUTTLE_IRS_SIMD */
+#endif /* SHUTTLE_IRS_SIMD */
 
 /* ===================================================================== *
  *  The u fixed-point form                                                *
@@ -1928,8 +1240,8 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
                    const poly y[KVEC], const poly *c,
                    const poly sk_tilde[KVEC])
 {
-    int64_t V;
-    unsigned cnt = 0;
+    int64_t V, t;
+    unsigned cnt = 0, s;
     irs_state st;
     /* Support of the public challenge c in ascending order. */
     unsigned short jl[N];
@@ -1943,111 +1255,21 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
         return;
     }
     irs_decode_u_ceil_batch(u_ceil, coins, cnt);
-#    if N >= 1024
-    {
-        unsigned short d_list[N];
-        uint8_t seen[N];
-        int32_t A[N];
-        int64_t t_blk[IRS_BLK];
-        int32_t e_prev[IRS_BLK], e_cur[IRS_BLK];
-        unsigned int nd = 0, max_d = 0, b, d, m, r, len0, prev_b, prev_len;
-
-        /* Collect distinct intra-block public differences d = jl[b+m] -
-         * jl[b+r] into a max_d-bounded bitmap, then scan ascending for
-         * sorted L1d-local autocorrelation windows. */
-        for (b = 0; b < cnt; b += IRS_BLK) {
-            unsigned int len = (cnt - b >= IRS_BLK) ? IRS_BLK : (cnt - b);
-            if (len > 1u) {
-                unsigned int span =
-                    (unsigned int)(jl[b + len - 1u] - jl[b]);
-                if (span > max_d)
-                    max_d = span;
-            }
-        }
-        memset(seen, 0, (size_t)(max_d + 1u));
-        for (b = 0; b < cnt; b += IRS_BLK) {
-            unsigned int len = (cnt - b >= IRS_BLK) ? IRS_BLK : (cnt - b);
-            for (m = 1u; m < len; ++m)
-                for (r = 0; r < m; ++r)
-                    seen[jl[b + m] - jl[b + r]] = 1u;
-        }
-        for (d = 1u; d <= max_d; ++d)
-            if (seen[d])
-                d_list[nd++] = (unsigned short)d;
-
-        len0 = (cnt >= IRS_BLK) ? IRS_BLK : cnt;
-        irs_load_norm2_dot0(&st, y, sk_tilde, &V, jl, len0, t_blk);
-        irs_bdry_init(&bdry, V);
-        irs_autocorr_list(A, &st, d_list, nd);
-
-        for (m = 0; m < len0; ++m) {
-            int64_t t = t_blk[m];
-            for (r = 0; r < m; ++r)
-                t -= (int64_t)e_cur[r] * (int64_t)A[jl[m] - jl[r]];
-            e_cur[m] = R_decide_u_ceil(t, &bdry, u_ceil[m]);
-        }
-        prev_b = 0;
-        prev_len = len0;
-        for (m = 0; m < len0; ++m)
-            e_prev[m] = e_cur[m];
-
-        for (b = len0; b + IRS_BLK <= cnt; b += IRS_BLK) {
-            irs_updot_blk(&st, jl + prev_b, e_prev, jl + b, t_blk);
-            for (m = 0; m < IRS_BLK; ++m) {
-                int64_t t = t_blk[m];
-                for (r = 0; r < m; ++r)
-                    t -= (int64_t)e_cur[r] *
-                         (int64_t)A[jl[b + m] - jl[b + r]];
-                e_cur[m] = R_decide_u_ceil(t, &bdry, u_ceil[b + m]);
-            }
-            prev_b = b;
-            prev_len = IRS_BLK;
-            for (m = 0; m < IRS_BLK; ++m)
-                e_prev[m] = e_cur[m];
-        }
-        if (b < cnt) {
-            unsigned int clen = cnt - b;
-            irs_updot_tail(&st, jl + prev_b, e_prev, prev_len, jl + b,
-                           clen, t_blk);
-            for (m = 0; m < clen; ++m) {
-                int64_t t = t_blk[m];
-                for (r = 0; r < m; ++r)
-                    t -= (int64_t)e_cur[r] *
-                         (int64_t)A[jl[b + m] - jl[b + r]];
-                e_cur[m] = R_decide_u_ceil(t, &bdry, u_ceil[b + m]);
-            }
-            prev_b = b;
-            prev_len = clen;
-            for (m = 0; m < clen; ++m)
-                e_prev[m] = e_cur[m];
-        }
-        irs_update_store_blk(z, &st, jl + prev_b, e_prev, prev_len);
-        shuttle_zeroize(A, (size_t)(max_d + 1u) * sizeof(A[0]));
-        shuttle_zeroize(t_blk, sizeof(t_blk));
-        shuttle_zeroize(e_prev, sizeof(e_prev));
-        shuttle_zeroize(e_cur, sizeof(e_cur));
+    t = irs_state_load_norm2_dot(&st, y, sk_tilde, jl[0], &V);
+    irs_bdry_init(&bdry, V);
+    for (s = 0; s + 1u < cnt; ++s) {
+        int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[s]);
+        t = irs_update_dot(&st, jl[s], e, jl[s + 1u]);
     }
-#    else
     {
-        int64_t t = irs_state_load_norm2_dot(&st, y, sk_tilde, jl[0], &V);
-        unsigned int s;
-        irs_bdry_init(&bdry, V);
-        for (s = 0; s + 1u < cnt; ++s) {
-            int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[s]);
-            t = irs_update_dot(&st, jl[s], e, jl[s + 1u]);
-        }
-        {
-            int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[cnt - 1u]);
-            irs_update_store(z, &st, jl[cnt - 1u], e);
-        }
+        int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[cnt - 1u]);
+        irs_update_store(z, &st, jl[cnt - 1u], e);
     }
-#    endif
     shuttle_zeroize(&st, sizeof(st));
     shuttle_zeroize(u_ceil, (size_t)cnt * sizeof(u_ceil[0]));
     shuttle_zeroize(&bdry, sizeof(bdry));
 #else
-    int64_t t;
-    unsigned j, s;
+    unsigned j;
     /* Byte cursor into coins; advances by 18 per transition. */
     size_t cur = 0;
 
