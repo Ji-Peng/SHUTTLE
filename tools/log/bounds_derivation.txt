@@ -6,26 +6,26 @@ Inclusive-gate rounding rule:
   BV_SQ     = floor(B_v^2)    (Sign+Verify, '<='  on B_v, SHARED)
 
 === SHUTTLE-128 ===
-  B_k  = 295.06    B_k^2  = 87060.4036
-    -> BK_SQ     = floor(B_k^2)  = 87060   (accept iff nsq <= BK_SQ)
+  B_k  = 295.96    B_k^2  = 87592.3216
+    -> BK_SQ     = floor(B_k^2)  = 87592   (accept iff nsq <= BK_SQ)
   B_k' = 290    B_k'^2 = 84100
     -> BK_LOW_SQ = ceil(B_k'^2)  = 84100   (accept iff nsq >= BK_LOW_SQ)
-  B_v  = 7356.68    B_v^2  = 54120740.6224
-    -> BV_SQ     = floor(B_v^2)  = 54120740   (Sign+Verify, accept iff nsq <= BV_SQ)
+  B_v  = 7564.99    B_v^2  = 57229073.7001
+    -> BV_SQ     = floor(B_v^2)  = 57229073   (Sign+Verify, accept iff nsq <= BV_SQ)
 
 === SHUTTLE-256 ===
-  B_k  = 296.19    B_k^2  = 87728.5161
-    -> BK_SQ     = floor(B_k^2)  = 87728   (accept iff nsq <= BK_SQ)
-  B_k' = 290    B_k'^2 = 84100
-    -> BK_LOW_SQ = ceil(B_k'^2)  = 84100   (accept iff nsq >= BK_LOW_SQ)
-  B_v  = 10385.53    B_v^2  = 107859233.3809
-    -> BV_SQ     = floor(B_v^2)  = 107859233   (Sign+Verify, accept iff nsq <= BV_SQ)
+  B_k  = 297.34    B_k^2  = 88411.0756
+    -> BK_SQ     = floor(B_k^2)  = 88411   (accept iff nsq <= BK_SQ)
+  B_k' = 292    B_k'^2 = 85264
+    -> BK_LOW_SQ = ceil(B_k'^2)  = 85264   (accept iff nsq >= BK_LOW_SQ)
+  B_v  = 10260.51    B_v^2  = 105278065.4601
+    -> BV_SQ     = floor(B_v^2)  = 105278065   (Sign+Verify, accept iff nsq <= BV_SQ)
 
 === SHUTTLE-512 ===
-  B_k  = 292.76    B_k^2  = 85708.4176
-    -> BK_SQ     = floor(B_k^2)  = 85708   (accept iff nsq <= BK_SQ)
+  B_k  = 293.30    B_k^2  = 86024.8900
+    -> BK_SQ     = floor(B_k^2)  = 86024   (accept iff nsq <= BK_SQ)
   B_k' = 290    B_k'^2 = 84100
     -> BK_LOW_SQ = ceil(B_k'^2)  = 84100   (accept iff nsq >= BK_LOW_SQ)
-  B_v  = 25194.90    B_v^2  = 634782986.0100
-    -> BV_SQ     = floor(B_v^2)  = 634782986   (Sign+Verify, accept iff nsq <= BV_SQ)
+  B_v  = 22939.62    B_v^2  = 526226165.7444
+    -> BV_SQ     = floor(B_v^2)  = 526226165   (Sign+Verify, accept iff nsq <= BV_SQ)
 

@@ -814,7 +814,7 @@ static int test_isometry(void)
 static int test_interval_logic(void)
 {
     int fail = 0;
-    int64_t V = 87728; /* binding SUF-256 floor(B_k^2) */
+    int64_t V = BK_SQ; /* floor(B_k^2) of the built set */
     int64_t t;
     unsigned trial;
     for (trial = 0, t = 0; trial < 200u; ++trial, t += 503) {

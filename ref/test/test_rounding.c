@@ -35,20 +35,10 @@
 #include "reduce.h"
 #include "rounding.h"
 
-/* ---- per-mode divisor table (mirror gen_rounding.py / params.h) ---- */
-#if SHUTTLE_MODE == 128
-#    define A1 90
-#    define AS 10
-#    define AE 5
-#elif SHUTTLE_MODE == 256
-#    define A1 135
-#    define AS 5
-#    define AE 5
-#elif SHUTTLE_MODE == 512
-#    define A1 144
-#    define AS 3
-#    define AE 3
-#endif
+/* ---- per-mode block divisors (params.h) ---- */
+#define A1 ALPHA_1
+#define AS ALPHA_S
+#define AE ALPHA_E
 
 static int rnd_range(int lo, int hi) /* uniform int in [lo, hi] */
 {
@@ -56,8 +46,9 @@ static int rnd_range(int lo, int hi) /* uniform int in [lo, hi] */
 }
 
 /* reference round-to-nearest, ties UP toward +inf (round-half-up): the
- * shift-invariant CompressY rule.  q = floor((2v + alpha) / (2 alpha)); C `/`
- * truncates toward zero, so correct it toward -inf for negative numerators. */
+ * shift-invariant CompressY rule.  q = floor((2v + alpha) / (2 alpha)); C
+ * `/` truncates toward zero, so correct it toward -inf for negative
+ * numerators. */
 static long ref_round_div(long v, long alpha)
 {
     long num = 2 * v + alpha;
@@ -123,9 +114,9 @@ static int test_compress(void)
 
     /* exact-tie audit: round-half-up sends every half-integer tie toward
      * +inf, so +alpha/2 -> +1 but -alpha/2 -> 0, and +1.5alpha -> +2 but
-     * -1.5alpha -> -1.  (Round-half-away would give +-1 / +-2 symmetrically;
-     * the asymmetry here is exactly the shift-invariance that fixes the
-     * commitment identity.) */
+     * -1.5alpha -> -1.  (Round-half-away would give +-1 / +-2
+     * symmetrically; the asymmetry here is exactly the shift-invariance
+     * that fixes the commitment identity.) */
     for (p = 0; p < KVEC; ++p) {
         long alpha = block_alpha(p);
         if (alpha % 2 == 0) {
@@ -170,12 +161,12 @@ static int test_compress(void)
                 }
         /* CompressY(y + StretchS(x)) == CompressY(y) + x.
          *
-         * Round-half-up is shift-invariant -- round(t + k) = round(t) + k for
-         * EVERY integer k and every sign of t -- so this identity holds
-         * UNCONDITIONALLY, including at exact even half-integer ties.  (The
-         * old ties-away rule failed here whenever a divisor alpha was even,
-         * which is the bug this rounding change fixes; we now test the ties
-         * too, with NO skip.) */
+         * Round-half-up is shift-invariant -- round(t + k) = round(t) + k
+         * for EVERY integer k and every sign of t -- so this identity
+         * holds UNCONDITIONALLY, including at exact even half-integer
+         * ties.  (The old ties-away rule failed here whenever a divisor
+         * alpha was even, which is the bug this rounding change fixes; we
+         * now test the ties too, with NO skip.) */
         for (p = 0; p < KVEC; ++p)
             for (i = 0; i < N; ++i)
                 sum[p].coeffs[i] = y[p].coeffs[i] + sx[p].coeffs[i];
@@ -222,7 +213,8 @@ static int test_compress(void)
     }
 
     printf(
-        "(a) compress_y/stretch_s (round-half-up, identities, no-mod): %s\n",
+        "(a) compress_y/stretch_s (round-half-up, identities, no-mod): "
+        "%s\n",
         fails ? "FAIL" : "PASS");
     return fails;
 }

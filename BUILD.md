@@ -35,7 +35,7 @@ Every runtime constant lives in an `@@AUTOGEN:<name>@@ BEGIN/END` region inside 
 ## Open placeholders (all pinned; kept for provenance)
 
 - `CRYPTO_SECRETKEYBYTES` — pinned: the realized `skEncode` layout (`SEEDBYTES + 2*CHALLENGESEEDBYTES + ELL*POLYS + EM*POLYE + EM*POLYPK`) is compile-time asserted and reproduced by the KAT.
-- `CRYPTO_BYTES` — pinned: `SIG_PACKED_BYTES` (1141/2350/4915) with `RANS_RESERVED_BYTES` fixed by `tools/rans_model.py` + `tools/SigSize.py`; the reserve is re-derived by the generator, never hand-edited.
+- `CRYPTO_BYTES` — pinned: `SIG_PACKED_BYTES` (1169/2371/4784) with `RANS_RESERVED_BYTES` fixed by `tools/rans_model.py` + `tools/SigSize.py`; the reserve is re-derived by the generator, never hand-edited.
 - KAT hashes — recorded: the `KAT_<level>_<MODE>` pins live in `ref/Makefile` (mirrored in `avx2/` + `avx512/`) and are reproduced by `make -C ref check-kat` under both `MODE`s. Re-record on any output-changing diff; `SHUTTLE/README.md` carries the current table. Last re-recording: the IRS branch-sign fix (`06414fc`, 2026-09-27).
 
 Re-verified 2026-09-29 (x86-64): `make -C ref check` (all modes), `check-kat` under NGCC **and** SHA3, `make -C avx2 check-kat`, `gen_kat.sh` (both XOF sets) and `pack_ngcc.sh` (self-containment + KAT match) all pass. AVX-512 runtime checks remain impossible on this host (no AVX-512 ISA).

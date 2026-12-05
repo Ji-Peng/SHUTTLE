@@ -124,9 +124,10 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
       5u * (size_t)Q - 1u) /                                            \
      (5u * (size_t)Q))
 #ifndef UNIFORM_DRAW
-#    define UNIFORM_DRAW                                                    \
-        (((UNIFORM_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - 1u) / \
-          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                          \
+#    define UNIFORM_DRAW                                              \
+        (((UNIFORM_DRAW_RAW + (size_t)XOF_SQUEEZE_GRANULARITY_BYTES - \
+           1u) /                                                      \
+          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES) *                    \
          (size_t)XOF_SQUEEZE_GRANULARITY_BYTES)
 #endif
 
@@ -263,10 +264,10 @@ typedef struct {
  * it is NEVER a correctness constant (KAT is identical for any K).
  * Reproduced (and CI-checkable via --check) by tools/gen_bulk_k.sh; per
  * (sampler,mode), 320k samples/cell, with the measured per-lane overflow
- * P(J>K*): ExpandS  jmax 7 / 10 / 18,  K* = 6 / 9 / 16,  P(J>K*)
- * 2e-4/6e-4/0.030; SampleY (first block = SAMPLE_Y_FIRST_BATCHES batches,
- * then one batch per block) jmax 2 / 2 / 2,  K* = 2 / 1 / 1,  P(J>K*)
- * 0 / 0.051 / 0.013 */
+ * P(J>K*): ExpandS  jmax 7 / 10 / 19,  K* = 6 / 9 / 17,  P(J>K*)
+ * 2e-4/0.0077/0.0029; SampleY (first block = SAMPLE_Y_FIRST_BATCHES
+ * batches, then one batch per block) jmax 2 / 2 / 2,  K* = 2 / 1 / 1,
+ * P(J>K*) 0 / 0.051 / 0.013 */
 #if SHUTTLE_MODE == 128
 #    define BULK_K_EXPAND_S 6
 #    define BULK_K_SAMPLE_Y 2
@@ -274,7 +275,7 @@ typedef struct {
 #    define BULK_K_EXPAND_S 9
 #    define BULK_K_SAMPLE_Y 1
 #elif SHUTTLE_MODE == 512
-#    define BULK_K_EXPAND_S 16
+#    define BULK_K_EXPAND_S 17
 #    define BULK_K_SAMPLE_Y 1
 #endif
 static inline size_t gauss_bulk_k(uint8_t tag)

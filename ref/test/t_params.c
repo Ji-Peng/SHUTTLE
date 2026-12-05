@@ -3,12 +3,12 @@
  *
  * Compile-and-run gate: prints the key per-set constants for the
  * built SHUTTLE_MODE and compile-time-asserts the structural invariants
- * (vector lengths, the H_h / mask-width / 2n-th-root relations, and the exact
- * public-key sizes pk == 1264 / 1952 / 3648).
+ * (vector lengths, the H_h / mask-width / 2n-th-root relations, and the
+ * exact public-key sizes pk == 1168 / 1824 / 3648).
  *
- * Built for all three modes by the Makefile (`TESTS` includes t_params).  Must
- * be -Werror-clean under the reference flags (-std=c99 -Wpedantic -Wall
- * -Wextra).  Exits 0 on success.
+ * Built for all three modes by the Makefile (`TESTS` includes t_params).
+ * Must be -Werror-clean under the reference flags (-std=c99 -Wpedantic
+ * -Wall -Wextra).  Exits 0 on success.
  */
 
 #include <stdint.h>
@@ -21,23 +21,27 @@ _Static_assert(KVEC == 1 + ELL + EM, "KVEC == 1+ELL+EM");
 _Static_assert(Z1LEN == 1 + ELL, "Z1LEN == 1+ELL");
 _Static_assert(HH == 2 * (Q - 1) / ALPHA_H, "HH == 2(q-1)/alpha_h");
 _Static_assert((INT64_C(1) << DQ_BITS) >= Q, "2^DQ_BITS >= Q");
-_Static_assert((INT64_C(1) << (DQ_BITS - 1)) < Q, "DQ_BITS is tight (ceil)");
+_Static_assert((INT64_C(1) << (DQ_BITS - 1)) < Q,
+               "DQ_BITS is tight (ceil)");
 _Static_assert(DQ == 2 * Q, "DQ == 2*Q");
 _Static_assert(SEEDBYTES == LAMBDA / 8, "SEEDBYTES == lambda/8");
 _Static_assert(SECRETSEEDBYTES == 2 * LAMBDA / 8,
                "SECRETSEEDBYTES == 2*lambda/8");
-_Static_assert(CHALLENGESEEDBYTES == LAMBDA / 4, "CHALLENGESEEDBYTES == lambda/4");
-_Static_assert(CHALLENGE_PACKEDBYTES == (N + 7) / 8, "CHALLENGE_PACKEDBYTES == (N+7)/8");
-_Static_assert(CRYPTO_PUBLICKEYBYTES == SEEDBYTES + EM * POLYPK_PACKEDBYTES,
+_Static_assert(CHALLENGESEEDBYTES == LAMBDA / 4,
+               "CHALLENGESEEDBYTES == lambda/4");
+_Static_assert(CHALLENGE_PACKEDBYTES == (N + 7) / 8,
+               "CHALLENGE_PACKEDBYTES == (N+7)/8");
+_Static_assert(CRYPTO_PUBLICKEYBYTES ==
+                   SEEDBYTES + EM * POLYPK_PACKEDBYTES,
                "pk == SEEDBYTES + EM*POLYPK_PACKEDBYTES");
 
 /* Per-set pinned public-key sizes (the headline acceptance check). */
 #if SHUTTLE_MODE == 128
-_Static_assert(CRYPTO_PUBLICKEYBYTES == 1264, "pk(128) == 1264");
+_Static_assert(CRYPTO_PUBLICKEYBYTES == 1168, "pk(128) == 1168");
 _Static_assert(N == 256 && Q == 15361 && ELL == 3 && EM == 3 && KVEC == 7,
                "SHUTTLE-128 primaries");
 #elif SHUTTLE_MODE == 256
-_Static_assert(CRYPTO_PUBLICKEYBYTES == 1952, "pk(256) == 1952");
+_Static_assert(CRYPTO_PUBLICKEYBYTES == 1824, "pk(256) == 1824");
 _Static_assert(N == 512 && Q == 61441 && ELL == 3 && EM == 2 && KVEC == 6,
                "SHUTTLE-256 primaries");
 #elif SHUTTLE_MODE == 512

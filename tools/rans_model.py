@@ -95,11 +95,11 @@ TAILCUT_SIGMA = 11.0
 #   lam   : security level (challengeSeedBytes = lam/4)
 #   target: spec sig-size target
 SETS = {
-    "128": dict(n=256,  lenS=3, lenE=3, r=825, a1=90,  asec=10, ae=5, ah=1024,
+    "128": dict(n=256,  lenS=3, lenE=3, r=825, a1=97,  asec=8,  ae=5, ah=1024,
                 q=15361, Hh=30,  lam=128, target=1005),
-    "256": dict(n=512,  lenS=3, lenE=2, r=825, a1=135, asec=5,  ae=5, ah=1024,
+    "256": dict(n=512,  lenS=3, lenE=2, r=825, a1=49,  asec=7,  ae=4, ah=1024,
                 q=61441, Hh=120, lam=256, target=2155),
-    "512": dict(n=1024, lenS=3, lenE=2, r=825, a1=144, asec=3,  ae=3, ah=2048,
+    "512": dict(n=1024, lenS=3, lenE=2, r=825, a1=123, asec=4,  ae=3, ah=2048,
                 q=59393, Hh=58,  lam=512, target=4552),
 }
 
@@ -589,11 +589,11 @@ def parse_split_overrides(split_args):
 
 # ---- pinned split widths (size-optimization sweep result) ----------------
 # 12-bit / 2^-10 exact-tail / no-rlen sweep optimum (tie-break by smaller
-# expected size / lower overflow rate; on 128, (1,5) ties at 1141B).
+# expected size / lower overflow rate).
 PINNED_SPLIT = {
     "128": dict(b0=2, bs=5),
-    "256": dict(b0=1, bs=6),
-    "512": dict(b0=1, bs=7),
+    "256": dict(b0=3, bs=5),
+    "512": dict(b0=1, bs=6),
 }
 
 # Legacy 10-bit / 2^-35 Bernstein / +rlen sweep optimum (historical anchor).

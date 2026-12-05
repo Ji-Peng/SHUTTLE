@@ -1,6 +1,6 @@
 gen_rcdt.py -- SHUTTLE 96-bit RCDT base-sampler tables (reproducible)
 
-Re-derives the four tables exactly as BaseSampler.py (compute_base_sampler_tables,
+Re-derives the tables exactly as BaseSampler.py (compute_base_sampler_tables,
 theta=96, w=ceil(11*sigma), PDT-floor + z=0 mass fill, RCDT=total-CDT, drop
 trailing zeros).  ASSERTs INV-NOMAX (mid/high limb != 0xFFFFFFFF) on every row,
 re-checks Renyi divergence and the induced post-zero-fold noise stddev gaps.
@@ -11,6 +11,18 @@ re-checks Renyi divergence and the induced post-zero-fold noise stddev gaps.
   Renyi R_1045 = 1 + 2^(-95.40)
   Renyi R_inf       = 1 + 2^(-89.55)
 
+=== SHUTTLE_RCDT_NOISE_0_80: sigma=0.8, w=9, rows=9, theta=96 ===
+  INV-NOMAX: OK (9 rows, 0 mid/high limb == 0xFFFFFFFF)
+  first row: {0xAF6E24E8, 0x55C7198F, 0x55A29CA8}
+  Renyi R_1023 = 1 + 2^(-97.58)
+  Renyi R_inf       = 1 + 2^(-94.02)
+  support range: [-9, 9]
+  zero-fold accept prob: 0.667256255673136245
+  induced (post-zero-fold) stddev: 0.799934058031272246266441085678
+  gap from ideal sigma=0.8: -6.594197E-5 (-2^(-13.89))
+  exact D_(Z,sigma) stddev:        0.799934058031272246266441086895
+  table gap from exact D_(Z,sigma): -1.216337E-27 (-2^(-89.41))
+
 === SHUTTLE_RCDT_NOISE_0_85: sigma=0.85, w=10, rows=9, theta=96 ===
   INV-NOMAX: OK (9 rows, 0 mid/high limb == 0xFFFFFFFF)
   first row: {0xC3CB73B8, 0xF67BCC8D, 0x5C747AA6}
@@ -20,6 +32,8 @@ re-checks Renyi divergence and the induced post-zero-fold noise stddev gaps.
   zero-fold accept prob: 0.680576165085987482
   induced (post-zero-fold) stddev: 0.849984479877745283212476682702
   gap from ideal sigma=0.85: -1.552012E-5 (-2^(-15.98))
+  exact D_(Z,sigma) stddev:        0.849984479877745283212476683713
+  table gap from exact D_(Z,sigma): -1.010267E-27 (-2^(-89.68))
 
 === SHUTTLE_RCDT_NOISE_0_90: sigma=0.9, w=10, rows=10, theta=96 ===
   INV-NOMAX: OK (10 rows, 0 mid/high limb == 0xFFFFFFFF)
@@ -30,14 +44,6 @@ re-checks Renyi divergence and the induced post-zero-fold noise stddev gaps.
   zero-fold accept prob: 0.692871482047764696
   induced (post-zero-fold) stddev: 0.899996724647142366364962010338
   gap from ideal sigma=0.9: -3.275353E-6 (-2^(-18.22))
-
-=== SHUTTLE_RCDT_NOISE_1_00: sigma=1.0, w=11, rows=11, theta=96 ===
-  INV-NOMAX: OK (11 rows, 0 mid/high limb == 0xFFFFFFFF)
-  first row: {0x2BFDBDFC, 0xB7D318D4, 0x6DFDA4E6}
-  Renyi R_1023 = 1 + 2^(-96.38)
-  Renyi R_inf       = 1 + 2^(-92.66)
-  support range: [-11, 11]
-  zero-fold accept prob: 0.714825776256395601
-  induced (post-zero-fold) stddev: 0.999999894383858464171185063376
-  gap from ideal sigma=1.0: -1.056161E-7 (-2^(-23.17))
+  exact D_(Z,sigma) stddev:        0.899996724647142366364962011700
+  table gap from exact D_(Z,sigma): -1.362284E-27 (-2^(-89.25))
 

@@ -110,9 +110,12 @@ def grid_reproduction_check(F, R):
     N = 29
     mismatches = 0
     checked = 0
-    # V at the three reachable squared shift-norms (290^2 .. 296.19^2) and t in
-    # the sign-normalized nonnegative reachable range.
-    Vset = [84100, 87060, 87728, 85708]  # 290^2 and the three floor(B_k^2)
+    # V at the reachable squared shift-norm endpoints (ceil(B_k'^2) and
+    # floor(B_k^2) of every set, from gen_bounds.BOUNDS) and t in the
+    # sign-normalized nonnegative reachable range.
+    import gen_bounds
+    Vset = sorted({gen_bounds.ceil_dec(bkp * bkp) for _, bkp, _ in gen_bounds.BOUNDS.values()}
+                  | {gen_bounds.floor_dec(bk * bk) for bk, _, _ in gen_bounds.BOUNDS.values()})
     for _ in range(20000):
         V = rng.choice(Vset)
         t = rng.randint(0, 120000)  # sign-normalized t >= 0, reachable bound

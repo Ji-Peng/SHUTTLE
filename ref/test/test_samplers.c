@@ -264,9 +264,9 @@ static int test_expand_s(void)
 #if SHUTTLE_MODE == 128
             long double ideal_s = 0.85L, ideal_e = 0.85L;
 #elif SHUTTLE_MODE == 256
-            long double ideal_s = 0.9L, ideal_e = 1.0L;
+            long double ideal_s = 0.8L, ideal_e = 0.9L;
 #else
-            long double ideal_s = 0.9L, ideal_e = 0.9L;
+            long double ideal_s = 0.8L, ideal_e = 0.8L;
 #endif
             printf(
                 "    ExpandS s: n=%ld std=%.4Lf (ideal %.2Lf) zeros=%ld\n",

@@ -30,16 +30,54 @@ import os
 import autogen
 
 # PRIMARY constants (verbatim from tab:suf-parameters); the derived row is a
-# pure function of (N, Q, ALPHA_B, ALPHA_H).  DS_BITS/DE_BITS/BS_ENC/BE_ENC are
-# carried only to RE-DERIVE and cross-check the hand-typed params.h primaries.
+# pure function of (N, Q, ALPHA_B, ALPHA_H).  SIGMA1/SIGMA2 (keygen noise
+# parameters) and BS_ENC/BE_ENC/DS_BITS/DE_BITS are carried to RE-DERIVE and
+# cross-check the hand-typed params.h primaries:
+#   BS_ENC = support bound of the sigma_1 RCDT table (its row count),
+#   BE_ENC = support bound of the sigma_2 table + alpha_b/2 (RoundB adds a
+#            centered rounding error in (-alpha_b/2, alpha_b/2] to e).
 SETS = {
-    128: dict(N=256,  Q=15361, ALPHA_B=2, ALPHA_H=1024,
-              BS_ENC=9,  BE_ENC=10, DS_BITS=5, DE_BITS=5),
-    256: dict(N=512,  Q=61441, ALPHA_B=2, ALPHA_H=1024,
-              BS_ENC=10, BE_ENC=12, DS_BITS=5, DE_BITS=5),
-    512: dict(N=1024, Q=59393, ALPHA_B=4, ALPHA_H=2048,
-              BS_ENC=10, BE_ENC=12, DS_BITS=5, DE_BITS=5),
+    128: dict(N=256,  Q=15361, ALPHA_B=4, ALPHA_H=1024, SIGMA1=0.85, SIGMA2=0.85,
+              BS_ENC=9,  BE_ENC=11, DS_BITS=5, DE_BITS=5),
+    256: dict(N=512,  Q=61441, ALPHA_B=4, ALPHA_H=1024, SIGMA1=0.8, SIGMA2=0.9,
+              BS_ENC=9,  BE_ENC=12, DS_BITS=5, DE_BITS=5),
+    512: dict(N=1024, Q=59393, ALPHA_B=4, ALPHA_H=2048, SIGMA1=0.8, SIGMA2=0.8,
+              BS_ENC=9,  BE_ENC=11, DS_BITS=5, DE_BITS=5),
 }
+
+
+def rcdt_support(sigma):
+    """Largest magnitude the RCDT noise table for `sigma` can output (its row
+    count), from the production table generator."""
+    import gen_rcdt
+    return len(gen_rcdt.rcdt_rows(sigma))
+
+
+def params_h_primaries(path):
+    """Per-mode {name: int} of the hand-typed primaries in ref/params.h."""
+    import re
+    names = ("N", "Q", "ALPHA_B", "ALPHA_H", "BS_ENC", "BE_ENC", "DS_BITS",
+             "DE_BITS")
+    out, mode = {}, None
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"#\s*(?:el)?if SHUTTLE_MODE == (\d+)", line)
+            if m:
+                mode = int(m.group(1))
+                out.setdefault(mode, {})
+                continue
+            if line.startswith("#else") or "@@AUTOGEN:params@@ BEGIN" in line:
+                mode = None
+                if "@@AUTOGEN" in line:
+                    break
+                continue
+            m = re.match(r"#\s*define (\w+)\s*\\?\s*(\d+)?", line)
+            if mode is not None and m and m.group(1) in names:
+                val = m.group(2)
+                if val is None:  # value wrapped onto the next line
+                    val = re.match(r"\s*(\d+)", next(f)).group(1)
+                out[mode][m.group(1)] = int(val)
+    return out
 
 
 def smallest_primitive_2nth_root(q, n):
@@ -83,6 +121,10 @@ def derive(p):
     de = math.ceil(math.log2(2 * p["BE_ENC"] + 1))
     assert ds == p["DS_BITS"], f"DS_BITS mismatch: derived {ds} != {p['DS_BITS']}"
     assert de == p["DE_BITS"], f"DE_BITS mismatch: derived {de} != {p['DE_BITS']}"
+    bs_enc = rcdt_support(p["SIGMA1"])
+    be_enc = rcdt_support(p["SIGMA2"]) + p["ALPHA_B"] // 2
+    assert bs_enc == p["BS_ENC"], f"BS_ENC mismatch: derived {bs_enc} != {p['BS_ENC']}"
+    assert be_enc == p["BE_ENC"], f"BE_ENC mismatch: derived {be_enc} != {p['BE_ENC']}"
     return dict(DQ_BITS=dq_bits, BQ=bq, DB_BITS=db_bits, HH=hh, DH_BITS=dh_bits,
                 ZETA=zeta, NINV=ninv, DN_BITS=dn_bits, BN=bn)
 
@@ -115,10 +157,17 @@ def main():
     log.append("Each value is a closed-formula function of the PRIMARY (N, Q,")
     log.append("alpha_b, alpha_h) constants of tab:suf-parameters.  Assertions:")
     log.append("  ZETA^n == -1 mod q,  ZETA^{2n} == 1 mod q,  n*NINV == 1 mod q,")
-    log.append("  H_h integer,  2^DQ_BITS >= Q,  DS_BITS/DE_BITS == formula.")
+    log.append("  H_h integer,  2^DQ_BITS >= Q,  DS_BITS/DE_BITS == formula,")
+    log.append("  BS_ENC/BE_ENC == RCDT support (+ alpha_b/2), params.h primaries")
+    log.append("  N/Q/ALPHA_B/ALPHA_H/BS_ENC/BE_ENC/DS_BITS/DE_BITS == SETS.")
     log.append("")
+    hand = params_h_primaries(params_h)
     for mode in (128, 256, 512):
         p = SETS[mode]
+        for k, v in hand[mode].items():
+            if p[k] != v:
+                raise SystemExit(f"gen_params: params.h SHUTTLE-{mode} {k}={v} "
+                                 f"!= generator primary {p[k]}")
         d = derive(p)
         log.append(f"=== SHUTTLE-{mode}  (n={p['N']}, q={p['Q']}, "
                    f"alpha_b={p['ALPHA_B']}, alpha_h={p['ALPHA_H']}) ===")
@@ -135,6 +184,8 @@ def main():
                    f"   ({p['N']}*{d['NINV']} mod {p['Q']} = {(p['N']*d['NINV'])%p['Q']})")
         log.append(f"  DN_BITS = ceil(log2 {p['N']})              = {d['DN_BITS']}")
         log.append(f"  BN      = ceil({d['DN_BITS']}/8)                  = {d['BN']}")
+        log.append(f"  BS_ENC  = rows(RCDT sigma_1={p['SIGMA1']})         = {p['BS_ENC']}")
+        log.append(f"  BE_ENC  = rows(RCDT sigma_2={p['SIGMA2']}) + {p['ALPHA_B']}/2     = {p['BE_ENC']}")
         log.append(f"  cross-check: DS_BITS = ceil(log2(2*{p['BS_ENC']}+1)) "
                    f"= {p['DS_BITS']} (OK), DE_BITS = ceil(log2(2*{p['BE_ENC']}+1)) "
                    f"= {p['DE_BITS']} (OK)")

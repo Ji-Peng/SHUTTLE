@@ -3,14 +3,14 @@
 the @@AUTOGEN:rcdt@@ region of rcdt_tables.h, with a full reproducibility audit.
 
 This is the PRODUCTION emitter; the audited MATH reference is BaseSampler.py
-(kept verbatim, referenced by the design log).  gen_rcdt.py re-derives the four
+(kept verbatim, referenced by the design log).  gen_rcdt.py re-derives the
 tables EXACTLY as BaseSampler.py does -- same compute_base_sampler_tables(sigma,
 w=ceil(11*sigma), theta=96), decimal precision 300, PDT-floor with the z=0 mass
 fill, RCDT = total - CDT, drop terminal zeros -- and additionally:
 
-  (a) emits the FINAL symbol names SHUTTLE_RCDT_Z / SHUTTLE_RCDT_NOISE_0_85 /
-      _0_90 / _1_00 (BaseSampler.py hard-codes the collision-prone name
-      GAUSS0_96_3x32 for all four sigmas);
+  (a) emits the FINAL symbol names SHUTTLE_RCDT_Z / SHUTTLE_RCDT_NOISE_0_80 /
+      _0_85 / _0_90 (BaseSampler.py hard-codes the collision-prone name
+      GAUSS0_96_3x32 for every sigma);
   (b) ASSERTs the INV-NOMAX table invariant on EVERY emitted row -- the mid and
       high limbs must differ from 0xFFFFFFFF so the constant-time borrow-FOLD
       compare cannot wrap.  If a future regeneration ever hits 0xFFFFFFFF
@@ -20,8 +20,9 @@ fill, RCDT = total - CDT, drop terminal zeros -- and additionally:
       ULP_FIX note below;
   (c) re-checks the QUALITY metrics: the wide table's Renyi order a=2*SIS-1=1045
       and the noise tables' a=2*512-1=1023, plus the induced post-zero-fold
-      stddev gaps for the three noise sigmas, against the pinned values, and
-      records them in the audit log tools/log/rcdt_tables.txt.
+      stddev of every noise table against the pinned value and against the
+      exact stddev of D_{Z,sigma} (the table's own precision, asserted below
+      2^-80), and records them in the audit log tools/log/rcdt_tables.txt.
 
 Run:   python3 gen_rcdt.py           # regenerate rcdt_tables.h + write the log
        python3 gen_rcdt.py --check   # re-derive in memory, assert no drift vs
@@ -46,15 +47,15 @@ SIS_SECURITY = 523            # SHUTTLE-512 SIS hardness (the binding wide order
 A_ORDER_WIDE = SIS_SECURITY * 2 - 1   # = 1045
 A_ORDER_NOISE = 512 * 2 - 1           # = 1023
 
-# The four (sigma -> final symbol name, expected row count) the suite needs.
+# The (sigma -> final symbol name, expected row count) the suite needs.
 # The wide masking / BLISS base sampler sigma_s = 825/256 is MODE-INDEPENDENT.
 WIDE_SIGMA = 825 / 256
 TABLES = [
     # (sigma,        symbol name,                expected_rows, kind)
     (WIDE_SIGMA, "SHUTTLE_RCDT_Z", 36, "wide"),
+    (0.8, "SHUTTLE_RCDT_NOISE_0_80", 9, "noise"),
     (0.85, "SHUTTLE_RCDT_NOISE_0_85", 9, "noise"),
     (0.9, "SHUTTLE_RCDT_NOISE_0_90", 10, "noise"),
-    (1.0, "SHUTTLE_RCDT_NOISE_1_00", 11, "noise"),
 ]
 
 # Pinned induced post-zero-fold signed stddevs (BaseSampler.txt) -- the binding
@@ -62,10 +63,25 @@ TABLES = [
 # see 05-BaseSampler.md "SK-table acceptance gate").  We assert the empirical
 # stddev computed here matches these to a tight decimal tolerance.
 PINNED_NOISE_STDDEV = {
+    0.8: "0.799934058031272246266441085678",
     0.85: "0.849984479877745283212476682702",
     0.9: "0.899996724647142366364962010338",
-    1.0: "0.999999894383858464171185063376",
 }
+
+
+def exact_dgauss_stddev(sigma):
+    """Stddev of the signed discrete Gaussian D_{Z,sigma} (all of Z), in the
+    300-digit Decimal context of BaseSampler.py.  The terms beyond
+    |x| = 40 sigma + 40 are below 2^-1000 and are dropped."""
+    s2 = 2 * bs.Decimal(str(sigma)) ** 2
+    bound = int(40 * sigma) + 40
+    mass = bs.Decimal(1)
+    second = bs.Decimal(0)
+    for x in range(1, bound + 1):
+        w = (-bs.Decimal(x * x) / s2).exp()
+        mass += 2 * w
+        second += 2 * x * x * w
+    return (second / mass).sqrt()
 
 
 def rcdt_rows(sigma):
@@ -92,7 +108,7 @@ def assert_inv_nomax(name, rows):
     the constant-time borrow-FOLD compare; it is checked here at generation time
     against the PUBLIC table, so it never touches secret data.
 
-    ULP_FIX escape hatch (documented, not yet needed -- all 66 rows pass): if a
+    ULP_FIX escape hatch (documented, not yet needed -- every row passes): if a
     row's mid/high limb equals 0xFFFFFFFF, nudge that threshold by +/-1 ulp
     (2^-96 probability change) and re-run; the Renyi/stddev quality is unchanged
     to far more digits than the security margin cares about."""
@@ -122,13 +138,13 @@ def emit_table(name, rows):
 
 
 def build_body():
-    """Build the full @@AUTOGEN:rcdt@@ body (all four tables) and collect the
+    """Build the full @@AUTOGEN:rcdt@@ body (all tables) and collect the
     audit lines.  Returns (body_text, log_lines)."""
     body = []
     log = []
     log.append("gen_rcdt.py -- SHUTTLE 96-bit RCDT base-sampler tables (reproducible)")
     log.append("")
-    log.append("Re-derives the four tables exactly as BaseSampler.py "
+    log.append("Re-derives the tables exactly as BaseSampler.py "
                "(compute_base_sampler_tables,")
     log.append(f"theta={THETA}, w=ceil(11*sigma), PDT-floor + z=0 mass fill, "
                "RCDT=total-CDT, drop")
@@ -184,6 +200,19 @@ def build_body():
             log.append(f"  gap from ideal sigma={sigma}: "
                        f"{stats['abs_gap']:.6E} "
                        f"({bs.format_signed_power_of_two(stats['abs_gap'])})")
+            # The gap above is against the continuous parameter sigma and is
+            # dominated by the discrete Gaussian itself (it grows as sigma
+            # shrinks).  The table's own precision is the gap against the
+            # exact stddev of D_{Z,sigma}, rho(x) = exp(-x^2 / (2 sigma^2)).
+            exact = exact_dgauss_stddev(sigma)
+            tgap = stddev - exact
+            if abs(tgap) > bs.Decimal(2) ** -80:
+                raise SystemExit(
+                    f"gen_rcdt: {name} induced stddev is {tgap} away from "
+                    f"the exact D_Z stddev {exact}")
+            log.append(f"  exact D_(Z,sigma) stddev:        {exact:.30f}")
+            log.append(f"  table gap from exact D_(Z,sigma): {tgap:.6E} "
+                       f"({bs.format_signed_power_of_two(tgap)})")
         log.append("")
 
     return "\n".join(body), log

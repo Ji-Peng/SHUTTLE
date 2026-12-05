@@ -12,8 +12,8 @@
  *   (drop -DSIG_RAW to exercise the rANS wire format.)
  *
  * Coverage:
- *   (a) keygen -> pk size 1264/1952/3648 + sk size 2288/3680/7104.
- *   (b) keygen norm-window gate triggers: accept rate ~34/47/38 % over
+ *   (a) keygen -> pk size 1168/1824/3648 + sk size 2192/3552/7104.
+ *   (b) keygen norm-window gate triggers: accept rate ~41/42/42 % over
  * many keygens (kappa retry distribution sane). (c) sign(m) -> sig; (d)
  * verify(pk,sig,m) == 0 (ACCEPT). (e) verify rejects a tampered sig (flip
  * a byte) and a tampered message (return -1); a wrong siglen returns -2.
@@ -121,7 +121,7 @@ int main(void)
      * we measure the EMPIRICAL per-coefficient nothing here; the accept
      * rate is internal to keygen, so we sanity-check that keygen always
      * succeeds (the retry loop terminates) and that distinct xi give
-     * distinct keys. The plan's accept-rate figure (34/47/38 %) is the
+     * distinct keys. The plan's accept-rate figure (41/42/42 %) is the
      * internal window-accept probability; we verify keygen converges over
      * many xi (it would loop-cap-fail at -3 if the window were mis-set).
      */
@@ -151,7 +151,7 @@ int main(void)
                                : 0.0;
             printf(
                 "[b] keygen converged %d/%d; mean attempts=%.2f; "
-                "norm-window accept rate=%.1f%% (spec ~34/47/38%%)\n",
+                "norm-window accept rate=%.1f%% (spec ~41/42/42%%)\n",
                 kg_ok, NKG,
                 kg_ok ? (double)total_attempts / (double)kg_ok : 0.0,
                 100.0 * accept_rate);

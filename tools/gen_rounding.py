@@ -3,7 +3,7 @@
 reciprocals for SHUTTLE CompressY, plus the alpha_h highbits shift constants.
 
 CompressY divides each y-block by a positive divisor alpha in {alpha_1, alpha_s,
-alpha_e} = {90/135/144, 10/5/3, 5/5/3} (NOT powers of two), ROUNDING to nearest.
+alpha_e} = {97/49/123, 8/7/4, 5/4/3} (not all powers of two), ROUNDING to nearest.
 These divides act on SECRET-derived data (the uncompressed response), so NO
 hardware idiv / `% const` is allowed.
 
@@ -16,8 +16,8 @@ translation identity CompressY(y + StretchS(x)) = CompressY(y) + x.  Round-half-
 AWAY-from-zero (the previous rule) is NOT shift-invariant: at a half-integer tie
 the round direction depends on the sign, so the identity breaks whenever a block
 divisor alpha is EVEN (the tie v mod alpha = alpha/2 is then an integer
-residue).  That broke the identity on the even-divisor blocks (alpha_1=90,
-alpha_s=10 for SHUTTLE-128; alpha_1=144 for SHUTTLE-512), injecting +-1 errors
+residue).  That broke the identity on the even-divisor blocks (an earlier
+parameter choice had alpha_1=90, alpha_s=10 and alpha_1=144), injecting +-1 errors
 into z1 that the matrix product spreads into wrong HighBits buckets, so the
 signer rejected ~81% (mode 128) / ~4% (mode 512) of attempts at the B_v gate.
 Round-half-up has no such sign-dependent tie and restores the identity for ALL
@@ -85,9 +85,9 @@ def find_magic(alpha):
 
 
 ALPHAS = {
-    128: (90, 10, 5),
-    256: (135, 5, 5),
-    512: (144, 3, 3),
+    128: (97, 8, 5),
+    256: (49, 7, 4),
+    512: (123, 4, 3),
 }
 ALPHA_H = {128: 1024, 256: 1024, 512: 2048}
 

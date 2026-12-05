@@ -18,10 +18,10 @@
  *   SHUTTLE_RCDT_Z        sigma_s = 825/256 = 3.22265625, 36 rows.
  *                         The wide masking / BLISS base sampler,
  * MODE-INDEPENDENT (identical across SHUTTLE-128/256/512).
- *   SHUTTLE_RCDT_NOISE_0_85   sigma = 0.85,  9 rows  (keygen secret
- * noise). SHUTTLE_RCDT_NOISE_0_90   sigma = 0.90, 10 rows  (keygen secret
- * noise). SHUTTLE_RCDT_NOISE_1_00   sigma = 1.00, 11 rows  (keygen secret
- * noise).
+ *
+ * The keygen secret-noise tables are SHUTTLE_RCDT_NOISE_0_80 (sigma =
+ * 0.80, 9 rows), SHUTTLE_RCDT_NOISE_0_85 (sigma = 0.85, 9 rows) and
+ * SHUTTLE_RCDT_NOISE_0_90 (sigma = 0.90, 10 rows).
  *
  * The per-set choice of which noise table feeds s (sigma_1) and e
  * (sigma_2) is made in ref/sampler.h (RCDT_NOISE_S / RCDT_NOISE_E
@@ -93,6 +93,18 @@ static const uint32_t SHUTTLE_RCDT_Z[36][3] = {
     {0x0000000DU, 0x00000000U, 0x00000000U}};
 /* 96-bit RCDT -> 3x32-bit little-endian limbs; 9 rows; INV-NOMAX verified.
  */
+static const uint32_t SHUTTLE_RCDT_NOISE_0_80[9][3] = {
+    {0xAF6E24E8U, 0x55C7198FU, 0x55A29CA8U},
+    {0xD9C185E8U, 0xB470A854U, 0x07A2F2A7U},
+    {0x0F14B6DAU, 0x0052BE23U, 0x0026B597U},
+    {0x58FE47B7U, 0x1C7A4215U, 0x000029A5U},
+    {0xD52A52CFU, 0x6A7E7E21U, 0x00000009U},
+    {0x936EA83BU, 0x00724E03U, 0x00000000U},
+    {0xE39F18EEU, 0x00000122U, 0x00000000U},
+    {0x009B2C4AU, 0x00000000U, 0x00000000U},
+    {0x00000011U, 0x00000000U, 0x00000000U}};
+/* 96-bit RCDT -> 3x32-bit little-endian limbs; 9 rows; INV-NOMAX verified.
+ */
 static const uint32_t SHUTTLE_RCDT_NOISE_0_85[9][3] = {
     {0xC3CB73B8U, 0xF67BCC8DU, 0x5C747AA6U},
     {0x110C8F76U, 0xC2A05C28U, 0x0A978F6EU},
@@ -116,20 +128,6 @@ static const uint32_t SHUTTLE_RCDT_NOISE_0_90[10][3] = {
     {0xE1610238U, 0x0000004EU, 0x00000000U},
     {0x008F3A79U, 0x00000000U, 0x00000000U},
     {0x0000004BU, 0x00000000U, 0x00000000U}};
-/* 96-bit RCDT -> 3x32-bit little-endian limbs; 11 rows; INV-NOMAX
- * verified. */
-static const uint32_t SHUTTLE_RCDT_NOISE_1_00[11][3] = {
-    {0x2BFDBDFCU, 0xB7D318D4U, 0x6DFDA4E6U},
-    {0x2AA2B001U, 0xB85F106CU, 0x156E867AU},
-    {0x15454C5FU, 0x1625B451U, 0x01ABEA39U},
-    {0x26C842F8U, 0xE66F73EEU, 0x000CADCCU},
-    {0xB773BC08U, 0x4710A6BDU, 0x000023CEU},
-    {0x0F92A8ADU, 0x5D28DCBBU, 0x00000025U},
-    {0xD8D1C6D8U, 0x0E5DF25BU, 0x00000000U},
-    {0xB536290EU, 0x00020893U, 0x00000000U},
-    {0x1CBE1E4DU, 0x0000001BU, 0x00000000U},
-    {0x0084FE20U, 0x00000000U, 0x00000000U},
-    {0x000000EFU, 0x00000000U, 0x00000000U}};
 /* @@AUTOGEN:rcdt@@ END */
 
 #endif /* SHUTTLE_RCDT_TABLES_H */

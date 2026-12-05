@@ -137,19 +137,19 @@ _Static_assert(SAMPLE_Y_EXP_POOL_BITS <= 8 * SAMPLE_Y_POOL_T_WORD_BYTES,
  *  Per-set RCDT table selection (which physical noise table per sigma)  *
  * ===================================================================== *
  * The wide table (RCDT_Z) is shared across all three sets (sigma_s =
- * 825/256). The keygen noise sampler uses sigma_1 for s and sigma_2 for
- * e': SHUTTLE-128: (sigma_1, sigma_2) = (0.85, 0.85)  -> both -> 0.85
- * table (9) SHUTTLE-256: (sigma_1, sigma_2) = (0.90, 1.00)  -> 0.90 (10)
- * / 1.00 (11) SHUTTLE-512: (sigma_1, sigma_2) = (0.90, 0.90)  -> both ->
- * 0.90 table (10) (the per-set sigma_1/sigma_2 mapping; RCDT
- * lengths L_{0.85}=9, L_{0.90}=10, L_{1.0}=11.)
+ * 825/256).  The keygen noise sampler uses sigma_1 for s and sigma_2 for
+ * e:
+ *   SHUTTLE-128: (sigma_1, sigma_2) = (0.85, 0.85) -> 0.85 (9) / 0.85 (9)
+ *   SHUTTLE-256: (sigma_1, sigma_2) = (0.80, 0.90) -> 0.80 (9) / 0.90 (10)
+ *   SHUTTLE-512: (sigma_1, sigma_2) = (0.80, 0.80) -> 0.80 (9) / 0.80 (9)
+ * (row counts in parentheses; the row count is the largest magnitude the
+ * table outputs).
  *
  * RCDT_NOISE_S / RCDT_NOISE_E expand to the table symbol names defined in
  * tools/rcdt_tables.h, so a TU that uses them must include rcdt_tables.h.
- * The
- * `*_ENTRIES` macros give the row counts (used to drive the scan and to
- * size caller buffers).  RCDT_Z_ENTRIES mirrors WIDE_RCDT_LEN from
- * params.h. */
+ * The `*_ENTRIES` macros give the row counts (used to drive the scan and
+ * to size caller buffers); ref/sampler.c static-asserts them against the
+ * table sizes.  RCDT_Z_ENTRIES mirrors WIDE_RCDT_LEN from params.h. */
 #define RCDT_Z_ENTRIES WIDE_RCDT_LEN /* 36 */
 _Static_assert(RCDT_Z_ENTRIES == 36,
                "wide RCDT table is 36 rows (sigma_s=825/256)");
@@ -159,19 +159,27 @@ _Static_assert(RCDT_Z_ENTRIES == 36,
 #    define RCDT_NOISE_E SHUTTLE_RCDT_NOISE_0_85
 #    define RCDT_NOISE_S_ENTRIES 9
 #    define RCDT_NOISE_E_ENTRIES 9
-#elif SHUTTLE_MODE == 256 /* (0.90, 1.00) */
-#    define RCDT_NOISE_S SHUTTLE_RCDT_NOISE_0_90
-#    define RCDT_NOISE_E SHUTTLE_RCDT_NOISE_1_00
-#    define RCDT_NOISE_S_ENTRIES 10
-#    define RCDT_NOISE_E_ENTRIES 11
-#elif SHUTTLE_MODE == 512 /* (0.90, 0.90) */
-#    define RCDT_NOISE_S SHUTTLE_RCDT_NOISE_0_90
+#elif SHUTTLE_MODE == 256 /* (0.80, 0.90) */
+#    define RCDT_NOISE_S SHUTTLE_RCDT_NOISE_0_80
 #    define RCDT_NOISE_E SHUTTLE_RCDT_NOISE_0_90
-#    define RCDT_NOISE_S_ENTRIES 10
+#    define RCDT_NOISE_S_ENTRIES 9
 #    define RCDT_NOISE_E_ENTRIES 10
+#elif SHUTTLE_MODE == 512 /* (0.80, 0.80) */
+#    define RCDT_NOISE_S SHUTTLE_RCDT_NOISE_0_80
+#    define RCDT_NOISE_E SHUTTLE_RCDT_NOISE_0_80
+#    define RCDT_NOISE_S_ENTRIES 9
+#    define RCDT_NOISE_E_ENTRIES 9
 #else
 #    error "Unsupported SHUTTLE_MODE (expected 128, 256, or 512)"
 #endif
+
+/* The secret-key encoding bounds are the noise supports: |s| <= the
+ * sigma_1 table's row count, and e' = e + delta with the RoundB rounding
+ * error delta in (-alpha_b/2, alpha_b/2]. */
+_Static_assert(BS_ENC == RCDT_NOISE_S_ENTRIES,
+               "BS_ENC must equal the sigma_1 noise support");
+_Static_assert(BE_ENC == RCDT_NOISE_E_ENTRIES + ALPHA_B / 2,
+               "BE_ENC must equal the sigma_2 noise support + alpha_b/2");
 
 /* ===================================================================== *
  *  Branchless scalar helpers (all backends share the contract)         *

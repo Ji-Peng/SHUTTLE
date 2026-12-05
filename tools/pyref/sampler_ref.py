@@ -39,9 +39,9 @@ def _parse_rcdt(name):
 def rcdt_tables():
     return dict(
         Z=_parse_rcdt("SHUTTLE_RCDT_Z"),
+        noise080=_parse_rcdt("SHUTTLE_RCDT_NOISE_0_80"),
         noise085=_parse_rcdt("SHUTTLE_RCDT_NOISE_0_85"),
         noise090=_parse_rcdt("SHUTTLE_RCDT_NOISE_0_90"),
-        noise100=_parse_rcdt("SHUTTLE_RCDT_NOISE_1_00"),
     )
 
 
@@ -143,7 +143,7 @@ def sampler_u_from_bytes(rho_a, rho_b):
 def _selftest():
     t = rcdt_tables()
     assert len(t["Z"]) == 36 and len(t["noise085"]) == 9
-    assert len(t["noise090"]) == 10 and len(t["noise100"]) == 11
+    assert len(t["noise090"]) == 10 and len(t["noise080"]) == 9
     # cdt_scan96 produces 32 magnitudes in [0, RCDT_Z_ENTRIES]
     import random
     rng = random.Random(5)

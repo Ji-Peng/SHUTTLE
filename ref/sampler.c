@@ -23,7 +23,7 @@
  * Two table families (tools/rcdt_tables.h, emitted by tools/gen_rcdt.py):
  *   - RCDT_Z      (sigma_s = 825/256 = 3.22265625, 36 rows): the wide
  * masking / BLISS base sampler (sampler_sigma2).  MODE-INDEPENDENT.
- *   - RCDT_NOISE_* (sigma in {0.85, 0.9, 1.0}, 9/10/11 rows): keygen
+ *   - RCDT_NOISE_* (sigma in {0.8, 0.85, 0.9}, 9/9/10 rows): keygen
  * secret noise magnitude (noise_magnitude_batch).  Per-set selection in
  * sampler.h.
  *
@@ -114,6 +114,13 @@
 #include "sampler.h"
 
 #include "rcdt_tables.h" /* SHUTTLE_RCDT_Z, SHUTTLE_RCDT_NOISE_* (static const) */
+
+_Static_assert(sizeof(RCDT_NOISE_S) / sizeof(RCDT_NOISE_S[0]) ==
+                   RCDT_NOISE_S_ENTRIES,
+               "RCDT_NOISE_S_ENTRIES must match the sigma_1 table");
+_Static_assert(sizeof(RCDT_NOISE_E) / sizeof(RCDT_NOISE_E[0]) ==
+                   RCDT_NOISE_E_ENTRIES,
+               "RCDT_NOISE_E_ENTRIES must match the sigma_2 table");
 
 /*
  * ===================== CT-1 HARDENING (gather defense) =================

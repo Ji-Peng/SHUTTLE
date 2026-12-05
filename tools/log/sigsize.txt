@@ -3,17 +3,17 @@ SigSize.py -- SHUTTLE rANS reserve + sig-size model (reproducible)
 Config: prob_bits=12 (M=4096), target p=2^-10, tail_method=exact, no rlen (self-delimiting), include_renorm_drift=False, tie_break=exp
 
 === SHUTTLE-128 (b0=2 bs=5) ===
-  mu_b=547.03B sigma_b=5.567B q_exact=4453.192b drift=1.262b -> R=565 (w/drift=565)
-  Pr[sum ell > (R-8)*8] = 7.960925e-04 (2^-10.29, target 2^-10)
-  cseed=32B rlen=0B R=565B Rlow=544B -> CRYPTO_BYTES=1141B
+  mu_b=574.54B sigma_b=5.559B q_exact=4673.110b drift=1.262b -> R=593 (w/drift=593)
+  Pr[sum ell > (R-8)*8] = 5.877096e-04 (2^-10.73, target 2^-10)
+  cseed=32B rlen=0B R=593B Rlow=544B -> CRYPTO_BYTES=1169B
 
-=== SHUTTLE-256 (b0=1 bs=6) ===
-  mu_b=1046.97B sigma_b=7.171B q_exact=8492.662b drift=2.164b -> R=1070 (w/drift=1070)
-  Pr[sum ell > (R-8)*8] = 8.076066e-04 (2^-10.27, target 2^-10)
-  cseed=64B rlen=0B R=1070B Rlow=1216B -> CRYPTO_BYTES=2350B
+=== SHUTTLE-256 (b0=3 bs=5) ===
+  mu_b=1132.03B sigma_b=6.995B q_exact=9169.168b drift=2.164b -> R=1155 (w/drift=1155)
+  Pr[sum ell > (R-8)*8] = 6.549297e-04 (2^-10.58, target 2^-10)
+  cseed=64B rlen=0B R=1155B Rlow=1152B -> CRYPTO_BYTES=2371B
 
-=== SHUTTLE-512 (b0=1 bs=7) ===
-  mu_b=1937.89B sigma_b=10.441B q_exact=15701.133b drift=4.327b -> R=1971 (w/drift=1972)
-  Pr[sum ell > (R-8)*8] = 8.721564e-04 (2^-10.16, target 2^-10)
-  cseed=128B rlen=0B R=1971B Rlow=2816B -> CRYPTO_BYTES=4915B
+=== SHUTTLE-512 (b0=1 bs=6) ===
+  mu_b=2191.36B sigma_b=10.386B q_exact=17727.529b drift=4.327b -> R=2224 (w/drift=2225)
+  Pr[sum ell > (R-8)*8] = 9.585485e-04 (2^-10.03, target 2^-10)
+  cseed=128B rlen=0B R=2224B Rlow=2432B -> CRYPTO_BYTES=4784B
 

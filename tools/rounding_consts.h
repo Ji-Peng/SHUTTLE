@@ -13,14 +13,14 @@
 #include "params.h"
 
 #if SHUTTLE_MODE == 128
-#    define RCP_ALPHA_1 INT64_C(2982617) /* alpha=90: ceil(2^29/(2*alpha)) */
-#    define SH_ROUND_1 29
-#    define ROUND_BIAS_1 INT64_C(6255353155590) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_1 INT32_C(11651) /* offset quotient K = ceil(2^20/alpha) */
-#    define RCP_ALPHA_S INT64_C(838861) /* alpha=10: ceil(2^24/(2*alpha)) */
-#    define SH_ROUND_S 24
-#    define ROUND_BIAS_S INT64_C(1759234123370) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_S INT32_C(104858) /* offset quotient K = ceil(2^20/alpha) */
+#    define RCP_ALPHA_1 INT64_C(172961) /* alpha=97: ceil(2^25/(2*alpha)) */
+#    define SH_ROUND_1 25
+#    define ROUND_BIAS_1 INT64_C(362773763191) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_1 INT32_C(10811) /* offset quotient K = ceil(2^20/alpha) */
+#    define RCP_ALPHA_S INT64_C(2097153) /* alpha=8: ceil(2^25/(2*alpha)) */
+#    define SH_ROUND_S 25
+#    define ROUND_BIAS_S INT64_C(4398065385480) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_S INT32_C(131072) /* offset quotient K = ceil(2^20/alpha) */
 #    define RCP_ALPHA_E INT64_C(6710887) /* alpha=5: ceil(2^26/(2*alpha)) */
 #    define SH_ROUND_E 26
 #    define ROUND_BIAS_E INT64_C(14073837335355) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
@@ -29,30 +29,30 @@
 #endif
 
 #if SHUTTLE_MODE == 256
-#    define RCP_ALPHA_1 INT64_C(1988411) /* alpha=135: ceil(2^29/(2*alpha)) */
+#    define RCP_ALPHA_1 INT64_C(5478275) /* alpha=49: ceil(2^29/(2*alpha)) */
 #    define SH_ROUND_1 29
-#    define ROUND_BIAS_1 INT64_C(4170682130445) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_1 INT32_C(7768) /* offset quotient K = ceil(2^20/alpha) */
-#    define RCP_ALPHA_S INT64_C(6710887) /* alpha=5: ceil(2^26/(2*alpha)) */
+#    define ROUND_BIAS_1 INT64_C(11489306765475) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_1 INT32_C(21400) /* offset quotient K = ceil(2^20/alpha) */
+#    define RCP_ALPHA_S INT64_C(4793491) /* alpha=7: ceil(2^26/(2*alpha)) */
 #    define SH_ROUND_S 26
-#    define ROUND_BIAS_S INT64_C(14073837335355) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_S INT32_C(209716) /* offset quotient K = ceil(2^20/alpha) */
-#    define RCP_ALPHA_E INT64_C(6710887) /* alpha=5: ceil(2^26/(2*alpha)) */
-#    define SH_ROUND_E 26
-#    define ROUND_BIAS_E INT64_C(14073837335355) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_E INT32_C(209716) /* offset quotient K = ceil(2^20/alpha) */
+#    define ROUND_BIAS_S INT64_C(10052741553015) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_S INT32_C(149797) /* offset quotient K = ceil(2^20/alpha) */
+#    define RCP_ALPHA_E INT64_C(2097153) /* alpha=4: ceil(2^24/(2*alpha)) */
+#    define SH_ROUND_E 24
+#    define ROUND_BIAS_E INT64_C(4398056996868) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_E INT32_C(262144) /* offset quotient K = ceil(2^20/alpha) */
 #    define LOG2_ALPHA_H 10 /* alpha_h=1024 = 1<<10 */
 #endif
 
 #if SHUTTLE_MODE == 512
-#    define RCP_ALPHA_1 INT64_C(3728271) /* alpha=144: ceil(2^30/(2*alpha)) */
+#    define RCP_ALPHA_1 INT64_C(4364805) /* alpha=123: ceil(2^30/(2*alpha)) */
 #    define SH_ROUND_1 30
-#    define ROUND_BIAS_1 INT64_C(7819526464560) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_1 INT32_C(7282) /* offset quotient K = ceil(2^20/alpha) */
-#    define RCP_ALPHA_S INT64_C(2796203) /* alpha=3: ceil(2^24/(2*alpha)) */
+#    define ROUND_BIAS_1 INT64_C(9155261418795) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_1 INT32_C(8526) /* offset quotient K = ceil(2^20/alpha) */
+#    define RCP_ALPHA_S INT64_C(2097153) /* alpha=4: ceil(2^24/(2*alpha)) */
 #    define SH_ROUND_S 24
-#    define ROUND_BIAS_S INT64_C(5864082287277) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
-#    define ROUND_K_S INT32_C(349526) /* offset quotient K = ceil(2^20/alpha) */
+#    define ROUND_BIAS_S INT64_C(4398056996868) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */
+#    define ROUND_K_S INT32_C(262144) /* offset quotient K = ceil(2^20/alpha) */
 #    define RCP_ALPHA_E INT64_C(2796203) /* alpha=3: ceil(2^24/(2*alpha)) */
 #    define SH_ROUND_E 24
 #    define ROUND_BIAS_E INT64_C(5864082287277) /* alpha*RECIP (+alpha/2 tie) + 2*K*alpha*RECIP (offset) */

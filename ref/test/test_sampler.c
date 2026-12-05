@@ -111,18 +111,19 @@ static int32_t ref_count(uint32_t v0, uint32_t v1, uint32_t v2,
     return z;
 }
 
-/* ---- table registry (the four real tables + their row counts) ---- */
+/* ---- table registry (the real tables + their row counts) ---- */
 typedef struct {
     const char *name;
     const uint32_t (*Z)[3];
     int entries;
+    long double sigma; /* noise tables: the sigma the table realizes */
 } table_t;
 
 static const table_t TABLES[] = {
-    {"RCDT_Z", SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES},
-    {"RCDT_NOISE_0_85", SHUTTLE_RCDT_NOISE_0_85, 9},
-    {"RCDT_NOISE_0_90", SHUTTLE_RCDT_NOISE_0_90, 10},
-    {"RCDT_NOISE_1_00", SHUTTLE_RCDT_NOISE_1_00, 11},
+    {"RCDT_Z", SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 0.0L},
+    {"RCDT_NOISE_0_80", SHUTTLE_RCDT_NOISE_0_80, 9, 0.80L},
+    {"RCDT_NOISE_0_85", SHUTTLE_RCDT_NOISE_0_85, 9, 0.85L},
+    {"RCDT_NOISE_0_90", SHUTTLE_RCDT_NOISE_0_90, 10, 0.90L},
 };
 #define NTABLES ((int)(sizeof(TABLES) / sizeof(TABLES[0])))
 
@@ -262,9 +263,10 @@ static int test_negative_inv_nomax(void)
  * ============================================================ */
 static int test_runtime_inv_nomax(void)
 {
-    int t, i, violations = 0;
+    int t, i, violations = 0, rows = 0;
     for (t = 0; t < NTABLES; t++) {
         const table_t *tb = &TABLES[t];
+        rows += tb->entries;
         for (i = 0; i < tb->entries; i++) {
             if (tb->Z[i][1] == 0xFFFFFFFFU || tb->Z[i][2] == 0xFFFFFFFFU) {
                 printf("    %s[%d] violates INV-NOMAX\n", tb->name, i);
@@ -273,9 +275,9 @@ static int test_runtime_inv_nomax(void)
         }
     }
     printf(
-        "    66 table rows scanned (RCDT_Z 36 + noise 9/10/11), %d "
+        "    %d table rows scanned (RCDT_Z + noise tables), %d "
         "violations\n",
-        violations);
+        rows, violations);
     return violations != 0;
 }
 
@@ -389,7 +391,7 @@ static int test_distribution(void)
                  * and rejects magnitude-0 with prob 1/2, so accept_mass =
                  * 1 - p0/2 and the signed variance is E[k^2] / accept_mass
                  * (the mean is 0 by symmetry).  Compare to the audited
-                 * ideal sigma (0.85 / 0.9 / 1.0) within its gap. */
+                 * ideal sigma (0.80 / 0.85 / 0.90) within its gap. */
                 if (t >= 1) {
                     long double p0 =
                         (long double)obs[0] / (long double)NDRAW;
@@ -400,7 +402,7 @@ static int test_distribution(void)
                                 (long double)obs[kk] / (long double)NDRAW;
                     accept = 1.0L - p0 / 2.0L;
                     sig_std = ld_sqrt(e_k2 / accept);
-                    ideal = (t == 1) ? 0.85L : (t == 2) ? 0.9L : 1.0L;
+                    ideal = tb->sigma;
                     printf(
                         "    %-16s induced signed stddev=%.6Lf "
                         "(audited ideal %.2Lf; gap small)\n",
@@ -578,7 +580,7 @@ int main(void)
 
     /* per-mode selector sanity: RCDT_NOISE_S/E + entries resolve to the
      * right physical table for THIS SHUTTLE_MODE (128->0.85/0.85,
-     * 256->0.9/1.0, 512->0.9/0.9), and a tiny scan via the selectors ==
+     * 256->0.8/0.9, 512->0.8/0.8), and a tiny scan via the selectors ==
      * ref_count. */
     {
         uint8_t one[96];

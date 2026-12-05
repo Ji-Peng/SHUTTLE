@@ -17,11 +17,12 @@ Since norm_sq is an integer, the canonical inclusive-gate rounding rule is:
   BV_SQ     = floor(B_v^2)    accept       iff  norm_sq <= BV_SQ
 
 Unlike schemes with distinct sign/verify thresholds, SHUTTLE's Sign and Verify
-SHARE one bound B_v, so only BV_SQ is emitted for that gate.  B_k' = 290 is an
-integer in all three sets, so BK_LOW_SQ = ceil(290^2) = 84100 exactly.
+SHARE one bound B_v, so only BV_SQ is emitted for that gate.  B_k' is an
+integer in all three sets (290 / 292 / 290), so BK_LOW_SQ = B_k'^2 exactly.
 
-Full-precision reals are taken verbatim from tab:suf-parameters.  Worst-case
-norm_sq ~ B_v^2 ~ 6.3e8 fits int64; no scaling.
+Full-precision reals are taken verbatim from tab:suf-parameters (B_k and B_v
+rounded to two decimals, as printed there).  Worst-case
+norm_sq ~ B_v^2 ~ 5.3e8 fits int64; no scaling.
 
 Run:  python3 gen_bounds.py
 Verified by:  make check-consts  (re-run, cmp the region byte-for-byte)
@@ -36,9 +37,9 @@ getcontext().prec = 80
 
 # Full-precision (verbatim from tab:suf-parameters): (B_k, B_k', B_v).
 BOUNDS = {
-    128: (Decimal("295.06"), Decimal("290"), Decimal("7356.68")),
-    256: (Decimal("296.19"), Decimal("290"), Decimal("10385.53")),
-    512: (Decimal("292.76"), Decimal("290"), Decimal("25194.90")),
+    128: (Decimal("295.96"), Decimal("290"), Decimal("7564.99")),
+    256: (Decimal("297.34"), Decimal("292"), Decimal("10260.51")),
+    512: (Decimal("293.30"), Decimal("290"), Decimal("22939.62")),
 }
 
 

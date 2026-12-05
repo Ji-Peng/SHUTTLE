@@ -28,8 +28,8 @@ import rans_ref
 # ---- per-set RCDT noise-table selection (sampler.h) ----
 _NOISE_SEL = {
     128: ("noise085", 9, "noise085", 9),
-    256: ("noise090", 10, "noise100", 11),
-    512: ("noise090", 10, "noise090", 10),
+    256: ("noise080", 9, "noise090", 10),
+    512: ("noise080", 9, "noise080", 9),
 }
 
 

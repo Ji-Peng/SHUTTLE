@@ -19,9 +19,9 @@ This repository ships three byte-exact implementations of SHUTTLE -- a pure-C99 
 
 | Level | Ring degree $n$ | Modulus $q$ | NTT layout | Public key | Secret key | Signature (`CRYPTO_BYTES`) |
 | --- | --- | --- | --- | --- | --- | --- |
-| SHUTTLE-128 | 256 | 15361 | signed int16 | 1264 B | 2288 B | 1141 B |
-| SHUTTLE-256 | 512 | 61441 | unsigned uint16 (valley) | 1952 B | 3680 B | 2350 B |
-| SHUTTLE-512 | 1024 | 59393 | unsigned uint16 (valley) | 3648 B | 7104 B | 4915 B |
+| SHUTTLE-128 | 256 | 15361 | signed int16 | 1168 B | 2192 B | 1169 B |
+| SHUTTLE-256 | 512 | 61441 | unsigned uint16 (valley) | 1824 B | 3552 B | 2371 B |
+| SHUTTLE-512 | 1024 | 59393 | unsigned uint16 (valley) | 3648 B | 7104 B | 4784 B |
 
 The module rank is fixed at $\ell = 3$ secret components across all levels; the error-vector component count and the challenge Hamming weight grow with the level. Public-key and secret-key sizes are exact and pinned by compile-time assertions. The signature is variable-length (it is entropy-coded); the "typical" column is the realized packed length for the deterministic test message, and the "bound" column is the fixed capacity returned by the interface (`sig_get_sn_len_bytes`). Every value in this table is reproduced verbatim by the build (see Reproducible constants).
 
@@ -134,9 +134,9 @@ The two backends are distinct primitives and therefore define two distinct KAT s
 
 | Level | Default (SM3) backend | SHAKE backend |
 | --- | --- | --- |
-| SHUTTLE-128 | 17984380744098568483 | 9474270199720333199 |
-| SHUTTLE-256 | 12983574692872071337 | 16489680417775399227 |
-| SHUTTLE-512 | 9575835198094288901 | 3138565212745572264 |
+| SHUTTLE-128 | 11374450904677250345 | 10788379684325012404 |
+| SHUTTLE-256 | 12214962545351418536 | 10706400120056638396 |
+| SHUTTLE-512 | 3421476696778379942 | 15293552299639136312 |
 
 These are the production (entropy-coded signature path) hashes, verified to reproduce across the reference, AVX2, and AVX-512 backends for both symmetric backends. **Keep this table in sync with the `KAT_<level>_<MODE>` pins in `ref/Makefile` (also mirrored in `avx2/Makefile` and `avx512/Makefile`): the pins are authoritative, and every output-changing commit must re-record both.**
 

@@ -41,61 +41,63 @@
 
 #if SHUTTLE_MODE == 128
 #    define LAMBDA 128 /* tab:suf-parameters: security level */
-#    define N 256      /* tab:suf-parameters: ring dimension n           */
-#    define Q 15361    /* tab:suf-parameters: prime modulus q            */
-#    define ELL 3      /* tab:suf-parameters: components of s (ell)      */
-#    define EM 3       /* tab:suf-parameters: components of e (m)        */
-#    define TAU 42     /* tab:suf-parameters: challenge Hamming weight   */
+#    define N 256      /* tab:suf-parameters: ring dimension n */
+#    define Q 15361    /* tab:suf-parameters: prime modulus q */
+#    define ELL 3      /* tab:suf-parameters: components of s (ell) */
+#    define EM 3       /* tab:suf-parameters: components of e (m) */
+#    define TAU 42     /* tab:suf-parameters: challenge Hamming weight */
 #    define ALPHA_H \
-        1024          /* tab:suf-parameters: hint high-bit compression  */
-#    define ALPHA_B 2 /* tab:suf-parameters: pk rounding alpha_b  */
-#    define ALPHA_1                                                     \
-        90             /* tab:suf-parameters: CompressY/StretchS x0 div \
-                        */
-#    define ALPHA_S 10 /* tab:suf-parameters: CompressY/StretchS s div */
-#    define ALPHA_E 5  /* tab:suf-parameters: CompressY/StretchS e div  */
-#    define BS_ENC 9   /* tab:suf-parameters: encode bound for s         */
-#    define BE_ENC 10  /* tab:suf-parameters: encode bound for e'  */
-#    define DS_BITS 5  /* tab:suf-parameters: s coeff bit-width d_s  */
-#    define DE_BITS 5  /* tab:suf-parameters: e' coeff bit-width d_e  */
+        1024          /* tab:suf-parameters: hint high-bit compression */
+#    define ALPHA_B 4 /* tab:suf-parameters: pk rounding alpha_b */
+#    define ALPHA_1                                                    \
+        97            /* tab:suf-parameters: CompressY/StretchS x0 div \
+                       */
+#    define ALPHA_S 8 /* tab:suf-parameters: CompressY/StretchS s div */
+#    define ALPHA_E 5 /* tab:suf-parameters: CompressY/StretchS e div */
+#    define BS_ENC 9  /* encode bound for s: sigma_1 = 0.85 table rows */
+#    define BE_ENC 11 /* encode bound for e': sigma_2 = 0.85 rows + 2 */
+#    define DS_BITS 5 /* tab:suf-parameters: s coeff bit-width d_s */
+#    define DE_BITS 5 /* tab:suf-parameters: e' coeff bit-width d_e */
 
 #elif SHUTTLE_MODE == 256
 #    define LAMBDA 256 /* tab:suf-parameters: security level */
-#    define N 512      /* tab:suf-parameters: ring dimension n           */
-#    define Q 61441    /* tab:suf-parameters: prime modulus q            */
-#    define ELL 3      /* tab:suf-parameters: components of s (ell)      */
-#    define EM 2       /* tab:suf-parameters: components of e (m)        */
-#    define TAU 58     /* tab:suf-parameters: challenge Hamming weight   */
+#    define N 512      /* tab:suf-parameters: ring dimension n */
+#    define Q 61441    /* tab:suf-parameters: prime modulus q */
+#    define ELL 3      /* tab:suf-parameters: components of s (ell) */
+#    define EM 2       /* tab:suf-parameters: components of e (m) */
+#    define TAU 58     /* tab:suf-parameters: challenge Hamming weight */
 #    define ALPHA_H \
-        1024          /* tab:suf-parameters: hint high-bit compression  */
-#    define ALPHA_B 2 /* tab:suf-parameters: pk rounding alpha_b */
-#    define ALPHA_1 \
-        135           /* tab:suf-parameters: CompressY/StretchS x0 div  */
-#    define ALPHA_S 5 /* tab:suf-parameters: CompressY/StretchS s div */
-#    define ALPHA_E 5 /* tab:suf-parameters: CompressY/StretchS e div */
-#    define BS_ENC 10 /* tab:suf-parameters: encode bound for s */
-#    define BE_ENC 12 /* tab:suf-parameters: encode bound for e' */
+        1024          /* tab:suf-parameters: hint high-bit compression */
+#    define ALPHA_B 4 /* tab:suf-parameters: pk rounding alpha_b */
+#    define ALPHA_1                                                    \
+        49            /* tab:suf-parameters: CompressY/StretchS x0 div \
+                       */
+#    define ALPHA_S 7 /* tab:suf-parameters: CompressY/StretchS s div */
+#    define ALPHA_E 4 /* tab:suf-parameters: CompressY/StretchS e div */
+#    define BS_ENC 9  /* encode bound for s: sigma_1 = 0.8 table rows */
+#    define BE_ENC 12 /* encode bound for e': sigma_2 = 0.9 rows + 2 */
 #    define DS_BITS 5 /* tab:suf-parameters: s coeff bit-width d_s */
 #    define DE_BITS 5 /* tab:suf-parameters: e' coeff bit-width d_e */
 
 #elif SHUTTLE_MODE == 512
 #    define LAMBDA 512 /* tab:suf-parameters: security level */
-#    define N 1024     /* tab:suf-parameters: ring dimension n           */
-#    define Q 59393    /* tab:suf-parameters: prime modulus q            */
-#    define ELL 3      /* tab:suf-parameters: components of s (ell)      */
-#    define EM 2       /* tab:suf-parameters: components of e (m)        */
-/* TAU: challenge Hamming weight (tab:suf-parameters).  114 -> 115 in the
- * 2026-06-25 spec update, lifting binom(1024,TAU) >= 2^512 (SUF-512). */
+#    define N 1024     /* tab:suf-parameters: ring dimension n */
+#    define Q 59393    /* tab:suf-parameters: prime modulus q */
+#    define ELL 3      /* tab:suf-parameters: components of s (ell) */
+#    define EM 2       /* tab:suf-parameters: components of e (m) */
+/* TAU: challenge Hamming weight (tab:suf-parameters); binom(1024, 115) >=
+ * 2^512 (SUF-512). */
 #    define TAU 115
 #    define ALPHA_H \
-        2048          /* tab:suf-parameters: hint high-bit compression  */
+        2048          /* tab:suf-parameters: hint high-bit compression */
 #    define ALPHA_B 4 /* tab:suf-parameters: pk rounding alpha_b */
-#    define ALPHA_1 \
-        144           /* tab:suf-parameters: CompressY/StretchS x0 div  */
-#    define ALPHA_S 3 /* tab:suf-parameters: CompressY/StretchS s div */
+#    define ALPHA_1                                                    \
+        123           /* tab:suf-parameters: CompressY/StretchS x0 div \
+                       */
+#    define ALPHA_S 4 /* tab:suf-parameters: CompressY/StretchS s div */
 #    define ALPHA_E 3 /* tab:suf-parameters: CompressY/StretchS e div */
-#    define BS_ENC 10 /* tab:suf-parameters: encode bound for s */
-#    define BE_ENC 12 /* tab:suf-parameters: encode bound for e' */
+#    define BS_ENC 9  /* encode bound for s: sigma_1 = 0.8 table rows */
+#    define BE_ENC 11 /* encode bound for e': sigma_2 = 0.8 rows + 2 */
 #    define DS_BITS 5 /* tab:suf-parameters: s coeff bit-width d_s */
 #    define DE_BITS 5 /* tab:suf-parameters: e' coeff bit-width d_e */
 
@@ -151,7 +153,7 @@
 #    define DQ_BITS 14 /* ceil(log2 q): uniform-sample mask width */
 #    define BQ 2       /* ceil(DQ_BITS/8): bytes per raw Z_q candidate */
 #    define DB_BITS                                                    \
-        13            /* ceil(log2 ceil(q/alpha_b)): pk poly bit-width \
+        12            /* ceil(log2 ceil(q/alpha_b)): pk poly bit-width \
                        */
 #    define HH 30     /* 2(q-1)/alpha_h: hint high-part range (NON-pow2) */
 #    define DH_BITS 5 /* ceil(log2 H_h): EncodeCom w_h bit-width */
@@ -165,7 +167,7 @@
 #    define DQ_BITS 16 /* ceil(log2 q): uniform-sample mask width */
 #    define BQ 2       /* ceil(DQ_BITS/8): bytes per raw Z_q candidate */
 #    define DB_BITS                                                    \
-        15            /* ceil(log2 ceil(q/alpha_b)): pk poly bit-width \
+        14            /* ceil(log2 ceil(q/alpha_b)): pk poly bit-width \
                        */
 #    define HH 120    /* 2(q-1)/alpha_h: hint high-part range (NON-pow2) */
 #    define DH_BITS 7 /* ceil(log2 H_h): EncodeCom w_h bit-width */
@@ -199,47 +201,47 @@
  * tools/log/bounds_derivation.txt).  Inclusive-gate rule:
  *   KeyGen accept iff BK_LOW_SQ <= norm_sq <= BK_SQ  (B_k' <= ||.|| <=
  * B_k) Sign/Verify accept iff norm_sq <= BV_SQ          (||.|| <= B_v,
- * SHARED) SHUTTLE-128: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=87060,
- * BV_SQ=54120740 SHUTTLE-256: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=87728,
- * BV_SQ=107859233 SHUTTLE-512: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=85708,
- * BV_SQ=634782986
+ * SHARED) SHUTTLE-128: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=87592,
+ * BV_SQ=57229073 SHUTTLE-256: BK_LOW_SQ=85264 <= ||.||^2 <= BK_SQ=88411,
+ * BV_SQ=105278065 SHUTTLE-512: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=86024,
+ * BV_SQ=526226165
  */
 #if SHUTTLE_MODE == 128
-/* B_k = 295.06  B_k' = 290  B_v = 7356.68 */
+/* B_k = 295.96  B_k' = 290  B_v = 7564.99 */
 #    define BK_SQ                                                        \
-        INT64_C(87060) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
+        INT64_C(87592) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
 #    define BK_LOW_SQ                                                    \
         INT64_C(84100) /* ceil(B_k'^2):  KeyGen lower, accept iff nsq >= \
                           BK_LOW_SQ */
 #    define BV_SQ                                                       \
-        INT64_C(54120740) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
+        INT64_C(57229073) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                              <= BV_SQ */
 #endif
 
 #if SHUTTLE_MODE == 256
-/* B_k = 296.19  B_k' = 290  B_v = 10385.53 */
+/* B_k = 297.34  B_k' = 292  B_v = 10260.51 */
 #    define BK_SQ                                                        \
-        INT64_C(87728) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
+        INT64_C(88411) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
 #    define BK_LOW_SQ                                                    \
-        INT64_C(84100) /* ceil(B_k'^2):  KeyGen lower, accept iff nsq >= \
+        INT64_C(85264) /* ceil(B_k'^2):  KeyGen lower, accept iff nsq >= \
                           BK_LOW_SQ */
 #    define BV_SQ                                                        \
-        INT64_C(107859233) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
+        INT64_C(105278065) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                               <= BV_SQ */
 #endif
 
 #if SHUTTLE_MODE == 512
-/* B_k = 292.76  B_k' = 290  B_v = 25194.90 */
+/* B_k = 293.30  B_k' = 290  B_v = 22939.62 */
 #    define BK_SQ                                                        \
-        INT64_C(85708) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
+        INT64_C(86024) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
 #    define BK_LOW_SQ                                                    \
         INT64_C(84100) /* ceil(B_k'^2):  KeyGen lower, accept iff nsq >= \
                           BK_LOW_SQ */
 #    define BV_SQ                                                        \
-        INT64_C(634782986) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
+        INT64_C(526226165) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                               <= BV_SQ */
 #endif
 /* @@AUTOGEN:bounds@@ END */
@@ -320,12 +322,12 @@
 #define POLYW0_PACKEDBYTES ((N + 7) / 8) /* EncodeCom w_0 block      */
 
 /* ---- public-key / secret-key / signature sizes ---- */
-/* pk = SEEDBYTES + EM * POLYPK_PACKEDBYTES = 1264 / 1952 / 3648 (exact).
+/* pk = SEEDBYTES + EM * POLYPK_PACKEDBYTES = 1168 / 1824 / 3648 (exact).
  */
 #define CRYPTO_PUBLICKEYBYTES (SEEDBYTES + EM * POLYPK_PACKEDBYTES)
 
 /* CRYPTO_SECRETKEYBYTES.  The realized skEncode layout (packing.c pack_sk)
- * sums EXACTLY to this expression, which equals 2288/3680/7104; pack_sk
+ * sums EXACTLY to this expression, which equals 2192/3552/7104; pack_sk
  * carries a _Static_assert that its byte cursor lands here, and t_pack
  * asserts/reports the realized length per mode.  Mirrors the skEncode
  * layout: seedA(SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b/alpha_b body)
@@ -341,11 +343,11 @@
  * are the spec byte counts; the _Static_asserts below fail the build if
  * any field-width or vector-length edit silently moves a key size. */
 #if SHUTTLE_MODE == 128
-#    define PK_SIZE_EXPECT 1264
-#    define SK_SIZE_EXPECT 2288
+#    define PK_SIZE_EXPECT 1168
+#    define SK_SIZE_EXPECT 2192
 #elif SHUTTLE_MODE == 256
-#    define PK_SIZE_EXPECT 1952
-#    define SK_SIZE_EXPECT 3680
+#    define PK_SIZE_EXPECT 1824
+#    define SK_SIZE_EXPECT 3552
 #elif SHUTTLE_MODE == 512
 #    define PK_SIZE_EXPECT 3648
 #    define SK_SIZE_EXPECT 7104
@@ -358,16 +360,16 @@
  * and the rANS block is self-delimiting (no 2-byte length prefix):
  *   SIG_PACKED_BYTES = CHALLENGESEEDBYTES + RANS_RESERVED_BYTES
  *                      + POLYZ_LO_PACKEDBYTES
- *                    = 1141 / 2350 / 4915.
+ *                    = 1169 / 2371 / 4784.
  * params.h precedes rans.h in the include order, so the literal is
  * mirrored here and packing.c static-asserts SIG_PACKED_BYTES ==
  * CRYPTO_BYTES as the drift gate. */
 #if SHUTTLE_MODE == 128
-#    define CRYPTO_BYTES 1141 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 1169 /* == SIG_PACKED_BYTES */
 #elif SHUTTLE_MODE == 256
-#    define CRYPTO_BYTES 2350 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 2371 /* == SIG_PACKED_BYTES */
 #elif SHUTTLE_MODE == 512
-#    define CRYPTO_BYTES 4915 /* == SIG_PACKED_BYTES */
+#    define CRYPTO_BYTES 4784 /* == SIG_PACKED_BYTES */
 #endif
 
 /* ============================================================= *
@@ -398,8 +400,8 @@ _Static_assert(N % 8 == 0, "comY_0 field (N*1) has no padding bits");
  * moves pk or sk away from the spec byte count fails the build here.
  */
 _Static_assert(CRYPTO_PUBLICKEYBYTES == PK_SIZE_EXPECT,
-               "pk size must match the spec table (1264/1952/3648)");
+               "pk size must match the spec table (1168/1824/3648)");
 _Static_assert(CRYPTO_SECRETKEYBYTES == SK_SIZE_EXPECT,
-               "sk size must match the spec table (2288/3680/7104)");
+               "sk size must match the spec table (2192/3552/7104)");
 
 #endif /* SHUTTLE_PARAMS_H */
