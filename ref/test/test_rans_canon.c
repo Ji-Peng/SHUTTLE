@@ -49,7 +49,7 @@ static void check_table(const char *nm, int lo, int n,
                         const uint16_t *freq, const uint16_t *cdf,
                         const uint32_t *rcp, const uint8_t *rsh,
                         const uint32_t *bias, const uint8_t *slot,
-                        const rans_dsym *dt)
+                        const rans_esym *et, const rans_dsym *dt)
 {
     unsigned sum = 0;
     unsigned long long cnt = 0;
@@ -58,8 +58,13 @@ static void check_table(const char *nm, int lo, int n,
 
     /* T1 */
     for (s = 0; s < n; s++) {
+        uint32_t want_xmax = ((RANS_L >> PB) << 8) * (uint32_t)freq[s];
         if (freq[s] < 1 || cdf[s] != sum)
             fail("freq/cdf", nm, s, sum);
+        if (et[s].x_max != want_xmax || et[s].rcp != rcp[s] ||
+            et[s].bias != bias[s] || et[s].m_freq != PSCALE - freq[s] ||
+            et[s].rsh32 != 32u + rsh[s])
+            fail("encode entry", nm, s, et[s].x_max);
         sum += freq[s];
     }
     if (sum != PSCALE || cdf[n] != PSCALE)
@@ -70,8 +75,9 @@ static void check_table(const char *nm, int lo, int n,
             fail("slot", nm, s, v);
             continue;
         }
-        if (dt[v].sym != lo + s || (dt[v].fb >> 16) != freq[s] ||
-            (dt[v].fb & 0xffffu) != v - cdf[s])
+        if (rans_dsym_sym(dt[v]) != lo + s ||
+            rans_dsym_freq(dt[v]) != freq[s] ||
+            rans_dsym_bias(dt[v]) != v - cdf[s])
             fail("decode entry", nm, s, v);
     }
 
@@ -80,15 +86,15 @@ static void check_table(const char *nm, int lo, int n,
         uint32_t f = freq[s], c = cdf[s];
         uint64_t x0 = (uint64_t)f * (RANS_L >> PB), x1 = x0 << 8, x;
         for (x = x0; x < x1; x++) {
-            uint32_t q = (uint32_t)((x * rcp[s]) >> (32u + rsh[s]));
-            uint32_t e = (uint32_t)x + bias[s] + q * (PSCALE - f);
+            uint32_t q = (uint32_t)((x * et[s].rcp) >> et[s].rsh32);
+            uint32_t e = (uint32_t)x + et[s].bias + q * et[s].m_freq;
             uint32_t want =
                 (uint32_t)(x / f) * PSCALE + c + (uint32_t)(x % f);
             uint32_t val = e & (PSCALE - 1);
-            uint32_t d =
-                (dt[val].fb >> 16) * (e >> PB) + (dt[val].fb & 0xffffu);
+            uint32_t d = rans_dsym_freq(dt[val]) * (e >> PB) +
+                         rans_dsym_bias(dt[val]);
             if (e != want || !rans_state_in_range(e) || d != x ||
-                dt[val].sym != lo + s)
+                rans_dsym_sym(dt[val]) != lo + s)
                 fail("encode/decode step", nm, s, (unsigned long)x);
             cnt++;
         }
@@ -157,13 +163,14 @@ int main(void)
     printf("== SHUTTLE-%d test_rans_canon ==\n", SHUTTLE_MODE);
     check_table("Q0", RANS_Q0_LO, RANS_Q0_N, RANS_Q0_FREQ, RANS_Q0_CDF,
                 RANS_Q0_RCP, RANS_Q0_RSH, RANS_Q0_BIAS, RANS_Q0_SLOT,
-                rans_q0_dsym);
+                rans_q0_esym, rans_q0_dsym);
     check_table("Qs", RANS_QS_LO, RANS_QS_N, RANS_QS_FREQ, RANS_QS_CDF,
                 RANS_QS_RCP, RANS_QS_RSH, RANS_QS_BIAS, RANS_QS_SLOT,
-                rans_qs_dsym);
+                rans_qs_esym, rans_qs_dsym);
     check_table("hint", RANS_HINT_LO, RANS_HINT_N, RANS_HINT_FREQ,
                 RANS_HINT_CDF, RANS_HINT_RCP, RANS_HINT_RSH,
-                RANS_HINT_BIAS, RANS_HINT_SLOT, rans_hint_dsym);
+                RANS_HINT_BIAS, RANS_HINT_SLOT, rans_hint_esym,
+                rans_hint_dsym);
     check_one_symbol(0, RANS_Q0_LO, RANS_Q0_N);
     check_one_symbol(1, RANS_QS_LO, RANS_QS_N);
     check_one_symbol(2, RANS_HINT_LO, RANS_HINT_N);
