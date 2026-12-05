@@ -54,6 +54,12 @@
 #    define SHUTTLE_IRS_SIMD 1
 #    include <immintrin.h>
 #endif
+/* Entries past N that the challenge-support collection may write. */
+#if defined(SHUTTLE_IRS_SIMD) && defined(__AVX512F__)
+#    define IRS_JL_SLACK 32
+#else
+#    define IRS_JL_SLACK 0
+#endif
 
 /* ===================================================================== *
  *  IRS SINGLE-BUFFER PRNG SCHEDULE (the bulk-draw optimization)         *
@@ -353,20 +359,30 @@ typedef struct {
 /* Collect ascending indices j where c->coeffs[j] == 1.
  * c is PUBLIC (whitelisted in irs.h), so bit-mask scanning leaks nothing.
  */
-static inline unsigned int irs_collect_jl(unsigned short jl[N],
+static inline unsigned int irs_collect_jl(unsigned short *jl,
                                           const poly *c)
 {
     unsigned int j, cnt = 0;
 #    if defined(__AVX512F__)
+    /* Branch-free: compress the 16-bit index ramp of each 32 coefficients
+     * under the match mask and store all 32 lanes; only the first
+     * popcount entries are kept (jl has IRS_JL_SLACK entries of slack). */
     const __m512i vone = _mm512_set1_epi32(1);
-    for (j = 0; j < N; j += 16) {
-        uint32_t mask = (uint32_t)_mm512_cmpeq_epi32_mask(
-            _mm512_loadu_si512((const void *)&c->coeffs[j]), vone);
-        while (mask) {
-            jl[cnt++] =
-                (unsigned short)(j + (unsigned)__builtin_ctz(mask));
-            mask &= mask - 1u;
-        }
+    const __m512i step = _mm512_set1_epi16(32);
+    __m512i ramp = _mm512_set_epi16(31, 30, 29, 28, 27, 26, 25, 24, 23, 22,
+                                    21, 20, 19, 18, 17, 16, 15, 14, 13, 12,
+                                    11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    for (j = 0; j < N; j += 32) {
+        __mmask32 m = _mm512_kunpackw(
+            (__mmask32)_mm512_cmpeq_epi32_mask(
+                _mm512_loadu_si512((const void *)&c->coeffs[j + 16]),
+                vone),
+            (__mmask32)_mm512_cmpeq_epi32_mask(
+                _mm512_loadu_si512((const void *)&c->coeffs[j]), vone));
+        _mm512_storeu_si512((void *)&jl[cnt],
+                            _mm512_maskz_compress_epi16(m, ramp));
+        cnt += (unsigned)_mm_popcnt_u32(_cvtmask32_u32(m));
+        ramp = _mm512_add_epi16(ramp, step);
     }
 #    else
     const __m256i vone = _mm256_set1_epi32(1);
@@ -1329,7 +1345,7 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
     unsigned cnt = 0, s;
     irs_state st;
     /* Support of the public challenge c in ascending order. */
-    unsigned short jl[N];
+    unsigned short jl[N + IRS_JL_SLACK];
 #if defined(SHUTTLE_IRS_SIMD)
     int64_t u_ceil[TAU];
     irs_bdry_ctx bdry;
