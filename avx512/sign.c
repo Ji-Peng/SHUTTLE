@@ -179,30 +179,30 @@ _Static_assert((ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES) % 4 == 0,
 static void tree_hash4(uint8_t *out, size_t outlen, uint8_t root_tag,
                        uint8_t leaf_tag, const uint8_t *x, size_t xlen)
 {
-    uint8_t leaf[SHAKE256_LANES]
-                [2 + TREE_MAX_CHUNK + SHAKE256_LANES_SLACK];
-    uint8_t root[1 + SHAKE256_LANES * TREE_CV_BYTES];
+    struct {
+        uint8_t leaf[SHAKE256_LANES]
+                    [2 + TREE_MAX_CHUNK + SHAKE256_LANES_SLACK];
+        uint8_t root[1 + SHAKE256_LANES * TREE_CV_BYTES];
+        xof_ctx ctx;
+    } s;
     uint8_t *dig[SHAKE256_LANES];
     const uint8_t *inp[SHAKE256_LANES];
     const size_t chunk = xlen / 4;
-    xof_ctx ctx;
     unsigned i;
 
-    memset(leaf, 0, sizeof leaf);
     for (i = 0; i < SHAKE256_LANES; i++) {
-        leaf[i][0] = leaf_tag;
-        leaf[i][1] = (uint8_t)i;
-        memcpy(leaf[i] + 2, x + (size_t)i * chunk, chunk);
-        inp[i] = leaf[i];
-        dig[i] = root + 1 + (size_t)i * TREE_CV_BYTES;
+        s.leaf[i][0] = leaf_tag;
+        s.leaf[i][1] = (uint8_t)i;
+        memcpy(s.leaf[i] + 2, x + (size_t)i * chunk, chunk);
+        memset(s.leaf[i] + 2 + chunk, 0, SHAKE256_LANES_SLACK);
+        inp[i] = s.leaf[i];
+        dig[i] = s.root + 1 + (size_t)i * TREE_CV_BYTES;
     }
-    root[0] = root_tag;
+    s.root[0] = root_tag;
     shake256_lanes4(dig, TREE_CV_BYTES, inp, 2 + chunk);
-    xof256_init(&ctx, root, sizeof root);
-    xof256_squeeze(&ctx, out, outlen);
-    shuttle_zeroize(leaf, sizeof leaf);
-    shuttle_zeroize(root, sizeof root);
-    shuttle_zeroize(&ctx, sizeof ctx);
+    xof256_init(&s.ctx, s.root, sizeof s.root);
+    xof256_squeeze(&s.ctx, out, outlen);
+    shuttle_zeroize(&s, sizeof s);
 }
 #endif
 
@@ -541,41 +541,42 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 {
     uint8_t seedA[SEEDBYTES];
     poly b[EM];
-    uint8_t masterK[CHALLENGESEEDBYTES];
     uint8_t tr[CHALLENGESEEDBYTES];
-
     poly16 agen[EM];
     poly16 hAgen[EM * ELL];
     poly16 bhat[EM];
-    poly sk_full[KVEC];
-    poly sk_tilde[KVEC];
     uint8_t mu[CHALLENGESEEDBYTES];
-    uint8_t seedY[SECRETSEEDBYTES];
-    poly y[KVEC];
-    poly yp[KVEC];
-    poly comY[EM];
-    poly z_tilde[KVEC];
-    poly z[KVEC];
-    poly *const z1 = z;
-    poly *const z2 = z + Z1LEN;
-    uint8_t irs_coin[IRS_COIN_BYTES];
-    /* Per-attempt working state.  It lives at function scope so that the
-     * values of a rejected attempt (challenge, response, hint, commitment
-     * pieces) are wiped on every exit path and never stay on the stack. */
-    poly comY_h[EM];
-    poly comY_0;
-    uint8_t seedC[CHALLENGESEEDBYTES];
-    poly c;
-    poly hint[EM];
-    uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
+    /* All secret key material and per-attempt working state live in one
+     * contiguous struct wiped by a single shuttle_zeroize on every exit.
+     */
+    struct {
+        uint8_t masterK[CHALLENGESEEDBYTES];
+        poly sk_full[KVEC];
+        poly sk_tilde[KVEC];
+        uint8_t seedY[SECRETSEEDBYTES];
+        poly y[KVEC];
+        poly yp[KVEC];
+        poly comY[EM];
+        poly z_tilde[KVEC];
+        poly z[KVEC];
+        uint8_t irs_coin[IRS_COIN_BYTES];
+        poly comY_h[EM];
+        poly comY_0;
+        uint8_t seedC[CHALLENGESEEDBYTES];
+        poly c;
+        poly hint[EM];
+        uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES];
 #if !defined(SHUTTLE_SIGN_SIMD) || defined(SHUTTLE_PROBE)
-    poly z2p[EM];
+        poly z2p[EM];
 #endif
 #ifndef SHUTTLE_SIGN_SIMD
-    poly wh_chk[EM];
-    poly comY0p_sig;
-    poly comY_tilde_sig[EM];
+        poly wh_chk[EM];
+        poly comY0p_sig;
+        poly comY_tilde_sig[EM];
 #endif
+    } sec;
+    poly *const z1 = sec.z;
+    poly *const z2 = sec.z + Z1LEN;
 
     uint32_t kappa;
     int iter, j, exhausted;
@@ -589,9 +590,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_SETUP);
     {
         PROF_START(t_su);
-        poly_set_one(&sk_full[0]);
-        if (unpack_sk(seedA, b, masterK, tr, &sk_full[1],
-                      &sk_full[1 + ELL], sk) != 0) {
+        poly_set_one(&sec.sk_full[0]);
+        if (unpack_sk(seedA, b, sec.masterK, tr, &sec.sk_full[1],
+                      &sec.sk_full[1 + ELL], sk) != 0) {
             /* The decoded fields hold key material even when a range
              * check failed: wipe them like every other exit. */
             ret = -2;
@@ -631,7 +632,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant). */
     {
         PROF_START(t_st);
-        stretch_s(sk_tilde, sk_full);
+        stretch_s(sec.sk_tilde, sec.sk_full);
         PROF_STOP(PT_SETUP, t_st);
     }
     PROF_CTX(PC_OTHER);
@@ -643,7 +644,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_GAUSS);
         {
             PROF_START(t_sy);
-            expand_signing_seeds(seedY, masterK, rnd, mu, kappa);
+            expand_signing_seeds(sec.seedY, sec.masterK, rnd, mu, kappa);
 
             /* Step b: kappa++ AFTER use.  Both restart causes below
              * re-enter with kappa already advanced; there is NO reset. */
@@ -652,10 +653,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             /* Step c: y = SampleY(seed_y) (0x08).  A lane whose pool ran
              * out restarts the attempt (kappa already advanced); the flag
              * depends only on this attempt's discarded randomness. */
-            exhausted = sample_y(y, seedY);
+            exhausted = sample_y(sec.y, sec.seedY);
 
             /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
-            compress_y(yp, y);
+            compress_y(sec.yp, sec.y);
             PROF_STOP(PT_SAMPLE_Y, t_sy);
         }
 #ifdef SHUTTLE_PROBE
@@ -671,7 +672,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_OTHER);
         {
             PROF_START(t_cm);
-            mat_mul_2q(comY, yp, bhat, hAgen);
+            mat_mul_2q(sec.comY, sec.yp, bhat, hAgen);
             PROF_STOP(PT_COMMIT, t_cm);
         }
 
@@ -681,17 +682,17 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_START(t_hb);
 #ifdef SHUTTLE_SIGN_SIMD
             for (j = 0; j < EM; ++j)
-                simd_commit_split_poly((j == 0) ? comY_0.coeffs : NULL,
-                                       comY_h[j].coeffs, comY[j].coeffs,
-                                       N);
+                simd_commit_split_poly((j == 0) ? sec.comY_0.coeffs : NULL,
+                                       sec.comY_h[j].coeffs,
+                                       sec.comY[j].coeffs, N);
 #else
             unsigned k;
             for (k = 0; k < N; ++k)
-                comY_0.coeffs[k] = lsb_coeff(comY[0].coeffs[k]);
+                sec.comY_0.coeffs[k] = lsb_coeff(sec.comY[0].coeffs[k]);
             for (j = 0; j < EM; ++j)
                 for (k = 0; k < N; ++k)
-                    comY_h[j].coeffs[k] =
-                        highbits_reduced(comY[j].coeffs[k]);
+                    sec.comY_h[j].coeffs[k] =
+                        highbits_reduced(sec.comY[j].coeffs[k]);
 #endif
             PROF_STOP(PT_HIGHBITS, t_hb);
         }
@@ -701,11 +702,11 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_CHALLENGE);
         {
             PROF_START(t_ch);
-            encode_com_vec(encbuf + 1, comY_h, &comY_0);
-            memcpy(encbuf + 1 + ENCODECOM_VEC_BYTES, mu,
+            encode_com_vec(sec.encbuf + 1, sec.comY_h, &sec.comY_0);
+            memcpy(sec.encbuf + 1 + ENCODECOM_VEC_BYTES, mu,
                    CHALLENGESEEDBYTES);
-            hash_ch(seedC, encbuf);
-            sample_c(&c, seedC);
+            hash_ch(sec.seedC, sec.encbuf);
+            sample_c(&sec.c, sec.seedC);
             PROF_STOP(PT_CHALLENGE, t_ch);
         }
 
@@ -714,11 +715,12 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_IRS);
         {
             PROF_START(t_irs);
-            irs_coins(irs_coin, seedY);
+            irs_coins(sec.irs_coin, sec.seedY);
 
             /* NOTE: passes y (uncompressed), NOT y'. */
-            reject_sample(irs_coin, z_tilde, y, &c, sk_tilde);
-            compress_y(z, z_tilde);
+            reject_sample(sec.irs_coin, sec.z_tilde, sec.y, &sec.c,
+                          sec.sk_tilde);
+            compress_y(sec.z, sec.z_tilde);
             PROF_STOP(PT_IRS, t_irs);
         }
         PROF_CTX(PC_OTHER);
@@ -733,14 +735,14 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             nsq = 0;
             for (j = 0; j < EM; ++j)
                 nsq += simd_sign_hint_z2p_poly(
-                    hint[j].coeffs,
+                    sec.hint[j].coeffs,
 #    ifdef SHUTTLE_PROBE
-                    z2p[j].coeffs,
+                    sec.z2p[j].coeffs,
 #    else
                     NULL,
 #    endif
-                    comY[j].coeffs, comY_h[j].coeffs, z2[j].coeffs,
-                    z1[0].coeffs, c.coeffs, N, j == 0);
+                    sec.comY[j].coeffs, sec.comY_h[j].coeffs, z2[j].coeffs,
+                    z1[0].coeffs, sec.c.coeffs, N, j == 0);
             PROF_STOP(PT_MAKEHINT, t_mh);
             PROF_START(t_nc);
             nsq += poly_array_sqnorm(z1, (unsigned)Z1LEN);
@@ -764,7 +766,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         /* Step n: h = MakeHint(z2, w). */
         {
             PROF_START(t_mh);
-            make_hint(hint, comY, z2);
+            make_hint(sec.hint, sec.comY, z2);
             PROF_STOP(PT_MAKEHINT, t_mh);
         }
 
@@ -773,20 +775,21 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             int ok;
             unsigned kk;
             PROF_START(t_nc);
-            recon_comY0p(&comY0p_sig, &z1[0], &c);
+            recon_comY0p(&sec.comY0p_sig, &z1[0], &sec.c);
             for (j = 0; j < EM; ++j)
                 for (kk = 0; kk < N; ++kk)
-                    comY_tilde_sig[j].coeffs[kk] = reduce_mod_2q(
-                        comY[j].coeffs[kk] - 2 * z2[j].coeffs[kk]);
-            use_hint(wh_chk, z2p, hint, comY_tilde_sig, &comY0p_sig);
+                    sec.comY_tilde_sig[j].coeffs[kk] = reduce_mod_2q(
+                        sec.comY[j].coeffs[kk] - 2 * z2[j].coeffs[kk]);
+            use_hint(sec.wh_chk, sec.z2p, sec.hint, sec.comY_tilde_sig,
+                     &sec.comY0p_sig);
 
             /* Step p: B_v gate on (z1, z2') -- NOT z2. */
-            ok = response_norm_ok(z1, z2p);
+            ok = response_norm_ok(z1, sec.z2p);
             PROF_STOP(PT_NORMCHECK, t_nc);
 #    ifdef SHUTTLE_PROBE
             {
                 int64_t nsq = poly_array_sqnorm(z1, (unsigned)Z1LEN) +
-                              poly_array_sqnorm(z2p, (unsigned)EM);
+                              poly_array_sqnorm(sec.z2p, (unsigned)EM);
                 double d = (double)nsq;
                 shuttle_probe.gated++;
                 shuttle_probe.bv_fail += (uint64_t)(!ok);
@@ -802,14 +805,11 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #endif
 
         /* Step q: sigEncode.  RAW path never fails; rANS may return
-         * bottom (out of support) -> restart with kappa advanced.  The
-         * rANS arithmetic + byte layout are timed together as PT_RANS
-         * (the variable-cost block; PT_PACK is reserved for a future
-         * split of the non-rANS layout work). */
+         * bottom (out of support) -> restart with kappa advanced. */
 #if defined(SIG_RAW)
         {
             PROF_START(t_pk);
-            pack_sig_raw(sig, seedC, z1, hint);
+            pack_sig_raw(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);
         }
         *siglen = SIG_RAW_PACKED_BYTES;
@@ -822,7 +822,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         {
             int rc;
             PROF_START(t_pk);
-            rc = pack_sig(sig, seedC, z1, hint);
+            rc = pack_sig(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);
 #    ifdef SHUTTLE_PROBE
             shuttle_probe.encoded++;
@@ -842,30 +842,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     }
 
 cleanup:
-    shuttle_zeroize(masterK, sizeof masterK);
-    shuttle_zeroize(sk_full, sizeof sk_full);
-    shuttle_zeroize(sk_tilde, sizeof sk_tilde);
-    shuttle_zeroize(seedY, sizeof seedY);
-    shuttle_zeroize(y, sizeof y);
-    shuttle_zeroize(yp, sizeof yp);
-    shuttle_zeroize(comY, sizeof comY);
-    shuttle_zeroize(z_tilde, sizeof z_tilde);
-    shuttle_zeroize(z, sizeof z);
-    shuttle_zeroize(irs_coin, sizeof irs_coin);
-    shuttle_zeroize(comY_h, sizeof comY_h);
-    shuttle_zeroize(&comY_0, sizeof comY_0);
-    shuttle_zeroize(seedC, sizeof seedC);
-    shuttle_zeroize(&c, sizeof c);
-    shuttle_zeroize(hint, sizeof hint);
-    shuttle_zeroize(encbuf, sizeof encbuf);
-#if !defined(SHUTTLE_SIGN_SIMD) || defined(SHUTTLE_PROBE)
-    shuttle_zeroize(z2p, sizeof z2p);
-#endif
-#ifndef SHUTTLE_SIGN_SIMD
-    shuttle_zeroize(wh_chk, sizeof wh_chk);
-    shuttle_zeroize(&comY0p_sig, sizeof comY0p_sig);
-    shuttle_zeroize(comY_tilde_sig, sizeof comY_tilde_sig);
-#endif
+    shuttle_zeroize(&sec, sizeof sec);
     return ret;
 }
 

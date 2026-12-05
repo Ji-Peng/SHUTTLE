@@ -315,8 +315,12 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
     const __m256i slo = _mm256_loadu_si256((const __m256i *)pool->s_lo);
     const __m256i shi = _mm256_loadu_si256((const __m256i *)pool->s_hi);
     uint32_t Zf[RCDT_Z_ENTRIES][3];
-    uint32_t idx[GAUSS_BATCH];
-    __m256i f[GAUSS_BATCH / 8], v0[GAUSS_BATCH / 8], v1[GAUSS_BATCH / 8];
+    struct {
+        __m256i f[GAUSS_BATCH / 8];
+        __m256i v0[GAUSS_BATCH / 8];
+        __m256i v1[GAUSS_BATCH / 8];
+        uint32_t idx[GAUSS_BATCH];
+    } sc;
     uint32_t mask = 0;
     int g, i;
     _Static_assert(SAMPLE_Y_POOL_S_WORDS == 8, "vpermd selects 8 words");
@@ -333,7 +337,7 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
         __m256 hi = _mm256_shuffle_ps(_mm256_castsi256_ps(qa),
                                       _mm256_castsi256_ps(qb), 0xDD);
         __m256i e = _mm256_setzero_si256();
-        f[g] = _mm256_permute4x64_epi64(_mm256_castps_si256(hi), 0xD8);
+        sc.f[g] = _mm256_permute4x64_epi64(_mm256_castps_si256(hi), 0xD8);
         /* ambiguity: f equals a row's high limb (rows are sorted, so
          * equal high limbs are adjacent; the skip reads the public table
          * only) */
@@ -341,35 +345,33 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
             if (i > 0 && SHUTTLE_RCDT_Z[i][2] == SHUTTLE_RCDT_Z[i - 1][2])
                 continue;
             e = _mm256_or_si256(
-                e,
-                _mm256_cmpeq_epi32(
-                    f[g], _mm256_set1_epi32((int)SHUTTLE_RCDT_Z[i][2])));
+                e, _mm256_cmpeq_epi32(
+                       sc.f[g],
+                       _mm256_set1_epi32((int)SHUTTLE_RCDT_Z[i][2])));
         }
         mask |= (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(e))
                 << (8 * g);
     }
-    pool_take_mask(idx, mask, &pool->cnt_s, &pool->exhausted,
+    pool_take_mask(sc.idx, mask, &pool->cnt_s, &pool->exhausted,
                    SAMPLE_Y_POOL_S_WORDS);
     for (g = 0; g < GAUSS_BATCH / 8; g++) {
-        __m256i iv = _mm256_loadu_si256((const __m256i *)(idx + 8 * g));
+        __m256i iv = _mm256_loadu_si256((const __m256i *)(sc.idx + 8 * g));
         __m256i ok = _mm256_cmpgt_epi32(words, iv); /* idx < words */
-        v0[g] = _mm256_and_si256(_mm256_permutevar8x32_epi32(slo, iv), ok);
-        v1[g] = _mm256_and_si256(_mm256_permutevar8x32_epi32(shi, iv), ok);
+        sc.v0[g] =
+            _mm256_and_si256(_mm256_permutevar8x32_epi32(slo, iv), ok);
+        sc.v1[g] =
+            _mm256_and_si256(_mm256_permutevar8x32_epi32(shi, iv), ok);
     }
     for (g = 0; g < GAUSS_BATCH / 8; g += 2)
-        cdt_core96_avx2(x_out + 8 * g, _mm256_xor_si256(v0[g], kflip),
-                        _mm256_xor_si256(v1[g], kflip),
-                        _mm256_xor_si256(f[g], kflip),
-                        _mm256_xor_si256(v0[g + 1], kflip),
-                        _mm256_xor_si256(v1[g + 1], kflip),
-                        _mm256_xor_si256(f[g + 1], kflip),
+        cdt_core96_avx2(x_out + 8 * g, _mm256_xor_si256(sc.v0[g], kflip),
+                        _mm256_xor_si256(sc.v1[g], kflip),
+                        _mm256_xor_si256(sc.f[g], kflip),
+                        _mm256_xor_si256(sc.v0[g + 1], kflip),
+                        _mm256_xor_si256(sc.v1[g + 1], kflip),
+                        _mm256_xor_si256(sc.f[g + 1], kflip),
                         (const uint32_t(*)[3])Zf, RCDT_Z_ENTRIES);
-    /* The fresh high limbs, the selected pool limbs and the pool indices
-     * are secret: do not leave them in this frame. */
-    shuttle_zeroize(idx, sizeof(idx));
-    shuttle_zeroize(f, sizeof(f));
-    shuttle_zeroize(v0, sizeof(v0));
-    shuttle_zeroize(v1, sizeof(v1));
+    /* Wipe all secret intermediates in one call. */
+    shuttle_zeroize(&sc, sizeof(sc));
 }
 
 void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
@@ -377,8 +379,10 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
 {
     const __m256i m23 =
         _mm256_set1_epi64x((1LL << SAMPLE_Y_EXP_FRESH_BITS) - 1);
-    __m256i tw[SAMPLE_Y_POOL_T_WORDS];
-    uint32_t idx[GAUSS_BATCH];
+    struct {
+        __m256i tw[SAMPLE_Y_POOL_T_WORDS];
+        uint32_t idx[GAUSS_BATCH];
+    } sc;
     uint32_t mask = 0;
     int g, k;
     for (g = 0; g < GAUSS_BATCH / 4; g++) {
@@ -391,30 +395,29 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
                     _mm256_castsi256_pd(_mm256_cmpeq_epi64(uh, pt)))
                 << (4 * g);
     }
-    pool_take_mask(idx, mask, &pool->cnt_t, &pool->exhausted,
+    pool_take_mask(sc.idx, mask, &pool->cnt_t, &pool->exhausted,
                    SAMPLE_Y_POOL_T_WORDS);
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
-        tw[k] = _mm256_set1_epi64x((long long)pool->t[k]);
+        sc.tw[k] = _mm256_set1_epi64x((long long)pool->t[k]);
     for (g = 0; g < GAUSS_BATCH / 4; g++) {
         __m256i q = _mm256_loadu_si256((const __m256i *)(batch + 32 * g));
         __m256i uh = _mm256_and_si256(_mm256_srli_epi64(q, 1), m23);
         __m256i iv = _mm256_cvtepu32_epi64(
-            _mm_loadu_si128((const __m128i *)(idx + 4 * g)));
+            _mm_loadu_si128((const __m128i *)(sc.idx + 4 * g)));
         __m256i sel = _mm256_setzero_si256();
         for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
             sel = _mm256_or_si256(
                 sel,
                 _mm256_and_si256(
-                    tw[k], _mm256_cmpeq_epi64(
-                               iv, _mm256_set1_epi64x((long long)k))));
+                    sc.tw[k], _mm256_cmpeq_epi64(
+                                  iv, _mm256_set1_epi64x((long long)k))));
         _mm256_storeu_si256(
             (__m256i *)(u_out + 4 * g),
             _mm256_or_si256(_mm256_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
                             sel));
     }
-    /* broadcast pool words and pool indices are secret */
-    shuttle_zeroize(tw, sizeof(tw));
-    shuttle_zeroize(idx, sizeof(idx));
+    /* Wipe broadcast pool words and pool indices in one call. */
+    shuttle_zeroize(&sc, sizeof(sc));
 }
 #else
 /* #{i : v <_u Z[i]} for one 96-bit word (the scalar oracle). */

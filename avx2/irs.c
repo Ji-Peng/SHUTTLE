@@ -191,12 +191,12 @@ void irs_coins(uint8_t coins[IRS_COIN_BYTES],
     unsigned i;
 
     _Static_assert(SHAKE256_LANES == 4, "IRS_COIN_BYTES assumes 4 lanes");
-    memset(in, 0, sizeof in);
     for (i = 0; i < SHAKE256_LANES; i++) {
         in[i][0] = DS_IRS;
         memcpy(in[i] + 1, seed_y, SECRETSEEDBYTES);
         in[i][1 + SECRETSEEDBYTES] = (uint8_t)i; /* LE16(i) */
         in[i][2 + SECRETSEEDBYTES] = 0;
+        memset(in[i] + 3 + SECRETSEEDBYTES, 0, SHAKE256_LANES_SLACK);
         inp[i] = in[i];
         out[i] = coins + (size_t)i * IRS_LANE_BYTES;
     }

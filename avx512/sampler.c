@@ -311,8 +311,10 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
         _mm256_loadu_si256((const __m256i *)pool->s_lo));
     const __m512i shi = _mm512_castsi256_si512(
         _mm256_loadu_si256((const __m256i *)pool->s_hi));
-    uint32_t idx[GAUSS_BATCH];
-    __m512i f[GAUSS_BATCH / 16];
+    struct {
+        __m512i f[GAUSS_BATCH / 16];
+        uint32_t idx[GAUSS_BATCH];
+    } sc;
     uint32_t mask = 0;
     int g, i;
     _Static_assert(SAMPLE_Y_POOL_S_WORDS == 8, "low half of one vpermd");
@@ -324,7 +326,7 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
         __m512i qb =
             _mm512_loadu_si512((const __m512i *)(batch + 128 * g + 64));
         __mmask16 e = 0;
-        f[g] = _mm512_permutex2var_epi32(qa, odd, qb);
+        sc.f[g] = _mm512_permutex2var_epi32(qa, odd, qb);
         /* ambiguity: f equals a row's high limb (rows are sorted, so
          * equal high limbs are adjacent; the skip reads the public table
          * only) */
@@ -332,25 +334,24 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *batch, gauss_pool *pool)
             if (i > 0 && SHUTTLE_RCDT_Z[i][2] == SHUTTLE_RCDT_Z[i - 1][2])
                 continue;
             e |= _mm512_cmpeq_epi32_mask(
-                f[g], _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][2]));
+                sc.f[g], _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][2]));
         }
         mask |= (uint32_t)e << (16 * g);
     }
-    pool_take_mask(idx, mask, &pool->cnt_s, &pool->exhausted,
+    pool_take_mask(sc.idx, mask, &pool->cnt_s, &pool->exhausted,
                    SAMPLE_Y_POOL_S_WORDS);
     for (g = 0; g < GAUSS_BATCH / 16; g++) {
-        __m512i iv = _mm512_loadu_si512((const __m512i *)(idx + 16 * g));
+        __m512i iv =
+            _mm512_loadu_si512((const __m512i *)(sc.idx + 16 * g));
         __mmask16 ok = _mm512_cmplt_epu32_mask(iv, words);
         __m512i v0 = _mm512_maskz_permutexvar_epi32(ok, iv, slo);
         __m512i v1 = _mm512_maskz_permutexvar_epi32(ok, iv, shi);
-        cdt_core96_avx512(x_out + 16 * g, v0, v1, f[g],
+        cdt_core96_avx512(x_out + 16 * g, v0, v1, sc.f[g],
                           (const uint32_t(*)[3])SHUTTLE_RCDT_Z,
                           RCDT_Z_ENTRIES);
     }
-    /* The fresh high limbs and the pool indices are secret: do not leave
-     * them in this frame. */
-    shuttle_zeroize(idx, sizeof(idx));
-    shuttle_zeroize(f, sizeof(f));
+    /* The fresh high limbs and the pool indices are secret: wipe once. */
+    shuttle_zeroize(&sc, sizeof(sc));
 }
 
 void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
@@ -359,12 +360,13 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
     const __m512i m23 =
         _mm512_set1_epi64((1LL << SAMPLE_Y_EXP_FRESH_BITS) - 1);
     const __m512i words = _mm512_set1_epi64(SAMPLE_Y_POOL_T_WORDS);
-    uint64_t tpad[16] = {0};
     __m512i tlo, thi;
     uint32_t idx[GAUSS_BATCH];
     uint32_t mask = 0;
-    int g, k;
-    _Static_assert(SAMPLE_Y_POOL_T_WORDS <= 16, "two-table vpermt2q");
+    int g;
+    _Static_assert(
+        SAMPLE_Y_POOL_T_WORDS > 8 && SAMPLE_Y_POOL_T_WORDS <= 16,
+        "two-table vpermt2q");
     for (g = 0; g < GAUSS_BATCH / 8; g++) {
         __m512i q = _mm512_loadu_si512((const __m512i *)(batch + 64 * g));
         __m512i uh = _mm512_and_si512(_mm512_srli_epi64(q, 1), m23);
@@ -375,10 +377,9 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
     }
     pool_take_mask(idx, mask, &pool->cnt_t, &pool->exhausted,
                    SAMPLE_Y_POOL_T_WORDS);
-    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++)
-        tpad[k] = pool->t[k];
-    tlo = _mm512_loadu_si512((const __m512i *)tpad);
-    thi = _mm512_loadu_si512((const __m512i *)(tpad + 8));
+    tlo = _mm512_loadu_si512((const __m512i *)pool->t);
+    thi = _mm512_maskz_loadu_epi64(
+        (__mmask8)((1u << (SAMPLE_Y_POOL_T_WORDS - 8)) - 1u), pool->t + 8);
     for (g = 0; g < GAUSS_BATCH / 8; g++) {
         __m512i q = _mm512_loadu_si512((const __m512i *)(batch + 64 * g));
         __m512i uh = _mm512_and_si512(_mm512_srli_epi64(q, 1), m23);
@@ -391,7 +392,6 @@ void gauss_resolve_u(uint64_t *u_out, const uint8_t *batch,
             _mm512_or_si512(_mm512_slli_epi64(uh, SAMPLE_Y_EXP_POOL_BITS),
                             sel));
     }
-    shuttle_zeroize(tpad, sizeof(tpad));
     shuttle_zeroize(idx, sizeof(idx));
 }
 #else
