@@ -614,6 +614,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         poly comY0p_sig;
         poly comY_tilde_sig[EM];
 #endif
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
+        keccak_state ess_base;
+#endif
     } sec;
     poly *const z1 = sec.z;
     poly *const z2 = sec.z + Z1LEN;
@@ -653,7 +657,58 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_SETUP);
 
     /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06), streamed directly
-     * without copying M onto the stack. */
+     * without copying M onto the stack.  For SHUTTLE-512 SHA3 AVX-512VL,
+     * block 0 of ExpandSigningSeeds (0x01 || K || rnd[0..6], 136 B) does
+     * not depend on mu, so we run it in lane 1 of a 2-way XMM permutation
+     * alongside block 0 of HashMsg (lane 0), saving 1 full Keccak
+     * permutation on attempt 0 and 2 on every retry. */
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
+    {
+        keccak_state h_mu;
+        uint8_t *b0 = (uint8_t *)h_mu.s;
+        uint8_t *b1 = (uint8_t *)sec.ess_base.s;
+
+        _Static_assert(CHALLENGESEEDBYTES == 128 && RNDBYTES == 64 &&
+                           SECRETSEEDBYTES == 128 && SHAKE256_RATE == 136,
+                       "SHUTTLE-512 2-way HashMsg+ExpandSigningSeeds");
+        memset(&h_mu, 0, sizeof h_mu);
+        memset(&sec.ess_base, 0, sizeof sec.ess_base);
+
+        b0[0] = DS_HASH_MSG;
+        memcpy(b0 + 1, tr, CHALLENGESEEDBYTES);
+        if (mlen >= 7) {
+            memcpy(b0 + 129, m, 7);
+        } else {
+            if (mlen > 0)
+                memcpy(b0 + 129, m, mlen);
+            b0[129 + mlen] ^= 0x1Fu;
+            b0[SHAKE256_RATE - 1] ^= 0x80u;
+        }
+
+        b1[0] = DS_EXPAND_SIGNING;
+        memcpy(b1 + 1, sec.masterK, CHALLENGESEEDBYTES);
+        memcpy(b1 + 129, rnd, 7);
+
+        KeccakF1600_StatePermute2x(h_mu.s, sec.ess_base.s);
+
+        if (mlen >= 7) {
+            h_mu.pos = 0;
+            if (mlen > 7)
+                shake256_absorb(&h_mu, m + 7, mlen - 7);
+            shake256_finalize(&h_mu);
+            shake256_squeeze(mu, CHALLENGESEEDBYTES, &h_mu);
+        } else {
+            memcpy(mu, h_mu.s, CHALLENGESEEDBYTES);
+        }
+
+        /* Absorb remaining attempt-invariant prefix of ExpandSigningSeeds:
+         * rnd[7..63] (57 B) || mu[0..127] (128 B) = 136 + 49 B. */
+        sec.ess_base.pos = 0;
+        shake256_absorb(&sec.ess_base, rnd + 7, RNDBYTES - 7);
+        shake256_absorb(&sec.ess_base, mu, CHALLENGESEEDBYTES);
+    }
+#else
     {
         uint8_t ds = DS_HASH_MSG;
         const uint8_t *parts[3];
@@ -668,6 +723,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         xof256_init_parts(&hctx, parts, lens, 3);
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
+#endif
 
     /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant). */
     {
@@ -684,7 +740,23 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_GAUSS);
         {
             PROF_START(t_sy);
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
+            {
+                keccak_state ess = sec.ess_base;
+                uint8_t kbuf[4];
+                kbuf[0] = (uint8_t)(kappa & 0xFFu);
+                kbuf[1] = (uint8_t)((kappa >> 8) & 0xFFu);
+                kbuf[2] = (uint8_t)((kappa >> 16) & 0xFFu);
+                kbuf[3] = (uint8_t)((kappa >> 24) & 0xFFu);
+                shake256_absorb(&ess, kbuf, sizeof kbuf);
+                shake256_finalize(&ess);
+                shake256_squeeze(sec.seedY, SECRETSEEDBYTES, &ess);
+                shuttle_zeroize(&ess, sizeof ess);
+            }
+#else
             expand_signing_seeds(sec.seedY, sec.masterK, rnd, mu, kappa);
+#endif
 
             /* Step b: kappa++ AFTER use.  Both restart causes below
              * re-enter with kappa already advanced; there is NO reset. */

@@ -279,22 +279,7 @@ static void KeccakF1600_StatePermute(uint64_t state[25])
     _mm_storel_epi64((__m128i *)&state[22], _si);
     _mm_storel_epi64((__m128i *)&state[23], _so);
     _mm_storel_epi64((__m128i *)&state[24], _su);
-#    undef K1_XOR
-#    undef K1_XOR3
-#    undef K1_XOR5
-#    undef K1_ROL
-#    undef K1_CHI
-#    undef K1_THETAD
-#    undef K1_CHI0
-#    undef K1_CHI1
-#    undef K1_CHI2
-#    undef K1_CHI3
-#    undef K1_CHI4
 #    undef K1_R0
-#    undef K1_R1
-#    undef K1_R2
-#    undef K1_R3
-#    undef K1_R4
 #else
     int round;
 
@@ -558,6 +543,124 @@ static void KeccakF1600_StatePermute(uint64_t state[25])
     state[24] = Asu;
 #endif
 }
+
+#if defined(__AVX512VL__)
+/* Two-way Keccak-f[1600] in XMM registers: runs s0 in the low 64-bit lane
+ * and s1 in the high 64-bit lane of each __m128i at the same latency and
+ * throughput as a single 1-way XMM permutation. */
+#    define KeccakF1600_StatePermute2x \
+        FIPS202_NAMESPACE(KeccakF1600_StatePermute2x)
+void KeccakF1600_StatePermute2x(uint64_t s0[25], uint64_t s1[25])
+{
+#    define K2_R0(_L1, _L2, _L3, _L4, _L5, _rc)                   \
+        do {                                                      \
+            K1_THETAD();                                          \
+            _L1 = K1_XOR(_L1, _Da);                               \
+            _L2 = K1_ROL(K1_XOR(_L2, _De), 44);                   \
+            _L3 = K1_ROL(K1_XOR(_L3, _Di), 43);                   \
+            _L4 = K1_ROL(K1_XOR(_L4, _Do), 21);                   \
+            _L5 = K1_ROL(K1_XOR(_L5, _Du), 14);                   \
+            K1_CHI0(_L1, _L2, _L3, _L4, _L5);                     \
+            _L1 = K1_XOR(_L1, _mm_set1_epi64x((long long)(_rc))); \
+        } while (0)
+    __m128i _Da, _De, _Di, _Do, _Du;
+    __m128i _t0, _t1;
+#    define K2_LD2(idx, r0, r1)                                 \
+        do {                                                    \
+            _t0 = _mm_loadu_si128((const __m128i *)&s0[(idx)]); \
+            _t1 = _mm_loadu_si128((const __m128i *)&s1[(idx)]); \
+            (r0) = _mm_unpacklo_epi64(_t0, _t1);                \
+            (r1) = _mm_unpackhi_epi64(_t0, _t1);                \
+        } while (0)
+    __m128i _ba, _be, _bi, _bo, _bu;
+    __m128i _ga, _ge, _gi, _go, _gu;
+    __m128i _ka, _ke, _ki, _ko, _ku;
+    __m128i _ma, _me, _mi, _mo, _mu;
+    __m128i _sa, _se, _si, _so, _su;
+    int round;
+
+    K2_LD2(0, _ba, _be);
+    K2_LD2(2, _bi, _bo);
+    K2_LD2(4, _bu, _ga);
+    K2_LD2(6, _ge, _gi);
+    K2_LD2(8, _go, _gu);
+    K2_LD2(10, _ka, _ke);
+    K2_LD2(12, _ki, _ko);
+    K2_LD2(14, _ku, _ma);
+    K2_LD2(16, _me, _mi);
+    K2_LD2(18, _mo, _mu);
+    K2_LD2(20, _sa, _se);
+    K2_LD2(22, _si, _so);
+    _su = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)&s0[24]),
+                             _mm_loadl_epi64((const __m128i *)&s1[24]));
+#    undef K2_LD2
+
+    for (round = 0; round < NROUNDS; round += 4) {
+        K2_R0(_ba, _ge, _ki, _mo, _su, KeccakF_RoundConstants[round]);
+        K1_R1(_ka, _me, _si, _bo, _gu);
+        K1_R2(_sa, _be, _gi, _ko, _mu);
+        K1_R3(_ga, _ke, _mi, _so, _bu);
+        K1_R4(_ma, _se, _bi, _go, _ku);
+
+        K2_R0(_ba, _me, _gi, _so, _ku, KeccakF_RoundConstants[round + 1]);
+        K1_R1(_sa, _ke, _bi, _mo, _gu);
+        K1_R2(_ma, _ge, _si, _ko, _bu);
+        K1_R3(_ka, _be, _mi, _go, _su);
+        K1_R4(_ga, _se, _ki, _bo, _mu);
+
+        K2_R0(_ba, _ke, _si, _go, _mu, KeccakF_RoundConstants[round + 2]);
+        K1_R1(_ma, _be, _ki, _so, _gu);
+        K1_R2(_ga, _me, _bi, _ko, _su);
+        K1_R3(_sa, _ge, _mi, _bo, _ku);
+        K1_R4(_ka, _se, _gi, _mo, _bu);
+
+        K2_R0(_ba, _be, _bi, _bo, _bu, KeccakF_RoundConstants[round + 3]);
+        K1_R1(_ga, _ge, _gi, _go, _gu);
+        K1_R2(_ka, _ke, _ki, _ko, _ku);
+        K1_R3(_ma, _me, _mi, _mo, _mu);
+        K1_R4(_sa, _se, _si, _so, _su);
+    }
+
+#    define K2_ST2(idx, r0, r1)                               \
+        do {                                                  \
+            _mm_storeu_si128((__m128i *)&s0[(idx)],           \
+                             _mm_unpacklo_epi64((r0), (r1))); \
+            _mm_storeu_si128((__m128i *)&s1[(idx)],           \
+                             _mm_unpackhi_epi64((r0), (r1))); \
+        } while (0)
+    K2_ST2(0, _ba, _be);
+    K2_ST2(2, _bi, _bo);
+    K2_ST2(4, _bu, _ga);
+    K2_ST2(6, _ge, _gi);
+    K2_ST2(8, _go, _gu);
+    K2_ST2(10, _ka, _ke);
+    K2_ST2(12, _ki, _ko);
+    K2_ST2(14, _ku, _ma);
+    K2_ST2(16, _me, _mi);
+    K2_ST2(18, _mo, _mu);
+    K2_ST2(20, _sa, _se);
+    K2_ST2(22, _si, _so);
+    _mm_storel_epi64((__m128i *)&s0[24], _su);
+    _mm_storel_epi64((__m128i *)&s1[24], _mm_unpackhi_epi64(_su, _su));
+#    undef K2_ST2
+#    undef K2_R0
+#    undef K1_XOR
+#    undef K1_XOR3
+#    undef K1_XOR5
+#    undef K1_ROL
+#    undef K1_CHI
+#    undef K1_THETAD
+#    undef K1_CHI0
+#    undef K1_CHI1
+#    undef K1_CHI2
+#    undef K1_CHI3
+#    undef K1_CHI4
+#    undef K1_R1
+#    undef K1_R2
+#    undef K1_R3
+#    undef K1_R4
+}
+#endif
 
 /*************************************************
  * Name:        keccak_init
