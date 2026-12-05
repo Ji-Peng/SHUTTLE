@@ -38,6 +38,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "approx_log.h"
 #include "ct.h"
 #include "params.h"
 #include "poly.h"
@@ -576,6 +577,280 @@ static inline int64_t u_q44_to_ceil(__int128 u)
 }
 
 /* ===================================================================== *
+ *  Batched SIMD SamplerU + ApproxLog -> u_ceil pre-pass                 *
+ * ===================================================================== *
+ *
+ * All cnt (== TAU) 18-byte coin blocks are already present in coins[] and
+ * independent of each other and of the sequential inner products t.  We
+ * batch their decode (CLZ80 + mantissa57 + degree-13 ApproxLog + Q44
+ * multiply + ceil/2^44) ahead of the transition loop.
+ *
+ * Constant-time:
+ *   - 4-segment table fetch uses register permutes (vpermq on AVX-512,
+ *     vpermd on AVX2) over compile-time public table constants -- zero
+ *     gathers, zero secret-indexed loads, zero branches.
+ *   - Signed x unsigned 64x64 rounded-high-half multiply uses four
+ *     vpmuludq products + exact shift/add + masked sign correction,
+ *     bit-identical to scalar shuttle_log_mulhi.
+ */
+#if defined(SHUTTLE_IRS_SIMD)
+/* Transposed copy of kShuttleLogPoly[4][14] so each degree k loads all 4
+ * segment coefficients in one aligned 32-byte vector load (public table,
+ * no gather). */
+static const int64_t irs_log_col[SHUTTLE_LOG_POLY_DEGREE + 1]
+                                [SHUTTLE_LOG_POLY_SEGMENTS]
+    __attribute__((aligned(32))) = {
+        {kShuttleLogPoly[0][0], kShuttleLogPoly[1][0],
+         kShuttleLogPoly[2][0], kShuttleLogPoly[3][0]},
+        {kShuttleLogPoly[0][1], kShuttleLogPoly[1][1],
+         kShuttleLogPoly[2][1], kShuttleLogPoly[3][1]},
+        {kShuttleLogPoly[0][2], kShuttleLogPoly[1][2],
+         kShuttleLogPoly[2][2], kShuttleLogPoly[3][2]},
+        {kShuttleLogPoly[0][3], kShuttleLogPoly[1][3],
+         kShuttleLogPoly[2][3], kShuttleLogPoly[3][3]},
+        {kShuttleLogPoly[0][4], kShuttleLogPoly[1][4],
+         kShuttleLogPoly[2][4], kShuttleLogPoly[3][4]},
+        {kShuttleLogPoly[0][5], kShuttleLogPoly[1][5],
+         kShuttleLogPoly[2][5], kShuttleLogPoly[3][5]},
+        {kShuttleLogPoly[0][6], kShuttleLogPoly[1][6],
+         kShuttleLogPoly[2][6], kShuttleLogPoly[3][6]},
+        {kShuttleLogPoly[0][7], kShuttleLogPoly[1][7],
+         kShuttleLogPoly[2][7], kShuttleLogPoly[3][7]},
+        {kShuttleLogPoly[0][8], kShuttleLogPoly[1][8],
+         kShuttleLogPoly[2][8], kShuttleLogPoly[3][8]},
+        {kShuttleLogPoly[0][9], kShuttleLogPoly[1][9],
+         kShuttleLogPoly[2][9], kShuttleLogPoly[3][9]},
+        {kShuttleLogPoly[0][10], kShuttleLogPoly[1][10],
+         kShuttleLogPoly[2][10], kShuttleLogPoly[3][10]},
+        {kShuttleLogPoly[0][11], kShuttleLogPoly[1][11],
+         kShuttleLogPoly[2][11], kShuttleLogPoly[3][11]},
+        {kShuttleLogPoly[0][12], kShuttleLogPoly[1][12],
+         kShuttleLogPoly[2][12], kShuttleLogPoly[3][12]},
+        {kShuttleLogPoly[0][13], kShuttleLogPoly[1][13],
+         kShuttleLogPoly[2][13], kShuttleLogPoly[3][13]},
+};
+
+static inline uint64_t irs_be64(const uint8_t buf[8])
+{
+    uint64_t v;
+    memcpy(&v, buf, 8);
+    return __builtin_bswap64(v);
+}
+
+static inline void irs_unpack_coin(const uint8_t p[IRS_BLOCK_BYTES],
+                                   uint32_t *a_out, uint32_t *sel_out,
+                                   uint64_t *xq_out)
+{
+    uint64_t hi = irs_be64(p);
+    uint32_t lo = ((uint32_t)p[8] << 8) | (uint32_t)p[9];
+    uint32_t hnz = (uint32_t)(((hi | (~hi + 1)) >> 63) & 1u);
+    uint32_t lnz = ((lo | (0u - lo)) >> 31) & 1u;
+    uint32_t hmask = ct_barrier_u32(0u - hnz);
+    uint32_t lmask = ct_barrier_u32(0u - lnz);
+    unsigned int clz_hi = (unsigned int)__builtin_clzll(hi | 1u);
+    unsigned int clz_lo16 = (unsigned int)__builtin_clz((lo << 16) | 1u);
+    unsigned int clz = (clz_hi & hmask) |
+                       ((64u + clz_lo16) & (~hmask & lmask)) |
+                       (80u & (~hmask & ~lmask));
+    uint64_t mb = irs_be64(p + 10);
+
+    *a_out = (uint32_t)(clz + 1u);
+    *sel_out = (uint32_t)(mb >> 62);
+    *xq_out = (mb << 2) & ~UINT64_C(0x1FF);
+}
+
+#    if defined(__AVX512F__)
+/* Exact bit-for-bit 8-way vector mirror of shuttle_log_mulhi(a, x):
+ * floor((a * x + 2^63) / 2^64) for signed int64 a and unsigned uint64 x.
+ */
+static inline __m512i irs_log_mulhi_x8(__m512i a, __m512i x, __m512i x_hi,
+                                       __m512i mask32, __m512i vround,
+                                       __m512i vzero)
+{
+    __m512i a_hi = _mm512_srli_epi64(a, 32);
+    __m512i p0 = _mm512_mul_epu32(a, x);
+    __m512i p1 = _mm512_mul_epu32(a, x_hi);
+    __m512i p2 = _mm512_mul_epu32(a_hi, x);
+    __m512i p3 = _mm512_mul_epu32(a_hi, x_hi);
+    __mmask8 neg = _mm512_cmplt_epi64_mask(a, vzero);
+
+    __m512i mid = _mm512_add_epi64(
+        _mm512_add_epi64(_mm512_srli_epi64(p0, 32),
+                         _mm512_and_si512(p1, mask32)),
+        _mm512_add_epi64(_mm512_and_si512(p2, mask32), vround));
+    __m512i hi =
+        _mm512_add_epi64(_mm512_add_epi64(p3, _mm512_srli_epi64(p1, 32)),
+                         _mm512_add_epi64(_mm512_srli_epi64(p2, 32),
+                                          _mm512_srli_epi64(mid, 32)));
+    return _mm512_mask_sub_epi64(hi, neg, hi, x);
+}
+
+static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
+                                    unsigned int cnt)
+{
+    const __m512i mask32 = _mm512_set1_epi64((long long)0xFFFFFFFFULL);
+    const __m512i vround = _mm512_set1_epi64((long long)0x80000000ULL);
+    const __m512i vzero = _mm512_setzero_si512();
+    struct {
+        uint64_t sel[16];
+        uint64_t xq[16];
+        int64_t frac[16];
+        uint32_t a[16];
+    } __attribute__((aligned(64))) tmp;
+    unsigned int base;
+
+    for (base = 0; base < cnt; base += 16) {
+        unsigned int take = (cnt - base >= 16u) ? 16u : (cnt - base);
+        unsigned int i;
+        __m512i idx0, idx1, x0, x1, x0_hi, x1_hi, acc0, acc1, col;
+        int k;
+
+        for (i = 0; i < take; ++i) {
+            uint32_t s32;
+            irs_unpack_coin(coins + (size_t)(base + i) * IRS_BLOCK_BYTES,
+                            &tmp.a[i], &s32, &tmp.xq[i]);
+            tmp.sel[i] = s32;
+        }
+        for (; i < 16u; ++i) {
+            tmp.a[i] = 1u;
+            tmp.sel[i] = 0u;
+            tmp.xq[i] = 0u;
+        }
+
+        idx0 = _mm512_load_si512((const void *)&tmp.sel[0]);
+        idx1 = _mm512_load_si512((const void *)&tmp.sel[8]);
+        x0 = _mm512_load_si512((const void *)&tmp.xq[0]);
+        x1 = _mm512_load_si512((const void *)&tmp.xq[8]);
+        x0_hi = _mm512_srli_epi64(x0, 32);
+        x1_hi = _mm512_srli_epi64(x1, 32);
+
+        col = _mm512_castsi256_si512(_mm256_load_si256(
+            (const __m256i *)irs_log_col[SHUTTLE_LOG_POLY_DEGREE]));
+        acc0 = _mm512_permutexvar_epi64(idx0, col);
+        acc1 = _mm512_permutexvar_epi64(idx1, col);
+
+        for (k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; --k) {
+            col = _mm512_castsi256_si512(
+                _mm256_load_si256((const __m256i *)irs_log_col[k]));
+            acc0 = _mm512_add_epi64(
+                _mm512_permutexvar_epi64(idx0, col),
+                irs_log_mulhi_x8(acc0, x0, x0_hi, mask32, vround, vzero));
+            acc1 = _mm512_add_epi64(
+                _mm512_permutexvar_epi64(idx1, col),
+                irs_log_mulhi_x8(acc1, x1, x1_hi, mask32, vround, vzero));
+        }
+
+        _mm512_store_si512((void *)&tmp.frac[0], acc0);
+        _mm512_store_si512((void *)&tmp.frac[8], acc1);
+
+        for (i = 0; i < take; ++i) {
+            sampler_u_res ell;
+            ell.frac_q62 = tmp.frac[i];
+            ell.a = tmp.a[i];
+            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(ell));
+        }
+    }
+
+    shuttle_zeroize(&tmp, sizeof(tmp));
+}
+#    else
+/* Exact bit-for-bit 4-way vector mirror of shuttle_log_mulhi(a, x) for
+ * AVX2. */
+static inline __m256i irs_log_mulhi_x4(__m256i a, __m256i x, __m256i x_hi,
+                                       __m256i mask32, __m256i vround,
+                                       __m256i vzero)
+{
+    __m256i a_hi = _mm256_srli_epi64(a, 32);
+    __m256i p0 = _mm256_mul_epu32(a, x);
+    __m256i p1 = _mm256_mul_epu32(a, x_hi);
+    __m256i p2 = _mm256_mul_epu32(a_hi, x);
+    __m256i p3 = _mm256_mul_epu32(a_hi, x_hi);
+    __m256i neg = _mm256_cmpgt_epi64(vzero, a);
+
+    __m256i mid = _mm256_add_epi64(
+        _mm256_add_epi64(_mm256_srli_epi64(p0, 32),
+                         _mm256_and_si256(p1, mask32)),
+        _mm256_add_epi64(_mm256_and_si256(p2, mask32), vround));
+    __m256i hi =
+        _mm256_add_epi64(_mm256_add_epi64(p3, _mm256_srli_epi64(p1, 32)),
+                         _mm256_add_epi64(_mm256_srli_epi64(p2, 32),
+                                          _mm256_srli_epi64(mid, 32)));
+    return _mm256_sub_epi64(hi, _mm256_and_si256(neg, x));
+}
+
+static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
+                                    unsigned int cnt)
+{
+    const __m256i mask32 = _mm256_set1_epi64x((long long)0xFFFFFFFFULL);
+    const __m256i vround = _mm256_set1_epi64x((long long)0x80000000ULL);
+    const __m256i vzero = _mm256_setzero_si256();
+    struct {
+        uint32_t idx[16];
+        uint64_t xq[8];
+        int64_t frac[8];
+        uint32_t a[8];
+    } __attribute__((aligned(32))) tmp;
+    unsigned int base;
+
+    for (base = 0; base < cnt; base += 8) {
+        unsigned int take = (cnt - base >= 8u) ? 8u : (cnt - base);
+        unsigned int i;
+        __m256i idx0, idx1, x0, x1, x0_hi, x1_hi, acc0, acc1, col;
+        int k;
+
+        for (i = 0; i < take; ++i) {
+            uint32_t s32;
+            irs_unpack_coin(coins + (size_t)(base + i) * IRS_BLOCK_BYTES,
+                            &tmp.a[i], &s32, &tmp.xq[i]);
+            tmp.idx[2u * i] = 2u * s32;
+            tmp.idx[2u * i + 1u] = 2u * s32 + 1u;
+        }
+        for (; i < 8u; ++i) {
+            tmp.a[i] = 1u;
+            tmp.idx[2u * i] = 0u;
+            tmp.idx[2u * i + 1u] = 1u;
+            tmp.xq[i] = 0u;
+        }
+
+        idx0 = _mm256_load_si256((const __m256i *)&tmp.idx[0]);
+        idx1 = _mm256_load_si256((const __m256i *)&tmp.idx[8]);
+        x0 = _mm256_load_si256((const __m256i *)&tmp.xq[0]);
+        x1 = _mm256_load_si256((const __m256i *)&tmp.xq[4]);
+        x0_hi = _mm256_srli_epi64(x0, 32);
+        x1_hi = _mm256_srli_epi64(x1, 32);
+
+        col = _mm256_load_si256(
+            (const __m256i *)irs_log_col[SHUTTLE_LOG_POLY_DEGREE]);
+        acc0 = _mm256_permutevar8x32_epi32(col, idx0);
+        acc1 = _mm256_permutevar8x32_epi32(col, idx1);
+
+        for (k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; --k) {
+            col = _mm256_load_si256((const __m256i *)irs_log_col[k]);
+            acc0 = _mm256_add_epi64(
+                _mm256_permutevar8x32_epi32(col, idx0),
+                irs_log_mulhi_x4(acc0, x0, x0_hi, mask32, vround, vzero));
+            acc1 = _mm256_add_epi64(
+                _mm256_permutevar8x32_epi32(col, idx1),
+                irs_log_mulhi_x4(acc1, x1, x1_hi, mask32, vround, vzero));
+        }
+
+        _mm256_store_si256((__m256i *)&tmp.frac[0], acc0);
+        _mm256_store_si256((__m256i *)&tmp.frac[4], acc1);
+
+        for (i = 0; i < take; ++i) {
+            sampler_u_res ell;
+            ell.frac_q62 = tmp.frac[i];
+            ell.a = tmp.a[i];
+            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(ell));
+        }
+    }
+
+    shuttle_zeroize(&tmp, sizeof(tmp));
+}
+#    endif
+#endif /* SHUTTLE_IRS_SIMD */
+
+/* ===================================================================== *
  *  One R transition (Algorithm alg:Ryv)                                 *
  * ===================================================================== */
 
@@ -735,12 +1010,6 @@ static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
 }
 #    endif
 
-static inline int32_t R_decide(int64_t t, const irs_bdry_ctx *ctx,
-                               sampler_u_res ell)
-{
-    int64_t u_ceil = u_q44_to_ceil(sampler_u_to_u_q44(ell));
-    return R_decide_u_ceil(t, ctx, u_ceil);
-}
 #else
 /*
  * R_decide: given t = <z, v> for the unnormalized shift v = sk_tilde.X^j,
@@ -796,13 +1065,17 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
     irs_state st;
     /* Support of the public challenge c in ascending order. */
     unsigned short jl[N];
+#if defined(SHUTTLE_IRS_SIMD)
+    int64_t u_ceil[TAU];
+    irs_bdry_ctx bdry;
+#else
     /* Byte cursor into coins; advances by 18 per transition. */
     size_t cur = 0;
+#endif
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
     V = sk_tilde_norm2(sk_tilde);
 #if defined(SHUTTLE_IRS_SIMD)
-    irs_bdry_ctx bdry;
     irs_bdry_init(&bdry, V);
 #endif
 
@@ -820,22 +1093,26 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
     for (j = 0; j < N; ++j)
         if (c->coeffs[j] == 1)
             jl[cnt++] = (unsigned short)j;
+#if defined(SHUTTLE_IRS_SIMD)
+    irs_decode_u_ceil_batch(u_ceil, coins, cnt);
+#endif
     irs_state_load(&st, y, sk_tilde);
     t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
     for (s = 0; s < cnt; ++s) {
+#if defined(SHUTTLE_IRS_SIMD)
+        int32_t e = R_decide_u_ceil(t, &bdry, u_ceil[s]);
+#else
         sampler_u_res ell =
             sampler_u_decode(coins + cur, coins + cur + 10);
-#if defined(SHUTTLE_IRS_SIMD)
-        int32_t e = R_decide(t, &bdry, ell);
-#else
         int32_t e = R_decide(t, V, ell);
-#endif
         cur += IRS_BLOCK_BYTES;
+#endif
         t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
     }
     irs_state_store(z, &st);
     shuttle_zeroize(&st, sizeof(st));
 #if defined(SHUTTLE_IRS_SIMD)
+    shuttle_zeroize(u_ceil, (size_t)cnt * sizeof(u_ceil[0]));
     shuttle_zeroize(&bdry, sizeof(bdry));
 #endif
 }
