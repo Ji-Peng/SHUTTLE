@@ -484,36 +484,86 @@ expand_a_sha3_refill(expand_a_sha3_lane *ls)
     ls->avail = SHAKE128_RATE;
 }
 
+#    if defined(USE_AVX512_SAMPLER) && defined(__BMI2__)
+/* Bounded 32-candidate rejection step: reads the n <= 32 candidates at
+ * src, accepts those below q, and stores at most `rem` of them (the first
+ * ones in input order) at dst.  Returns the number of candidates consumed:
+ * all n when fewer than rem were accepted, otherwise the index just past
+ * the rem-th accepted candidate, exactly where a candidate-by-candidate
+ * loop that stops at its rem-th acceptance would leave the stream.  *got
+ * receives the number stored.  The lanes beyond n are masked out of both
+ * the load and the accept mask.  ExpandA data is public. */
+static inline size_t uniform_reject_bounded32(uint16_t *dst, size_t rem,
+                                              const uint8_t *src,
+                                              unsigned n, size_t *got)
+{
+    const __m512i maskv =
+        _mm512_set1_epi16((short)(uint16_t)((1u << DQ_BITS) - 1u));
+    const __m512i qv = _mm512_set1_epi16((short)(uint16_t)Q);
+    const __mmask32 inm =
+        (n >= 32) ? (__mmask32)0xFFFFFFFFu : (__mmask32)((1u << n) - 1u);
+    __m512i f =
+        _mm512_and_si512(_mm512_maskz_loadu_epi16(inm, src), maskv);
+    uint32_t acc = (uint32_t)_mm512_mask_cmplt_epu16_mask(inm, f, qv);
+    unsigned pc = (unsigned)_mm_popcnt_u32(acc);
+    if (pc < rem) {
+        _mm512_mask_compressstoreu_epi16(dst, (__mmask32)acc, f);
+        *got = pc;
+        return n;
+    }
+    /* keep only the lowest rem accepted lanes (rem <= pc <= 32) */
+    acc = _pdep_u32((rem >= 32) ? 0xFFFFFFFFu : ((1u << rem) - 1u), acc);
+    _mm512_mask_compressstoreu_epi16(dst, (__mmask32)acc, f);
+    *got = rem;
+    return (size_t)(32 - __builtin_clz(acc));
+}
+#    endif
+
 static void uniform_reject_chunk_sha3(expand_a_sha3_lane *ls,
                                       uint16_t *dst, size_t count)
 {
-    const uint32_t mask = (1u << DQ_BITS) - 1u;
     size_t cnt = 0;
-
+#    if defined(USE_AVX512_SAMPLER) && defined(__BMI2__)
+    /* Every candidate, including the tail of the request and of each
+     * buffer, goes through the bounded SIMD step; candidates never
+     * straddle a buffer (both buffer sizes are even and BQ == 2). */
+    _Static_assert(BQ == 2 && (SHAKE128_RATE % 2) == 0,
+                   "ExpandA SHA3 candidates are whole 2-byte words");
     while (cnt < count) {
         size_t incap = (ls->avail - ls->pos) >> 1;
-#    if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__)
+        size_t got;
+        if (incap == 0) {
+            expand_a_sha3_refill(ls);
+            continue;
+        }
         if (incap >= 32 && cnt + 32 <= count) {
+            /* Bulk: whole 32-candidate words while 32 output slots
+             * remain, so the consumed count is a constant 32 and the
+             * loop carries no data-dependent address chain. */
             size_t consumed = uniform_reject_block_avx512(
                 dst, &cnt, count, ls->src + ls->pos, incap);
             ls->pos += consumed << 1;
-            if (consumed != 0)
-                continue;
+            continue;
         }
-#    else
-        (void)incap;
-#    endif
-        {
-            uint16_t a;
-            do {
-                if (ls->pos + (size_t)BQ > ls->avail)
-                    expand_a_sha3_refill(ls);
-                a = (uint16_t)get_le_masked(ls->src + ls->pos, BQ, mask);
-                ls->pos += BQ;
-            } while (a >= (uint16_t)Q);
-            dst[cnt++] = a;
-        }
+        ls->pos += uniform_reject_bounded32(
+                       dst + cnt, count - cnt, ls->src + ls->pos,
+                       (unsigned)(incap < 32 ? incap : 32), &got)
+                   << 1;
+        cnt += got;
     }
+#    else
+    const uint32_t mask = (1u << DQ_BITS) - 1u;
+    while (cnt < count) {
+        uint16_t a;
+        do {
+            if (ls->pos + (size_t)BQ > ls->avail)
+                expand_a_sha3_refill(ls);
+            a = (uint16_t)get_le_masked(ls->src + ls->pos, BQ, mask);
+            ls->pos += BQ;
+        } while (a >= (uint16_t)Q);
+        dst[cnt++] = a;
+    }
+#    endif
 }
 #endif /* USE_AVX512_XOF_NWAY && __AVX512F__ && SHA3_MODE */
 
