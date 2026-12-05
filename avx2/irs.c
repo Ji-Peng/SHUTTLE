@@ -1232,62 +1232,89 @@ static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
     return (int32_t)((((int64_t)hit + hit - 1) ^ flagmask) - flagmask);
 }
 #    else
+/* AVX2 tests the interval pairs directly against precomputed -m^2 V
+ * vectors: with four-lane compares the parity form above is not faster
+ * here. */
 typedef struct {
-    /* lane l of vector q: -(4q + l)^2 V, or 2^62 for 4q + l >= 30 */
-    __m256i nsq[8];
+    __m256i vsq_hi[4];
+    __m256i vsq_lo[4];
 } irs_bdry_ctx;
 
 static inline void irs_bdry_init(irs_bdry_ctx *ctx, int64_t V)
 {
-    int64_t tmp[32] __attribute__((aligned(32)));
-    unsigned m;
-    for (m = 0; m < 32u; ++m)
-        tmp[m] = (m < IRS_BDRY_M) ? -(int64_t)(m * m) * V : IRS_BDRY_OFF;
-    for (m = 0; m < 8u; ++m)
-        ctx->nsq[m] = _mm256_load_si256((const __m256i *)&tmp[4 * m]);
-    shuttle_zeroize(tmp, sizeof(tmp));
+    const int64_t nv = -V;
+    ctx->vsq_hi[0] = _mm256_set_epi64x(36 * nv, 16 * nv, 4 * nv, 0);
+    ctx->vsq_hi[1] =
+        _mm256_set_epi64x(196 * nv, 144 * nv, 100 * nv, 64 * nv);
+    ctx->vsq_hi[2] =
+        _mm256_set_epi64x(484 * nv, 400 * nv, 324 * nv, 256 * nv);
+    ctx->vsq_hi[3] = _mm256_set_epi64x(0, 784 * nv, 676 * nv, 576 * nv);
+
+    ctx->vsq_lo[0] = _mm256_set_epi64x(49 * nv, 25 * nv, 9 * nv, nv);
+    ctx->vsq_lo[1] =
+        _mm256_set_epi64x(225 * nv, 169 * nv, 121 * nv, 81 * nv);
+    ctx->vsq_lo[2] =
+        _mm256_set_epi64x(529 * nv, 441 * nv, 361 * nv, 289 * nv);
+    ctx->vsq_lo[3] = _mm256_set_epi64x(0, 841 * nv, 729 * nv, 625 * nv);
 }
 
 static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
                                       int64_t u_ceil)
 {
-    /* AVX2 compares only greater-than: count the lanes with
-     * m * 2|t| > X_m.  Their number is 2*IRS_BDRY - c (the biased lanes
-     * never count), which has the parity of c. */
-    int64_t flagmask;
-    __m256i vs, v4s, v8s, v16s, b[8], vu, gt;
-    unsigned q;
-    uint32_t hit;
+    int64_t flagmask, t2, t4, t8, t12, t16;
+    __m256i q0, q1, q2, q3, vt2, vt16, vu;
+    __m256i hi0, lo0, hi1, lo1, hi2, lo2, hi3, lo3;
+    __m256i in0, in1, in2, in3, any_v;
+    const __m256i mask_lo3 = _mm256_set_epi64x(0, -1, -1, -1);
+    uint32_t any, hit;
+    int64_t flag64;
 
     flagmask = (t - 1) >> 63;
     t = (t ^ flagmask) - flagmask;
 
-    vs = _mm256_set1_epi64x(t + t);
-    v4s = _mm256_slli_epi64(vs, 2);
-    v8s = _mm256_slli_epi64(vs, 3);
-    v16s = _mm256_slli_epi64(vs, 4);
-    b[0] = _mm256_add_epi64(
-        _mm256_and_si256(vs, _mm256_set_epi64x(-1, 0, -1, 0)),
-        _mm256_and_si256(_mm256_slli_epi64(vs, 1),
-                         _mm256_set_epi64x(-1, -1, 0, 0)));
-    b[1] = _mm256_add_epi64(b[0], v4s);
-    b[2] = _mm256_add_epi64(b[0], v8s);
-    b[3] = _mm256_add_epi64(b[1], v8s);
-    for (q = 0; q < 4u; ++q)
-        b[q + 4] = _mm256_add_epi64(b[q], v16s);
+    t2 = -(t + t);
+    t4 = t2 + t2;
+    t8 = t4 + t4;
+    t12 = t8 + t4;
+    t16 = t8 + t8;
 
-    vu = _mm256_set1_epi64x(-u_ceil);
-    gt = _mm256_setzero_si256();
-    for (q = 0; q < 8u; ++q)
-        gt = _mm256_xor_si256(
-            gt,
-            _mm256_cmpgt_epi64(b[q], _mm256_add_epi64(vu, ctx->nsq[q])));
-    /* ct: no branch; the lane-wise xor keeps the parity of the count */
-    hit = ct_barrier_u32(
-        (uint32_t)_mm_popcnt_u32(
-            (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(gt))) &
-        1u);
-    return (int32_t)((((int64_t)hit + hit - 1) ^ flagmask) - flagmask);
+    q0 = _mm256_set_epi64x(t12, t8, t4, 0);
+    vt16 = _mm256_set1_epi64x(t16);
+    vt2 = _mm256_set1_epi64x(t2);
+    vu = _mm256_set1_epi64x(u_ceil);
+
+    q1 = _mm256_add_epi64(q0, vt16);
+    q2 = _mm256_add_epi64(q1, vt16);
+    q3 = _mm256_add_epi64(q2, vt16);
+
+    hi0 = _mm256_add_epi64(q0, ctx->vsq_hi[0]);
+    lo0 = _mm256_add_epi64(_mm256_add_epi64(q0, vt2), ctx->vsq_lo[0]);
+    in0 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi0),
+                              _mm256_cmpgt_epi64(vu, lo0));
+
+    hi1 = _mm256_add_epi64(q1, ctx->vsq_hi[1]);
+    lo1 = _mm256_add_epi64(_mm256_add_epi64(q1, vt2), ctx->vsq_lo[1]);
+    in1 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi1),
+                              _mm256_cmpgt_epi64(vu, lo1));
+
+    hi2 = _mm256_add_epi64(q2, ctx->vsq_hi[2]);
+    lo2 = _mm256_add_epi64(_mm256_add_epi64(q2, vt2), ctx->vsq_lo[2]);
+    in2 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi2),
+                              _mm256_cmpgt_epi64(vu, lo2));
+
+    hi3 = _mm256_add_epi64(q3, ctx->vsq_hi[3]);
+    lo3 = _mm256_add_epi64(_mm256_add_epi64(q3, vt2), ctx->vsq_lo[3]);
+    in3 = _mm256_andnot_si256(_mm256_cmpgt_epi64(vu, hi3),
+                              _mm256_cmpgt_epi64(vu, lo3));
+    in3 = _mm256_and_si256(in3, mask_lo3);
+
+    any_v = _mm256_or_si256(_mm256_or_si256(in0, in1),
+                            _mm256_or_si256(in2, in3));
+    any = (uint32_t)_mm256_movemask_epi8(any_v);
+    /* ct: no branch */
+    hit = ct_barrier_u32((any | (0u - any)) >> 31);
+    flag64 = (int64_t)(hit + hit) - 1;
+    return (int32_t)(flag64 * (1 + 2 * flagmask));
 }
 #    endif
 
