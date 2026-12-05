@@ -363,16 +363,58 @@ static inline uint64_t load_le64_u(const uint8_t *p)
     return v;
 }
 
+static inline void transpose4x4_ymm(__m256i r0, __m256i r1, __m256i r2,
+                                    __m256i r3, __m256i *o0, __m256i *o1,
+                                    __m256i *o2, __m256i *o3)
+{
+    __m256i t0 = _mm256_unpacklo_epi64(r0, r1);
+    __m256i t1 = _mm256_unpackhi_epi64(r0, r1);
+    __m256i t2 = _mm256_unpacklo_epi64(r2, r3);
+    __m256i t3 = _mm256_unpackhi_epi64(r2, r3);
+    *o0 = _mm256_permute2x128_si256(t0, t2, 0x20);
+    *o1 = _mm256_permute2x128_si256(t1, t3, 0x20);
+    *o2 = _mm256_permute2x128_si256(t0, t2, 0x31);
+    *o3 = _mm256_permute2x128_si256(t1, t3, 0x31);
+}
+
+static inline void absorb_lo4_4words(__m512i s[25], size_t w,
+                                     const uint8_t *p0, const uint8_t *p1,
+                                     const uint8_t *p2, const uint8_t *p3)
+{
+    __m256i o0, o1, o2, o3;
+    transpose4x4_ymm(_mm256_loadu_si256((const __m256i *)p0),
+                     _mm256_loadu_si256((const __m256i *)p1),
+                     _mm256_loadu_si256((const __m256i *)p2),
+                     _mm256_loadu_si256((const __m256i *)p3), &o0, &o1,
+                     &o2, &o3);
+    s[w + 0] = _mm512_xor_si512(s[w + 0], _mm512_zextsi256_si512(o0));
+    s[w + 1] = _mm512_xor_si512(s[w + 1], _mm512_zextsi256_si512(o1));
+    s[w + 2] = _mm512_xor_si512(s[w + 2], _mm512_zextsi256_si512(o2));
+    s[w + 3] = _mm512_xor_si512(s[w + 3], _mm512_zextsi256_si512(o3));
+}
+
 static inline void extract_lo4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
                                      uint8_t *o3, size_t nbytes,
                                      const __m512i s[25])
 {
     size_t nwords = nbytes >> 3;
     size_t tail = nbytes & 7u;
-    size_t w;
+    size_t w = 0;
     __m128d t;
 
-    for (w = 0; w < nwords; ++w) {
+    for (; w + 4 <= nwords; w += 4) {
+        __m256i v0, v1, v2, v3;
+        transpose4x4_ymm(_mm512_castsi512_si256(s[w + 0]),
+                         _mm512_castsi512_si256(s[w + 1]),
+                         _mm512_castsi512_si256(s[w + 2]),
+                         _mm512_castsi512_si256(s[w + 3]), &v0, &v1, &v2,
+                         &v3);
+        _mm256_storeu_si256((__m256i *)(o0 + 8 * w), v0);
+        _mm256_storeu_si256((__m256i *)(o1 + 8 * w), v1);
+        _mm256_storeu_si256((__m256i *)(o2 + 8 * w), v2);
+        _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
+    }
+    for (; w < nwords; ++w) {
         t = _mm_castsi128_pd(_mm512_castsi512_si128(s[w]));
         _mm_storel_pd((__attribute__((__may_alias__)) double *)&o0[8 * w],
                       t);
@@ -404,10 +446,22 @@ static inline void extract_hi4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
 {
     size_t nwords = nbytes >> 3;
     size_t tail = nbytes & 7u;
-    size_t w;
+    size_t w = 0;
     __m128d t;
 
-    for (w = 0; w < nwords; ++w) {
+    for (; w + 4 <= nwords; w += 4) {
+        __m256i v0, v1, v2, v3;
+        transpose4x4_ymm(_mm512_extracti64x4_epi64(s[w + 0], 1),
+                         _mm512_extracti64x4_epi64(s[w + 1], 1),
+                         _mm512_extracti64x4_epi64(s[w + 2], 1),
+                         _mm512_extracti64x4_epi64(s[w + 3], 1), &v0, &v1,
+                         &v2, &v3);
+        _mm256_storeu_si256((__m256i *)(o0 + 8 * w), v0);
+        _mm256_storeu_si256((__m256i *)(o1 + 8 * w), v1);
+        _mm256_storeu_si256((__m256i *)(o2 + 8 * w), v2);
+        _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
+    }
+    for (; w < nwords; ++w) {
         t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[w], 2));
         _mm_storel_pd((__attribute__((__may_alias__)) double *)&o0[8 * w],
                       t);
@@ -460,16 +514,17 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
     uint8_t *irs1 = irs_coins + irs_lane_bytes;
     uint8_t *irs2 = irs_coins + 2 * irs_lane_bytes;
     uint8_t *irs3 = irs_coins + 3 * irs_lane_bytes;
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t irs_words = (seed_y_len >> 3) + 1;
     size_t in_off, ch_rem, irs_off = 0, irs_rem = irs_lane_bytes;
     size_t w;
 
     /* Broadcast-absorb IRS input block into lanes 4..7 (zero gather). */
-    memset(s.irs_blk, 0, sizeof s.irs_blk);
+    memset(s.irs_blk, 0, irs_words * 8);
     s.irs_blk[0] = irs_tag;
     memcpy(s.irs_blk + 1, seed_y, seed_y_len);
     s.irs_blk[3 + seed_y_len] = 0x1Fu;
-    s.irs_blk[SHAKE256_RATE - 1] |= 0x80u;
-    for (w = 0; w < SHAKE256_RATE / 8; ++w) {
+    for (w = 0; w < irs_words; ++w) {
         s.st.s[w] = _mm512_maskz_set1_epi64(
             0xF0u, (long long)load_le64_u(s.irs_blk + 8 * w));
     }
@@ -477,12 +532,21 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
         _mm512_or_si512(s.st.s[seed_y_len >> 3],
                         _mm512_set_epi64(3LL << 8, 2LL << 8, 1LL << 8, 0LL,
                                          0LL, 0LL, 0LL, 0LL));
+    for (w = irs_words; w < SHAKE256_RATE / 8 - 1; ++w)
+        s.st.s[w] = zero;
+    if (irs_words == SHAKE256_RATE / 8) {
+        s.st.s[SHAKE256_RATE / 8 - 1] = _mm512_or_si512(
+            s.st.s[SHAKE256_RATE / 8 - 1],
+            _mm512_maskz_set1_epi64(0xF0u, (long long)(1ULL << 63)));
+    } else {
+        s.st.s[SHAKE256_RATE / 8 - 1] =
+            _mm512_maskz_set1_epi64(0xF0u, (long long)(1ULL << 63));
+    }
     for (w = SHAKE256_RATE / 8; w < 25; ++w)
-        s.st.s[w] = _mm512_setzero_si512();
+        s.st.s[w] = zero;
 
     /* Block 0 of HashCh leaves (2-byte prefix + first 134 B of each
-     * chunk).
-     */
+     * chunk). */
     {
         uint64_t v0 = (uint64_t)ch_leaf_tag | (load_le64_u(in0) << 16);
         uint64_t v1 =
@@ -496,13 +560,9 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                            (long long)v3, (long long)v2, (long long)v1,
                            (long long)v0)));
     }
-    for (w = 1; w < SHAKE256_RATE / 8; ++w) {
-        __m256i v =
-            _mm256_set_epi64x((long long)load_le64_u(in3 + 8 * w - 2),
-                              (long long)load_le64_u(in2 + 8 * w - 2),
-                              (long long)load_le64_u(in1 + 8 * w - 2),
-                              (long long)load_le64_u(in0 + 8 * w - 2));
-        s.st.s[w] = _mm512_xor_si512(s.st.s[w], _mm512_zextsi256_si512(v));
+    for (w = 1; w < SHAKE256_RATE / 8; w += 4) {
+        absorb_lo4_4words(s.st.s, w, in0 + 8 * w - 2, in1 + 8 * w - 2,
+                          in2 + 8 * w - 2, in3 + 8 * w - 2);
     }
     KeccakF1600_StatePermute8x(s.st.s);
     if (irs_rem) {
@@ -519,14 +579,19 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
 
     /* Remaining full absorb blocks of HashCh leaves. */
     while (ch_rem >= SHAKE256_RATE) {
-        for (w = 0; w < SHAKE256_RATE / 8; ++w) {
+        for (w = 0; w < 16; w += 4) {
+            absorb_lo4_4words(s.st.s, w, in0 + in_off + 8 * w,
+                              in1 + in_off + 8 * w, in2 + in_off + 8 * w,
+                              in3 + in_off + 8 * w);
+        }
+        {
             __m256i v = _mm256_set_epi64x(
-                (long long)load_le64_u(in3 + in_off + 8 * w),
-                (long long)load_le64_u(in2 + in_off + 8 * w),
-                (long long)load_le64_u(in1 + in_off + 8 * w),
-                (long long)load_le64_u(in0 + in_off + 8 * w));
-            s.st.s[w] =
-                _mm512_xor_si512(s.st.s[w], _mm512_zextsi256_si512(v));
+                (long long)load_le64_u(in3 + in_off + 128),
+                (long long)load_le64_u(in2 + in_off + 128),
+                (long long)load_le64_u(in1 + in_off + 128),
+                (long long)load_le64_u(in0 + in_off + 128));
+            s.st.s[16] =
+                _mm512_xor_si512(s.st.s[16], _mm512_zextsi256_si512(v));
         }
         KeccakF1600_StatePermute8x(s.st.s);
         if (irs_rem) {
@@ -543,13 +608,18 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
     }
 
     /* Final partial block + SHAKE256 padding of HashCh leaves (lanes
-     * 0..3).
-     */
+     * 0..3). */
     {
         size_t nwords = ch_rem >> 3;
         size_t tail = ch_rem & 7u;
         uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
-        for (w = 0; w < nwords; ++w) {
+        w = 0;
+        for (; w + 4 <= nwords; w += 4) {
+            absorb_lo4_4words(s.st.s, w, in0 + in_off + 8 * w,
+                              in1 + in_off + 8 * w, in2 + in_off + 8 * w,
+                              in3 + in_off + 8 * w);
+        }
+        for (; w < nwords; ++w) {
             __m256i v = _mm256_set_epi64x(
                 (long long)load_le64_u(in3 + in_off + 8 * w),
                 (long long)load_le64_u(in2 + in_off + 8 * w),
