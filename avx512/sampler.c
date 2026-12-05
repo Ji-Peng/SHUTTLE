@@ -90,6 +90,12 @@
 #    include <immintrin.h>
 #endif
 
+#if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
+    defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
+    defined(__BMI2__) && defined(__POPCNT__)
+#    define SHUTTLE_SAMPLER_Y_AVX512 1
+#endif
+
 /*
  * ===================== CT GATHER HARDENING (gather defense) =============
  *
@@ -327,13 +333,239 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
     }
 }
 
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+/* ===================================================================== *
+ *  AVX-512 Q63 exp63 threshold + 32-wide Bernoulli finalize             *
+ * ===================================================================== *
+ * Bit-identical to shuttle_exp63_thr and the scalar gauss_finalize_batch
+ * loop.  Secret-derived indices feed only register permutes (vpermt2q) and
+ * variable shifts (vpsrlvq); the lone branch in finalize tests naccept <
+ * need (the public rejection progress count). */
+
+#    define EXP63_VEC_NV 4
+
+static inline __m512i exp63_srl32_x8(__m512i v)
+{
+    return _mm512_maskz_shuffle_epi32(0x5555, v, _MM_PERM_DDBB);
+}
+
+static inline __m512i exp63_hi32_x8(__m512i v)
+{
+    return _mm512_shuffle_epi32(v, _MM_PERM_DDBB);
+}
+
+static inline __m512i exp63_mulh3_x8(__m512i a, __m512i ah, __m512i b,
+                                     __m512i bh)
+{
+    __m512i hh = _mm512_mul_epu32(ah, bh);
+    __m512i hl = _mm512_mul_epu32(ah, b);
+    __m512i lh = _mm512_mul_epu32(a, bh);
+    return _mm512_add_epi64(_mm512_add_epi64(hh, exp63_srl32_x8(hl)),
+                            exp63_srl32_x8(lh));
+}
+
+static inline void exp63_thresh_vec32(uint64_t *thr, const int32_t *x,
+                                      const uint8_t *y)
+{
+    const __m512i i_lo =
+        _mm512_set1_epi64((long long)(SHUTTLE_EXP63_I80 & 0xFFFFFFFFu));
+    const __m512i i_hi =
+        _mm512_set1_epi64((long long)(SHUTTLE_EXP63_I80 >> 32));
+    const __m512i rcp_h =
+        _mm512_set1_epi64((long long)(SHUTTLE_EXP63_RCP >> 32));
+    const __m512i lb_l =
+        _mm512_set1_epi64((long long)(SHUTTLE_EXP63_LB & 0xFFFFFFFFu));
+    const __m512i lb_h =
+        _mm512_set1_epi64((long long)(SHUTTLE_EXP63_LB >> 32));
+    const __m512i ceil53 =
+        _mm512_set1_epi64((long long)((UINT64_C(1) << 53) - 1u));
+    const __m512i jmask = _mm512_set1_epi64(SHUTTLE_EXP63_B - 1);
+    const __m512i tab_lo =
+        _mm512_loadu_si512((const void *)SHUTTLE_EXP63_T);
+    const __m512i tab_hi =
+        _mm512_loadu_si512((const void *)(SHUTTLE_EXP63_T + 8));
+    __m512i xr[EXP63_VEC_NV], xrh[EXP63_VEC_NV], p[EXP63_VEC_NV];
+    __m512i nv[EXP63_VEC_NV], jv[EXP63_VEC_NV];
+    int s, k;
+
+    for (s = 0; s < EXP63_VEC_NV; s++) {
+        __m512i xv = _mm512_cvtepi32_epi64(
+            _mm256_loadu_si256((const __m256i *)(x + 8 * s)));
+        __m512i yv = _mm512_cvtepu8_epi64(
+            _mm_loadl_epi64((const __m128i *)(y + 8 * s)));
+        __m512i num = _mm512_mul_epu32(
+            yv, _mm512_add_epi64(yv, _mm512_slli_epi64(xv, 9)));
+        __m512i av = _mm512_add_epi64(
+            _mm512_slli_epi64(_mm512_mul_epu32(num, i_hi), 12),
+            _mm512_srli_epi64(_mm512_mul_epu32(num, i_lo), 20));
+        __m512i vv = _mm512_mul_epu32(exp63_hi32_x8(av), rcp_h);
+        __m512i mv = _mm512_add_epi64(
+            _mm512_srli_epi64(_mm512_add_epi64(vv, ceil53), 53), jmask);
+        nv[s] = _mm512_srli_epi64(mv, SHUTTLE_EXP63_BETA);
+        jv[s] = _mm512_and_si512(mv, jmask);
+        xr[s] = _mm512_add_epi64(
+            _mm512_sub_epi64(_mm512_slli_epi64(_mm512_mul_epu32(mv, lb_h),
+                                               32 - SHUTTLE_EXP63_BETA),
+                             _mm512_slli_epi64(av, 4)),
+            _mm512_srli_epi64(_mm512_mul_epu32(mv, lb_l),
+                              SHUTTLE_EXP63_BETA));
+        xrh[s] = exp63_hi32_x8(xr[s]);
+        p[s] = _mm512_set1_epi64(
+            (long long)SHUTTLE_EXP63_C[SHUTTLE_EXP63_DEGREE]);
+    }
+
+    for (k = SHUTTLE_EXP63_DEGREE - 1; k >= 0; k--) {
+        const __m512i ck =
+            _mm512_set1_epi64((long long)SHUTTLE_EXP63_C[k]);
+        for (s = 0; s < EXP63_VEC_NV; s++) {
+            p[s] = _mm512_add_epi64(
+                exp63_mulh3_x8(p[s], exp63_hi32_x8(p[s]), xr[s], xrh[s]),
+                ck);
+        }
+    }
+
+    for (s = 0; s < EXP63_VEC_NV; s++) {
+        __m512i tv = _mm512_permutex2var_epi64(tab_lo, jv[s], tab_hi);
+        __m512i wv = exp63_mulh3_x8(p[s], exp63_hi32_x8(p[s]), tv,
+                                    exp63_hi32_x8(tv));
+        _mm512_storeu_si512(
+            (void *)(thr + 8 * s),
+            _mm512_srlv_epi64(_mm512_add_epi64(wv, wv), nv[s]));
+    }
+}
+
+static inline __m512i prefix8_inclusive_epi64(__m512i a)
+{
+    const __m512i zero = _mm512_setzero_si512();
+    a = _mm512_add_epi64(a, _mm512_alignr_epi64(a, zero, 7));
+    a = _mm512_add_epi64(a, _mm512_alignr_epi64(a, zero, 6));
+    return _mm512_add_epi64(a, _mm512_alignr_epi64(a, zero, 4));
+}
+
+static inline __m512i pool_indices8_epi64(__mmask8 amb, __m512i *cnt,
+                                          __mmask8 *exh, int words)
+{
+    const __m512i last = _mm512_set1_epi64(words - 1);
+    __m512i a = _mm512_maskz_mov_epi64(amb, _mm512_set1_epi64(1));
+    __m512i incl = prefix8_inclusive_epi64(a);
+    __m512i idx = _mm512_add_epi64(_mm512_sub_epi64(incl, a), *cnt);
+    *exh = amb & _mm512_cmpgt_epu64_mask(idx, last);
+    *cnt = _mm512_add_epi64(
+        *cnt, _mm512_permutexvar_epi64(_mm512_set1_epi64(7), incl));
+    return idx;
+}
+
+static inline int gauss_finalize_batch_avx512(
+    int32_t *r, size_t *coefcnt, size_t len, const int32_t *x,
+    const uint8_t *y, const uint64_t *thr, const uint8_t *rej,
+    const uint8_t *signs, gauss_pool *pool)
+{
+    __m512i xa32 = _mm512_loadu_si512((const void *)(x + 0));
+    __m512i xb32 = _mm512_loadu_si512((const void *)(x + 16));
+    __m512i xv16 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm512_cvtepi32_epi16(xa32)),
+        _mm512_cvtepi32_epi16(xb32), 1);
+    __m512i yv16 =
+        _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)y));
+    __m512i cand = _mm512_or_si512(_mm512_slli_epi16(xv16, 8), yv16);
+    uint32_t zero_m =
+        (uint32_t)_mm512_cmpeq_epi16_mask(cand, _mm512_setzero_si512());
+
+    const __m512i pt0 = _mm512_loadu_si512((const void *)(pool->t + 0));
+    const __m512i pt1 = _mm512_loadu_si512((const void *)(pool->t + 8));
+    const __m512i pt2 = _mm512_loadu_si512((const void *)(pool->t + 16));
+    const __m512i pt3 = _mm512_loadu_si512((const void *)(pool->t + 24));
+    const __m512i tmask64 = _mm512_set1_epi64(
+        (long long)((UINT64_C(1) << SAMPLE_Y_TAIL_POOL_BITS) - 1u));
+    const __m512i one64 = _mm512_set1_epi64(1);
+    const __m512i bit16 = _mm512_set1_epi64(16);
+    __m512i cnt = _mm512_set1_epi64((long long)pool->cnt_t);
+    uint32_t acc = 0, foldb = 0, eqb = 0, exb = 0;
+    int s;
+
+    for (s = 0; s < EXP63_VEC_NV; s++) {
+        __m512i w = _mm512_cvtepu16_epi64(
+            _mm_loadu_si128((const __m128i *)(rej + 16 * s)));
+        __m512i uh = _mm512_srli_epi64(w, 1);
+        __m512i tv = _mm512_loadu_si512((const void *)(thr + 8 * s));
+        __m512i th = _mm512_srli_epi64(tv, SAMPLE_Y_TAIL_POOL_BITS);
+        __m512i tl = _mm512_and_si512(tv, tmask64);
+        __mmask8 eq = _mm512_cmpeq_epi64_mask(uh, th);
+        __mmask8 ex = 0;
+        __m512i idx =
+            pool_indices8_epi64(eq, &cnt, &ex, SAMPLE_Y_POOL_T_WORDS);
+        __m512i plo = _mm512_permutex2var_epi64(pt0, idx, pt1);
+        __m512i phi = _mm512_permutex2var_epi64(pt2, idx, pt3);
+        __m512i pword = _mm512_mask_blend_epi64(
+            _mm512_test_epi64_mask(idx, bit16), plo, phi);
+        pword = _mm512_maskz_mov_epi64((__mmask8)~ex, pword);
+        {
+            __mmask8 am = _mm512_cmplt_epu64_mask(uh, th) |
+                          (eq & _mm512_cmplt_epu64_mask(pword, tl));
+            __mmask8 fm = _mm512_test_epi64_mask(w, one64);
+            acc |= (uint32_t)am << (8 * s);
+            foldb |= (uint32_t)fm << (8 * s);
+            eqb |= (uint32_t)eq << (8 * s);
+            exb |= (uint32_t)ex << (8 * s);
+        }
+    }
+
+    {
+        uint32_t accept = acc & ~(zero_m & foldb);
+        size_t need = len - *coefcnt;
+        int naccept = _mm_popcnt_u32(accept);
+        uint32_t eff, cmask;
+        int consumed, nwritten;
+        unsigned nlo, nhi;
+        uint64_t sbits;
+        __m512i comp, res, res_lo, res_hi;
+
+        if ((size_t)naccept < need) {
+            eff = accept;
+            consumed = GAUSS_BATCH;
+            nwritten = naccept;
+        } else {
+            eff =
+                _pdep_u32(_bzhi_u32(0xFFFFFFFFu, (unsigned)need), accept);
+            consumed = (int)__builtin_ctz(_pdep_u32(
+                           1u << ((unsigned)need - 1u), accept)) +
+                       1;
+            nwritten = (int)need;
+        }
+
+        cmask = _bzhi_u32(0xFFFFFFFFu, (unsigned)consumed);
+        pool->cnt_t += (uint32_t)_mm_popcnt_u32(eqb & cmask);
+        pool->exhausted |= 1u ^ ct_is_zero_u32(exb & cmask);
+
+        comp = _mm512_maskz_compress_epi16((__mmask32)eff, cand);
+        sbits = load_le64(signs + (*coefcnt >> 3)) >> (*coefcnt & 7u);
+        res = _mm512_mask_sub_epi16(comp, (__mmask32)(uint32_t)sbits,
+                                    _mm512_setzero_si512(), comp);
+        nlo = (unsigned)nwritten < 16u ? (unsigned)nwritten : 16u;
+        nhi = (unsigned)nwritten > 16u ? (unsigned)nwritten - 16u : 0u;
+        res_lo = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(res));
+        res_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(res, 1));
+        _mm512_mask_storeu_epi32(
+            r + *coefcnt, (__mmask16)_bzhi_u32(0xFFFFu, nlo), res_lo);
+        _mm512_mask_storeu_epi32(
+            r + *coefcnt + 16, (__mmask16)_bzhi_u32(0xFFFFu, nhi), res_hi);
+        *coefcnt += (size_t)nwritten;
+        return consumed;
+    }
+}
+#endif /* SHUTTLE_SAMPLER_Y_AVX512 */
+
 void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
                             const uint8_t *y)
 {
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    exp63_thresh_vec32(thr, x, y);
+#else
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
         thr[j] = shuttle_exp63_thr((uint32_t)x[j], (uint32_t)y[j]);
     }
+#endif
 }
 
 int gauss_finalize(int32_t *out, uint32_t x, uint32_t y, uint64_t thr63,
@@ -356,26 +588,33 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
                          const uint64_t *thr, const uint8_t *rej,
                          const uint8_t *signs, gauss_pool *pool)
 {
-    int j;
     if (*coefcnt >= len) {
         return 0;
     }
-    for (j = 0; j < GAUSS_BATCH && *coefcnt < len; j++) {
-        uint32_t w16 =
-            load_le16(rej + (size_t)SAMPLE_Y_TAIL_FRESH_BYTES * (size_t)j);
-        uint32_t amb = tail_ambiguous(w16, thr[j]);
-        uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
-                                 SAMPLE_Y_POOL_T_WORDS);
-        uint64_t tail_lo =
-            pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
-        uint32_t sgn =
-            (uint32_t)(signs[*coefcnt >> 3] >> (*coefcnt & 7u)) & 1u;
-        int32_t val;
-        int keep = gauss_finalize(&val, (uint32_t)x[j], (uint32_t)y[j],
-                                  thr[j], w16, tail_lo, sgn);
-        if (keep) {
-            r[(*coefcnt)++] = val;
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    return gauss_finalize_batch_avx512(r, coefcnt, len, x, y, thr, rej,
+                                       signs, pool);
+#else
+    {
+        int j;
+        for (j = 0; j < GAUSS_BATCH && *coefcnt < len; j++) {
+            uint32_t w16 = load_le16(
+                rej + (size_t)SAMPLE_Y_TAIL_FRESH_BYTES * (size_t)j);
+            uint32_t amb = tail_ambiguous(w16, thr[j]);
+            uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
+                                     SAMPLE_Y_POOL_T_WORDS);
+            uint64_t tail_lo =
+                pool_select_u64(pool->t, SAMPLE_Y_POOL_T_WORDS, idx);
+            uint32_t sgn =
+                (uint32_t)(signs[*coefcnt >> 3] >> (*coefcnt & 7u)) & 1u;
+            int32_t val;
+            int keep = gauss_finalize(&val, (uint32_t)x[j], (uint32_t)y[j],
+                                      thr[j], w16, tail_lo, sgn);
+            if (keep) {
+                r[(*coefcnt)++] = val;
+            }
         }
+        return j;
     }
-    return j;
+#endif
 }
