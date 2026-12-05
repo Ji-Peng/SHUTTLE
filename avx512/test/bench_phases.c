@@ -101,7 +101,7 @@ static const char *ph_name[PH_COUNT] = {"setup (unpack_sk+stretch)",
                                         "hash_ch(+irs coins)",
                                         "sample_c",
                                         "hint+normcheck",
-    "  hint part only",
+                                        "  hint part only",
                                         "full sign"};
 
 int main(void)
@@ -230,16 +230,19 @@ int main(void)
                 nsq += simd_sign_hint_z2p_poly(
                     hint[j].coeffs, NULL, comY[j].coeffs, comY_h[j].coeffs,
                     z[Z1LEN + j].coeffs, z[0].coeffs, c.coeffs, N, j == 0);
+#ifdef SIGN_Y_MAX
+            nsq += simd_sign_sqnorm_z1(z);
+#else
             nsq += poly_array_sqnorm(z, (unsigned)Z1LEN);
+#endif
             sink += nsq;
         });
         TIME_PHASE(o[PH_HINT_ONLY], {
             int64_t nsq = 0;
             for (j = 0; j < EM; ++j)
                 nsq += simd_sign_hint_z2p_poly(
-                    hint[j].coeffs, NULL, comY[j].coeffs,
-                    comY_h[j].coeffs, z[Z1LEN + j].coeffs, z[0].coeffs,
-                    c.coeffs, N, j == 0);
+                    hint[j].coeffs, NULL, comY[j].coeffs, comY_h[j].coeffs,
+                    z[Z1LEN + j].coeffs, z[0].coeffs, c.coeffs, N, j == 0);
             sink += nsq;
         });
         TIME_PHASE(o[PH_SIGN], sink += crypto_sign_signature_rnd(

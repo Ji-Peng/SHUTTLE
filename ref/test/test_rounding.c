@@ -801,6 +801,34 @@ static int test_small_freeze(void)
     return fails;
 }
 
+/* Exhaustive checks of the masked-step reductions in the avx512 signer
+ * MakeHint/UseHint: on (-2q, 4q) reduce_mod_2q(x) == x + (2q if x < 0)
+ * - (2q if the sum >= 2q); on [-(3q-1)/2, (3q-1)/2] the centered
+ * representative mod q equals x - (q if x > (q-1)/2) + (q if the result
+ * < -(q-1)/2). */
+static int test_hint_ranges(void)
+{
+    const int32_t h = ((int32_t)Q - 1) / 2;
+    int fails = 0;
+    int32_t x;
+    for (x = -2 * (int32_t)Q + 1; x < 4 * (int32_t)Q; x++) {
+        int32_t r = x + ((int32_t)DQ & -(int32_t)(x < 0));
+        r -= (int32_t)DQ & -(int32_t)(r >= (int32_t)DQ);
+        fails += (r != reduce_mod_2q(x));
+    }
+    for (x = -(3 * (int32_t)Q - 1) / 2; x <= (3 * (int32_t)Q - 1) / 2;
+         x++) {
+        int32_t f = freeze(x);
+        int32_t want = (f > h) ? f - (int32_t)Q : f;
+        int32_t r = x - ((int32_t)Q & -(int32_t)(x > h));
+        r += (int32_t)Q & -(int32_t)(r < -h);
+        fails += (r != want);
+    }
+    printf("[hint ranges] exhaustive mod-2q and centered mod-q: %s (%d)\n",
+           fails ? "FAIL" : "PASS", fails);
+    return fails;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -814,6 +842,7 @@ int main(void)
     fails += test_hint();
     fails += test_norm();
     fails += test_small_freeze();
+    fails += test_hint_ranges();
 
     printf("\nSUMMARY test_rounding (SHUTTLE-%d, scalar) fails=%d\n",
            SHUTTLE_MODE, fails);

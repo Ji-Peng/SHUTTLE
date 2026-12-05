@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "params.h"          /* Q, DQ, ALPHA_H, HH */
+#include "poly.h"            /* poly (signer z1 norm) */
 #include "rounding_consts.h" /* LOG2_ALPHA_H (the alpha_h shift) */
 
 /* ---- width-abstracting aliases so the rounding.c hint/lift loops are
@@ -247,11 +248,53 @@ static inline void simd_commit_split_poly(int32_t *comY_0, int32_t *comY_h,
     }
 }
 
+/* Signer-side coefficient bounds.  SampleY emits |y| <= SIGN_Y_MAX
+ * (z = WIDE_K*x + y with x <= WIDE_RCDT_LEN, 0 <= y < WIDE_K, then a
+ * sign); CompressY by alpha >= 1 gives |y'| <= SIGN_Y_MAX/alpha + 1; IRS
+ * returns z~ = y + sk~ . c' with c' of weight TAU and entries +-1, and
+ * CompressY(y + alpha*v) = CompressY(y) + v, so the signer's response
+ * slot p obeys |z_p| <= SIGN_Y_MAX/alpha_p + 1 + TAU*B_p, with B_0 = 1,
+ * B_s = BS_ENC and B_e = BE_ENC (the skDecode range checks). */
+#define SIGN_Y_MAX ((int64_t)WIDE_K * (WIDE_RCDT_LEN + 1) - 1)
+#define SIGN_Z_BOUND(alpha, b) \
+    (SIGN_Y_MAX / (alpha) + 1 + (int64_t)TAU * (b))
+_Static_assert(2 * SIGN_Z_BOUND(ALPHA_E, BE_ENC) < 2 * (int64_t)Q,
+               "w - 2*z2 must lie in (-2q, 4q)");
+_Static_assert(SIGN_Z_BOUND(ALPHA_1, 1) <= ((int64_t)Q - 1) / 2 &&
+                   SIGN_Z_BOUND(ALPHA_S, BS_ENC) <= ((int64_t)Q - 1) / 2,
+               "signer z1 coefficients are already centered mod q");
+_Static_assert(((int64_t)HH - 1) * ALPHA_H + 1 < 2 * (int64_t)Q,
+               "UseHint numerator must lie in (-2q, 2q)");
+
+/* x mod 2q in [0, 2q) for x in (-2q, 4q): masked add, masked subtract. */
+static inline __m512i simd_mod_2q_from_range(__m512i x)
+{
+    const __m512i vdq = _mm512_set1_epi32((int)DQ);
+    x = _mm512_mask_add_epi32(x, _mm512_movepi32_mask(x), x, vdq);
+    return _mm512_mask_sub_epi32(x, _mm512_cmpge_epi32_mask(x, vdq), x,
+                                 vdq);
+}
+
+/* Centered x mod q in [-(q-1)/2, (q-1)/2] for |x| <= (3q-1)/2. */
+static inline __m512i simd_center_q_from_range(__m512i x)
+{
+    const __m512i vq = _mm512_set1_epi32((int)Q);
+    const __m512i hi = _mm512_set1_epi32((int)((Q - 1) / 2));
+    const __m512i nhi = _mm512_set1_epi32(-(int)((Q - 1) / 2));
+    x = _mm512_mask_sub_epi32(x, _mm512_cmpgt_epi32_mask(x, hi), x, vq);
+    return _mm512_mask_add_epi32(x, _mm512_cmplt_epi32_mask(x, nhi), x,
+                                 vq);
+}
+
 /* Fused signer MakeHint + UseHint + z2p squared-norm accumulation for one
  * commitment polynomial slot (p0 != 0 for slot 0 where c0 = LSB(z0 - c)).
- * Reuses comY_h = highbits_reduced(comY): for all 0 <= a, b < H_h,
- * addmod_Hh(centermod_Hh(a - b) + b) == a identically, so UseHint recovers
- * comY_h exactly and z2p = bmodpm_q(((comY_h << LOG2_ALPHA_H) + c0 - wt)
+ * The operand ranges come
+ * from the signer bounds above: w - 2*z2 in (-2q, 4q) and the halved
+ * UseHint numerator in [-q, q), so both reductions are masked add and
+ * subtract steps.  Reuses comY_h = highbits_reduced(comY): for all 0 <= a,
+ * b < H_h, addmod_Hh(centermod_Hh(a - b) + b) == a identically, so UseHint
+ * recovers comY_h exactly and z2p = bmodpm_q(((comY_h << LOG2_ALPHA_H) +
+ * c0 - wt)
  * >> 1) is bit-exact to running make_hint + reduce_mod_2q + use_hint. */
 static inline int64_t simd_sign_hint_z2p_poly(
     int32_t *hint, int32_t *z2p, const int32_t *comY,
@@ -267,9 +310,9 @@ static inline int64_t simd_sign_hint_z2p_poly(
         __m512i w1 = _mm512_loadu_si512((const void *)&comY[k + 16]);
         __m512i z2_0 = _mm512_loadu_si512((const void *)&z2[k]);
         __m512i z2_1 = _mm512_loadu_si512((const void *)&z2[k + 16]);
-        __m512i wt0 = simd_reduce_mod_2q(
+        __m512i wt0 = simd_mod_2q_from_range(
             _mm512_sub_epi32(w0, _mm512_slli_epi32(z2_0, 1)));
-        __m512i wt1 = simd_reduce_mod_2q(
+        __m512i wt1 = simd_mod_2q_from_range(
             _mm512_sub_epi32(w1, _mm512_slli_epi32(z2_1, 1)));
         __m512i hbw0 = _mm512_loadu_si512((const void *)&comY_h[k]);
         __m512i hbw1 = _mm512_loadu_si512((const void *)&comY_h[k + 16]);
@@ -294,9 +337,9 @@ static inline int64_t simd_sign_hint_z2p_poly(
             app0 = _mm512_add_epi32(app0, _mm512_and_si512(d0, vone));
             app1 = _mm512_add_epi32(app1, _mm512_and_si512(d1, vone));
         }
-        __m512i r0 = simd_bmodpm_q(
+        __m512i r0 = simd_center_q_from_range(
             _mm512_srai_epi32(_mm512_sub_epi32(app0, wt0), 1));
-        __m512i r1 = simd_bmodpm_q(
+        __m512i r1 = simd_center_q_from_range(
             _mm512_srai_epi32(_mm512_sub_epi32(app1, wt1), 1));
         if (z2p != NULL) {
             _mm512_storeu_si512((void *)&z2p[k], r0);
@@ -307,6 +350,30 @@ static inline int64_t simd_sign_hint_z2p_poly(
         __m512i lo = _mm512_and_si512(sq, vmask32);
         __m512i hi = _mm512_srli_epi64(sq, 32);
         acc = _mm512_add_epi64(acc, _mm512_add_epi64(lo, hi));
+    }
+    return _mm512_reduce_add_epi64(acc);
+}
+
+/* Squared norm of the signer's z1 (Z1LEN polys): by the signer bounds
+ * every coefficient is already its centered representative mod q and
+ * fits int16, so the squares are summed directly. */
+static inline int64_t simd_sign_sqnorm_z1(const poly *z1)
+{
+    const __m512i vmask32 = _mm512_set1_epi64(0xFFFFFFFFLL);
+    __m512i acc = _mm512_setzero_si512();
+    unsigned p, k;
+    for (p = 0; p < (unsigned)Z1LEN; ++p) {
+        for (k = 0; k < N; k += 32) {
+            __m512i c0 =
+                _mm512_loadu_si512((const void *)&z1[p].coeffs[k]);
+            __m512i c1 =
+                _mm512_loadu_si512((const void *)&z1[p].coeffs[k + 16]);
+            __m512i r16 = _mm512_packs_epi32(c0, c1);
+            __m512i sq = _mm512_madd_epi16(r16, r16);
+            acc = _mm512_add_epi64(
+                acc, _mm512_add_epi64(_mm512_and_si512(sq, vmask32),
+                                      _mm512_srli_epi64(sq, 32)));
+        }
     }
     return _mm512_reduce_add_epi64(acc);
 }

@@ -903,7 +903,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                     z1[0].coeffs, sec.c.coeffs, N, j == 0);
             PROF_STOP(PT_MAKEHINT, t_mh);
             PROF_START(t_nc);
-            nsq += poly_array_sqnorm(z1, (unsigned)Z1LEN);
+            nsq += simd_sign_sqnorm_z1(z1);
             ok = (nsq <= BV_SQ);
             PROF_STOP(PT_NORMCHECK, t_nc);
 #    ifdef SHUTTLE_PROBE
