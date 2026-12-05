@@ -6,7 +6,7 @@ set -e
 be=$1; src=$(realpath "$2"); out=$(realpath -m "$3"); cc=${4:-gcc}
 cd "$(dirname "$0")/../$be"
 if [ "$be" = avx512 ]; then
-    fl="-O3 -march=x86-64 -mavx2 -mtune=native -fomit-frame-pointer -std=c99 -Wall -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X -DUSE_AVX512_XOF_NWAY"
+    fl="-O3 -march=x86-64 -mavx2 -mtune=native -fomit-frame-pointer -std=c99 -Wall -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X -DUSE_AVX512_XOF_NWAY"
     nw="symmetric_avx512.c fips202x8.c keccakf1600x8.c"
 else
     fl="-O3 -march=x86-64 -mavx2 -mtune=native -fomit-frame-pointer -std=c99 -Wall -mbmi2 -mpopcnt -mno-avx512f -DUSE_AVX2_NTT -DUSE_AVX2_SAMPLER -DUSE_AVX2_SHAKE4X -DUSE_AVX2_XOF_NWAY"

@@ -33,11 +33,11 @@ TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt_avx512 test_pack test_s
 CC    ?= gcc
 
 # avx2 perf flags MINUS -mno-avx512f, PLUS the AVX-512 subsets (F/BW/DQ/VL +
-# VBMI2).  -std=c99 -Wpedantic warns on intrinsics/asm; tolerated on the perf
+# VBMI2 + VNNI).  -std=c99 -Wpedantic warns on intrinsics/asm; tolerated on the perf
 # build.
 CFLAGS ?= -O3 -march=x86-64 -mavx2 -mtune=native -fomit-frame-pointer \
           -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt \
-          -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 \
+          -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni \
           -I. -I../ref -I../ref/test -I../tools \
           -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X \
           -DUSE_AVX512_XOF_NWAY

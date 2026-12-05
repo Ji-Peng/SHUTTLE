@@ -65,7 +65,7 @@ audit_cflags() {
         avx2)
             echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mno-avx512f -DUSE_AVX2_NTT -DUSE_AVX2_SAMPLER -DUSE_AVX2_SHAKE4X" ;;
         avx512)
-            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X" ;;
+            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X" ;;
     esac
 }
 

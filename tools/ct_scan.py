@@ -256,6 +256,7 @@ def backend_cflags(backend, mode, opt, xof, variant):
             f"-I../ref/ntt/{qset}",
             "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
             "-mavx512vbmi2",
+            "-mavx512vnni",
             "-mbmi2", "-mpopcnt", "-march=x86-64", "-mtune=native",
             "-DUSE_AVX512_NTT", "-DUSE_AVX512_SAMPLER", "-DUSE_AVX512_SHAKE8X",
             *variant.extra_cflags,

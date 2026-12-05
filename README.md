@@ -111,7 +111,7 @@ The three backends map onto the three submission categories, each with a fixed c
   ```sh
   gcc -O3 -march=x86-64 -mavx2 -mtune=native -flto -fomit-frame-pointer \
       -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt \
-      -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2
+      -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni
   ```
 
 The AVX-512 build steps outside the fixed Optimized flag string (it adds the `-mavx512*` subsets, and the SIMD XOF requires VBMI2), so it ships as the Additional category. The pedantic warnings on the two vectorized builds (intrinsics and inline assembly are not ISO C99) are tolerated because the flag set is fixed; only the reference build is held to the strict warning-clean bar, enforced by `make -C ref check-warn` (which adds `-Werror`).

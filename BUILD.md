@@ -22,7 +22,7 @@ The AVX-512 build steps outside the literal NGCC perf-flag string (it adds `-mav
 
 - Reference (`ref/`): `gcc -std=c99 -Wpedantic -Wall -Wextra -O2` — pure ISO C99, no asm/intrinsics/extensions, MUST be warning-clean.
 - Optimized (`avx2/`): `gcc -O3 -march=x86-64 -mavx2 -mtune=native -flto -fomit-frame-pointer -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt -mno-avx512f`. The `-mno-avx512f` forces a pure-AVX2 path (it transitively disables every AVX-512 subset while keeping AVX2/BMI2/POPCNT) and is enforced by `make check-no-avx512`.
-- Additional (`avx512/`): the Optimized flags minus `-mno-avx512f`, plus `-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2` (VBMI2 is required by the existing SM3 N-way code).
+- Additional (`avx512/`): the Optimized flags minus `-mno-avx512f`, plus `-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni` (VBMI2 is required by the existing SM3 N-way code; VNNI, present on every VBMI2 CPU, lets the IRS inner products use vpdpwssd).
 
 ## The -Wpedantic-vs-intrinsics decision
 
