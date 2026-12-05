@@ -76,6 +76,98 @@ static void keccakx8_absorb_once(__m512i s[25], unsigned int r,
     s[r / 8 - 1] = _mm512_xor_si512(s[r / 8 - 1], t);
 }
 
+/* In-register 8x8 64-bit transpose: writes 64 bytes (words 0..7 of one
+ * Keccak rate chunk) to each of o0..o7 via 64-byte ZMM stores. */
+static inline void transpose8x8_store64(
+    uint8_t *o0, uint8_t *o1, uint8_t *o2, uint8_t *o3, uint8_t *o4,
+    uint8_t *o5, uint8_t *o6, uint8_t *o7, __m512i r0, __m512i r1,
+    __m512i r2, __m512i r3, __m512i r4, __m512i r5, __m512i r6, __m512i r7)
+{
+    __m512i t0 = _mm512_unpacklo_epi64(r0, r1);
+    __m512i t1 = _mm512_unpackhi_epi64(r0, r1);
+    __m512i t2 = _mm512_unpacklo_epi64(r2, r3);
+    __m512i t3 = _mm512_unpackhi_epi64(r2, r3);
+    __m512i t4 = _mm512_unpacklo_epi64(r4, r5);
+    __m512i t5 = _mm512_unpackhi_epi64(r4, r5);
+    __m512i t6 = _mm512_unpacklo_epi64(r6, r7);
+    __m512i t7 = _mm512_unpackhi_epi64(r6, r7);
+
+    __m512i u0 = _mm512_shuffle_i64x2(t0, t2, 0x88);
+    __m512i u1 = _mm512_shuffle_i64x2(t1, t3, 0x88);
+    __m512i u2 = _mm512_shuffle_i64x2(t0, t2, 0xdd);
+    __m512i u3 = _mm512_shuffle_i64x2(t1, t3, 0xdd);
+    __m512i u4 = _mm512_shuffle_i64x2(t4, t6, 0x88);
+    __m512i u5 = _mm512_shuffle_i64x2(t5, t7, 0x88);
+    __m512i u6 = _mm512_shuffle_i64x2(t4, t6, 0xdd);
+    __m512i u7 = _mm512_shuffle_i64x2(t5, t7, 0xdd);
+
+    _mm512_storeu_si512((void *)o0, _mm512_shuffle_i64x2(u0, u4, 0x88));
+    _mm512_storeu_si512((void *)o1, _mm512_shuffle_i64x2(u1, u5, 0x88));
+    _mm512_storeu_si512((void *)o4, _mm512_shuffle_i64x2(u0, u4, 0xdd));
+    _mm512_storeu_si512((void *)o5, _mm512_shuffle_i64x2(u1, u5, 0xdd));
+    _mm512_storeu_si512((void *)o2, _mm512_shuffle_i64x2(u2, u6, 0x88));
+    _mm512_storeu_si512((void *)o3, _mm512_shuffle_i64x2(u3, u7, 0x88));
+    _mm512_storeu_si512((void *)o6, _mm512_shuffle_i64x2(u2, u6, 0xdd));
+    _mm512_storeu_si512((void *)o7, _mm512_shuffle_i64x2(u3, u7, 0xdd));
+}
+
+/* Transpose 4 words x 8 lanes -> 32-byte YMM stores to each of o0..o7. */
+static inline void transpose4x8_store32(uint8_t *o0, uint8_t *o1,
+                                        uint8_t *o2, uint8_t *o3,
+                                        uint8_t *o4, uint8_t *o5,
+                                        uint8_t *o6, uint8_t *o7,
+                                        __m512i r0, __m512i r1, __m512i r2,
+                                        __m512i r3)
+{
+    __m512i t0 = _mm512_unpacklo_epi64(r0, r1);
+    __m512i t1 = _mm512_unpackhi_epi64(r0, r1);
+    __m512i t2 = _mm512_unpacklo_epi64(r2, r3);
+    __m512i t3 = _mm512_unpackhi_epi64(r2, r3);
+    __m256i a0 = _mm512_castsi512_si256(t0);
+    __m256i a2 = _mm512_castsi512_si256(t2);
+    __m256i b0 = _mm512_extracti64x4_epi64(t0, 1);
+    __m256i b2 = _mm512_extracti64x4_epi64(t2, 1);
+    __m256i a1 = _mm512_castsi512_si256(t1);
+    __m256i a3 = _mm512_castsi512_si256(t3);
+    __m256i b1 = _mm512_extracti64x4_epi64(t1, 1);
+    __m256i b3 = _mm512_extracti64x4_epi64(t3, 1);
+
+    _mm256_storeu_si256((__m256i *)o0,
+                        _mm256_permute2x128_si256(a0, a2, 0x20));
+    _mm256_storeu_si256((__m256i *)o2,
+                        _mm256_permute2x128_si256(a0, a2, 0x31));
+    _mm256_storeu_si256((__m256i *)o4,
+                        _mm256_permute2x128_si256(b0, b2, 0x20));
+    _mm256_storeu_si256((__m256i *)o6,
+                        _mm256_permute2x128_si256(b0, b2, 0x31));
+    _mm256_storeu_si256((__m256i *)o1,
+                        _mm256_permute2x128_si256(a1, a3, 0x20));
+    _mm256_storeu_si256((__m256i *)o3,
+                        _mm256_permute2x128_si256(a1, a3, 0x31));
+    _mm256_storeu_si256((__m256i *)o5,
+                        _mm256_permute2x128_si256(b1, b3, 0x20));
+    _mm256_storeu_si256((__m256i *)o7,
+                        _mm256_permute2x128_si256(b1, b3, 0x31));
+}
+
+static inline void store1x8_u64(uint8_t *o0, uint8_t *o1, uint8_t *o2,
+                                uint8_t *o3, uint8_t *o4, uint8_t *o5,
+                                uint8_t *o6, uint8_t *o7, __m512i v)
+{
+    __m128d t = _mm_castsi128_pd(_mm512_castsi512_si128(v));
+    _mm_storel_pd((__attribute__((__may_alias__)) double *)o0, t);
+    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o1, t);
+    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 1));
+    _mm_storel_pd((__attribute__((__may_alias__)) double *)o2, t);
+    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o3, t);
+    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 2));
+    _mm_storel_pd((__attribute__((__may_alias__)) double *)o4, t);
+    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o5, t);
+    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 3));
+    _mm_storel_pd((__attribute__((__may_alias__)) double *)o6, t);
+    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o7, t);
+}
+
 static void keccakx8_squeezeblocks(uint8_t *out0, uint8_t *out1,
                                    uint8_t *out2, uint8_t *out3,
                                    uint8_t *out4, uint8_t *out5,
@@ -83,32 +175,27 @@ static void keccakx8_squeezeblocks(uint8_t *out0, uint8_t *out1,
                                    size_t nblocks, unsigned int r,
                                    __m512i s[25])
 {
-    unsigned int i;
-    __m128d t;
-
     while (nblocks > 0) {
         KeccakF1600_StatePermute8x(s);
-        for (i = 0; i < r / 8; ++i) {
-            t = _mm_castsi128_pd(_mm512_castsi512_si128(s[i]));
-            _mm_storel_pd(
-                (__attribute__((__may_alias__)) double *)&out0[8 * i], t);
-            _mm_storeh_pd(
-                (__attribute__((__may_alias__)) double *)&out1[8 * i], t);
-            t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[i], 1));
-            _mm_storel_pd(
-                (__attribute__((__may_alias__)) double *)&out2[8 * i], t);
-            _mm_storeh_pd(
-                (__attribute__((__may_alias__)) double *)&out3[8 * i], t);
-            t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[i], 2));
-            _mm_storel_pd(
-                (__attribute__((__may_alias__)) double *)&out4[8 * i], t);
-            _mm_storeh_pd(
-                (__attribute__((__may_alias__)) double *)&out5[8 * i], t);
-            t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[i], 3));
-            _mm_storel_pd(
-                (__attribute__((__may_alias__)) double *)&out6[8 * i], t);
-            _mm_storeh_pd(
-                (__attribute__((__may_alias__)) double *)&out7[8 * i], t);
+        transpose8x8_store64(out0, out1, out2, out3, out4, out5, out6,
+                             out7, s[0], s[1], s[2], s[3], s[4], s[5],
+                             s[6], s[7]);
+        transpose8x8_store64(out0 + 64, out1 + 64, out2 + 64, out3 + 64,
+                             out4 + 64, out5 + 64, out6 + 64, out7 + 64,
+                             s[8], s[9], s[10], s[11], s[12], s[13], s[14],
+                             s[15]);
+        if (r == SHAKE256_RATE) {
+            store1x8_u64(out0 + 128, out1 + 128, out2 + 128, out3 + 128,
+                         out4 + 128, out5 + 128, out6 + 128, out7 + 128,
+                         s[16]);
+        } else {
+            transpose4x8_store32(out0 + 128, out1 + 128, out2 + 128,
+                                 out3 + 128, out4 + 128, out5 + 128,
+                                 out6 + 128, out7 + 128, s[16], s[17],
+                                 s[18], s[19]);
+            store1x8_u64(out0 + 160, out1 + 160, out2 + 160, out3 + 160,
+                         out4 + 160, out5 + 160, out6 + 160, out7 + 160,
+                         s[20]);
         }
         out0 += r;
         out1 += r;
