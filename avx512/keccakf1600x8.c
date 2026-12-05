@@ -2,30 +2,17 @@
  * keccakf1600x8.c -- 8-way (AVX-512) Keccak-f[1600] permutation, 24
  * rounds.
  *
- * Derived from the eXtended Keccak Code Package (XKCP),
- *   https://github.com/XKCP/XKCP
- * file Modes/.../KeccakP-1600-times8-SIMD512.c (the AVX-512,
- * fully-unrolled 8-way permutation, originally by Gilles Van Assche et
- * al., CC0/public domain).
+ * Zero-spill 24-round pure pi-renaming schedule over all 32 ZMM
+ * registers:
+ *   - On GCC: 31-ZMM in-place Theta (XOR3 with C[x-1] and ROL(C[x+1], 1))
+ *     followed by 2-temporary in-place Rho+Chi (peak 31 live ZMMs, 0
+ *     stack spills, 120 fewer vpxorq instructions per permutation).
+ *   - On Clang: 32-ZMM Theta D[0..4] + per-row XOR+ROL+Chi with 2
+ *     temporaries (peak 32 live ZMMs, 0 stack spills, keeping Port-0
+ *     rotates interleaved with Port-0/5 XOR/Chi across each row).
  *
- * MODIFICATIONS for this AVX-512 backend:
- *   - Stripped to ONLY the 24-round PermuteAll (the IRS fips202x8 wrappers
- * do their own absorb via _mm512_i64gather_epi64 XOR and squeeze via lane
- *     extract, so none of the XKCP SnP byte-accessors, the 12/6/4-round
- *     variants, the FastLoop-absorb, K12 or Kravatte helpers, nor the
- *     KeccakP1600times4 code are needed and were removed).
- *   - The local round-constant table was removed; the permutation now
- * reads the SINGLE shared symbol KeccakF_RoundConstants from ref/fips202.c
- *     (namespaced lithium_fips202_ref_KeccakF_RoundConstants), so the
- * whole link has exactly one Keccak round-constant table (check-consts
- * gate).
- *   - Inlined the two config defines (fullUnrolling + useAVX512) and
- * dropped the align.h / SnP.h / brg_endian.h / SIMD512-config.h includes
- * (the kept code does not reference them).
- *   - Re-namespaced the exported permutation to
- * lithium_fips202x8_avx512_*. Only AVX-512 macros (vpternarylogic /
- * vprolq) are kept; the SIMULATE_AVX512 scalar fallback was removed.  The
- * round arithmetic is byte-for-byte XKCP.
+ * Reads the single shared KeccakF_RoundConstants table from fips202.c
+ * (no duplicate round-constant table).
  */
 #include <immintrin.h>
 #include <stdint.h>
@@ -35,264 +22,232 @@
 
 typedef __m512i V512;
 
-#define XOR(a, b) _mm512_xor_si512(a, b)
-#define XOR3(a, b, c) _mm512_ternarylogic_epi64(a, b, c, 0x96)
-#define XOR5(a, b, c, d, e) XOR3(XOR3(a, b, c), d, e)
-#define ROL(a, offset) _mm512_rol_epi64(a, offset)
-#define Chi(a, b, c) _mm512_ternarylogic_epi64(a, b, c, 0xD2)
-#define CONST8_64(a) _mm512_set1_epi64(a)
-
-/* Reuse ref's single round-constant table (no second copy). */
-#define KeccakP1600RoundConstants KeccakF_RoundConstants
+#define XOR(a, b) _mm512_xor_si512((a), (b))
+#define XOR3(a, b, c) _mm512_ternarylogic_epi64((a), (b), (c), 0x96)
+#define XOR5(a, b, c, d, e) XOR3(XOR3((a), (b), (c)), (d), (e))
+#define ROL(a, offset) _mm512_rol_epi64((a), (offset))
+#define CHI(a, b, c) _mm512_ternarylogic_epi64((a), (b), (c), 0xD2)
+#define CONST8_64(a) _mm512_set1_epi64((long long)(a))
 
 /* Export under the fips202x8 namespace (matches the extern in
  * fips202x8.c). */
 #define KeccakP1600times8_PermuteAll_24rounds \
     FIPS202X8_NAMESPACE(KeccakP1600times8_PermuteAll_24rounds)
 
-#define KeccakP_DeclareVars       \
-    V512 _Da, _De, _Di, _Do, _Du; \
-    V512 _ba, _be, _bi, _bo, _bu; \
-    V512 _ga, _ge, _gi, _go, _gu; \
-    V512 _ka, _ke, _ki, _ko, _ku; \
-    V512 _ma, _me, _mi, _mo, _mu; \
-    V512 _sa, _se, _si, _so, _su
+#if defined(__clang__)
 
-/* In-place Theta D computation using 25 state + 5 D + 2 temp registers
- * (avoids keeping both B[5] and D[5] live simultaneously across 32 ZMMs).
- */
-#define KeccakP_ThetaD()                     \
-    do {                                     \
-        V512 _t0, _t1;                       \
-        _Da = XOR5(_ba, _ga, _ka, _ma, _sa); \
-        _De = XOR5(_be, _ge, _ke, _me, _se); \
-        _Di = XOR5(_bi, _gi, _ki, _mi, _si); \
-        _Do = XOR5(_bo, _go, _ko, _mo, _so); \
-        _Du = XOR5(_bu, _gu, _ku, _mu, _su); \
-        _t0 = _Da;                           \
-        _t1 = _De;                           \
-        _Da = XOR(ROL(_De, 1), _Du);         \
-        _De = XOR(ROL(_Di, 1), _t0);         \
-        _t0 = XOR(ROL(_t0, 1), _Do);         \
-        _Du = XOR(ROL(_Du, 1), _Di);         \
-        _Di = XOR(ROL(_Do, 1), _t1);         \
-        _Do = _Du;                           \
-        _Du = _t0;                           \
-    } while (0)
+#    define K8_ROW0(a, e, o, i, u, rn)                           \
+        do {                                                     \
+            s##a = XOR(s##a, d0);                                \
+            t0 = ROL(XOR(s##e, d1), 44);                         \
+            t1 = ROL(XOR(s##o, d2), 43);                         \
+            s##i = ROL(XOR(s##i, d3), 21);                       \
+            s##u = ROL(XOR(s##u, d4), 14);                       \
+            s##e = CHI(t0, t1, s##i);                            \
+            s##o = CHI(t1, s##i, s##u);                          \
+            s##i = CHI(s##i, s##u, s##a);                        \
+            s##u = CHI(s##u, s##a, t0);                          \
+            s##a = XOR(CHI(s##a, t0, t1),                        \
+                       CONST8_64(KeccakF_RoundConstants[(rn)])); \
+        } while (0)
 
-#define KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5) \
-    do {                                           \
-        V512 _t0 = _L1, _t1 = _L2;                 \
-        _L1 = Chi(_L1, _L2, _L3);                  \
-        _L2 = Chi(_L2, _L3, _L4);                  \
-        _L3 = Chi(_L3, _L4, _L5);                  \
-        _L4 = Chi(_L4, _L5, _t0);                  \
-        _L5 = Chi(_L5, _t0, _t1);                  \
-    } while (0)
+#    define K8_ROW(a, e, o, i, u, da, de, do_, di, du, r0, r1, r2, r3, \
+                   r4)                                                 \
+        do {                                                           \
+            t0 = ROL(XOR(s##e, de), (r1));                             \
+            t1 = ROL(XOR(s##o, do_), (r2));                            \
+            s##i = ROL(XOR(s##i, di), (r3));                           \
+            s##u = ROL(XOR(s##u, du), (r4));                           \
+            s##a = ROL(XOR(s##a, da), (r0));                           \
+            s##e = CHI(t0, t1, s##i);                                  \
+            s##o = CHI(t1, s##i, s##u);                                \
+            s##i = CHI(s##i, s##u, s##a);                              \
+            s##u = CHI(s##u, s##a, t0);                                \
+            s##a = CHI(s##a, t0, t1);                                  \
+        } while (0)
 
-#define KeccakP_ChiShift1(_L1, _L2, _L3, _L4, _L5)  \
-    do {                                            \
-        V512 _tmp;                                  \
-        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
-        _tmp = _L1;                                 \
-        _L1 = _L2;                                  \
-        _L2 = _L3;                                  \
-        _L3 = _L4;                                  \
-        _L4 = _L5;                                  \
-        _L5 = _tmp;                                 \
-    } while (0)
+#    define K8_ROUND(a0, a1, a2, a3, a4, b0, b1, b2, b3, b4, p0, p1, p2,  \
+                     p3, p4, e0, e1, e2, e3, e4, f0, f1, f2, f3, f4, rn)  \
+        do {                                                              \
+            d0 = XOR5(s##a0, s##a1, s##a2, s##a3, s##a4);                 \
+            d1 = XOR5(s##b0, s##b1, s##b2, s##b3, s##b4);                 \
+            d2 = XOR5(s##p0, s##p1, s##p2, s##p3, s##p4);                 \
+            d3 = XOR5(s##e0, s##e1, s##e2, s##e3, s##e4);                 \
+            d4 = XOR5(s##f0, s##f1, s##f2, s##f3, s##f4);                 \
+            t0 = d0;                                                      \
+            t1 = d1;                                                      \
+            d0 = XOR(ROL(d1, 1), d4);                                     \
+            d1 = XOR(ROL(d2, 1), t0);                                     \
+            t0 = XOR(ROL(t0, 1), d3);                                     \
+            d4 = XOR(ROL(d4, 1), d2);                                     \
+            d2 = XOR(ROL(d3, 1), t1);                                     \
+            d3 = d4;                                                      \
+            d4 = t0;                                                      \
+            K8_ROW0(a0, b1, p2, e3, f4, (rn));                            \
+            K8_ROW(e0, f1, a2, b3, p4, d3, d4, d0, d1, d2, 28, 20, 3, 45, \
+                   61);                                                   \
+            K8_ROW(b0, p1, e2, f3, a4, d1, d2, d3, d4, d0, 1, 6, 25, 8,   \
+                   18);                                                   \
+            K8_ROW(f0, a1, b2, p3, e4, d4, d0, d1, d2, d3, 27, 36, 10,    \
+                   15, 56);                                               \
+            K8_ROW(p0, e1, f2, a3, b4, d2, d3, d4, d0, d1, 62, 55, 39,    \
+                   41, 2);                                                \
+        } while (0)
 
-#define KeccakP_ChiShift2(_L1, _L2, _L3, _L4, _L5)  \
-    do {                                            \
-        V512 _tmp;                                  \
-        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
-        _tmp = _L1;                                 \
-        _L1 = _L3;                                  \
-        _L3 = _L5;                                  \
-        _L5 = _L2;                                  \
-        _L2 = _L4;                                  \
-        _L4 = _tmp;                                 \
-    } while (0)
+#else /* GCC: 31-ZMM in-place Theta(XOR3) + 2-temp Rho+Chi */
 
-#define KeccakP_ChiShift3(_L1, _L2, _L3, _L4, _L5)  \
-    do {                                            \
-        V512 _tmp;                                  \
-        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
-        _tmp = _L1;                                 \
-        _L1 = _L4;                                  \
-        _L4 = _L2;                                  \
-        _L2 = _L5;                                  \
-        _L5 = _L3;                                  \
-        _L3 = _tmp;                                 \
-    } while (0)
+#    define K8_THETA_COL(a, e, o, i, u, nxt, prv) \
+        do {                                      \
+            ct = ROL(c##nxt, 1);                  \
+            s##a = XOR3(s##a, c##prv, ct);        \
+            s##e = XOR3(s##e, c##prv, ct);        \
+            s##o = XOR3(s##o, c##prv, ct);        \
+            s##i = XOR3(s##i, c##prv, ct);        \
+            s##u = XOR3(s##u, c##prv, ct);        \
+        } while (0)
 
-#define KeccakP_ChiShift4(_L1, _L2, _L3, _L4, _L5)  \
-    do {                                            \
-        V512 _tmp;                                  \
-        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
-        _tmp = _L5;                                 \
-        _L5 = _L4;                                  \
-        _L4 = _L3;                                  \
-        _L3 = _L2;                                  \
-        _L2 = _L1;                                  \
-        _L1 = _tmp;                                 \
-    } while (0)
+#    define K8_ROW0(a, e, o, i, u, rn)                           \
+        do {                                                     \
+            c1 = ROL(s##e, 44);                                  \
+            c2 = ROL(s##o, 43);                                  \
+            s##i = ROL(s##i, 21);                                \
+            s##u = ROL(s##u, 14);                                \
+            s##e = CHI(c1, c2, s##i);                            \
+            s##o = CHI(c2, s##i, s##u);                          \
+            s##i = CHI(s##i, s##u, s##a);                        \
+            s##u = CHI(s##u, s##a, c1);                          \
+            s##a = XOR(CHI(s##a, c1, c2),                        \
+                       CONST8_64(KeccakF_RoundConstants[(rn)])); \
+        } while (0)
 
-#define KeccakP_ThetaRhoPiChiIota0(_L1, _L2, _L3, _L4, _L5, _rc) \
-    do {                                                         \
-        KeccakP_ThetaD();                                        \
-        _L1 = XOR(_L1, _Da);                                     \
-        _L2 = ROL(XOR(_L2, _De), 44);                            \
-        _L3 = ROL(XOR(_L3, _Di), 43);                            \
-        _L4 = ROL(XOR(_L4, _Do), 21);                            \
-        _L5 = ROL(XOR(_L5, _Du), 14);                            \
-        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5);              \
-        _L1 = XOR(_L1, _rc);                                     \
-    } while (0)
+#    define K8_ROW(a, e, o, i, u, r0, r1, r2, r3, r4) \
+        do {                                          \
+            c1 = ROL(s##e, (r1));                     \
+            c2 = ROL(s##o, (r2));                     \
+            s##i = ROL(s##i, (r3));                   \
+            s##u = ROL(s##u, (r4));                   \
+            s##a = ROL(s##a, (r0));                   \
+            s##e = CHI(c1, c2, s##i);                 \
+            s##o = CHI(c2, s##i, s##u);               \
+            s##i = CHI(s##i, s##u, s##a);             \
+            s##u = CHI(s##u, s##a, c1);               \
+            s##a = CHI(s##a, c1, c2);                 \
+        } while (0)
 
-#define KeccakP_ThetaRhoPiChi1(_L1, _L2, _L3, _L4, _L5) \
-    do {                                                \
-        _L1 = ROL(XOR(_L1, _Da), 3);                    \
-        _L2 = ROL(XOR(_L2, _De), 45);                   \
-        _L3 = ROL(XOR(_L3, _Di), 61);                   \
-        _L4 = ROL(XOR(_L4, _Do), 28);                   \
-        _L5 = ROL(XOR(_L5, _Du), 20);                   \
-        KeccakP_ChiShift3(_L1, _L2, _L3, _L4, _L5);     \
-    } while (0)
+#    define K8_ROUND(a0, a1, a2, a3, a4, b0, b1, b2, b3, b4, p0, p1, p2, \
+                     p3, p4, e0, e1, e2, e3, e4, f0, f1, f2, f3, f4, rn) \
+        do {                                                             \
+            c0 = XOR5(s##a0, s##a1, s##a2, s##a3, s##a4);                \
+            c1 = XOR5(s##b0, s##b1, s##b2, s##b3, s##b4);                \
+            c2 = XOR5(s##p0, s##p1, s##p2, s##p3, s##p4);                \
+            c3 = XOR5(s##e0, s##e1, s##e2, s##e3, s##e4);                \
+            c4 = XOR5(s##f0, s##f1, s##f2, s##f3, s##f4);                \
+            K8_THETA_COL(a0, a1, a2, a3, a4, 1, 4);                      \
+            K8_THETA_COL(b0, b1, b2, b3, b4, 2, 0);                      \
+            K8_THETA_COL(p0, p1, p2, p3, p4, 3, 1);                      \
+            K8_THETA_COL(e0, e1, e2, e3, e4, 4, 2);                      \
+            K8_THETA_COL(f0, f1, f2, f3, f4, 0, 3);                      \
+            K8_ROW0(a0, b1, p2, e3, f4, (rn));                           \
+            K8_ROW(e0, f1, a2, b3, p4, 28, 20, 3, 45, 61);               \
+            K8_ROW(b0, p1, e2, f3, a4, 1, 6, 25, 8, 18);                 \
+            K8_ROW(f0, a1, b2, p3, e4, 27, 36, 10, 15, 56);              \
+            K8_ROW(p0, e1, f2, a3, b4, 62, 55, 39, 41, 2);               \
+        } while (0)
 
-#define KeccakP_ThetaRhoPiChi2(_L1, _L2, _L3, _L4, _L5) \
-    do {                                                \
-        _L1 = ROL(XOR(_L1, _Da), 18);                   \
-        _L2 = ROL(XOR(_L2, _De), 1);                    \
-        _L3 = ROL(XOR(_L3, _Di), 6);                    \
-        _L4 = ROL(XOR(_L4, _Do), 25);                   \
-        _L5 = ROL(XOR(_L5, _Du), 8);                    \
-        KeccakP_ChiShift1(_L1, _L2, _L3, _L4, _L5);     \
-    } while (0)
-
-#define KeccakP_ThetaRhoPiChi3(_L1, _L2, _L3, _L4, _L5) \
-    do {                                                \
-        _L1 = ROL(XOR(_L1, _Da), 36);                   \
-        _L2 = ROL(XOR(_L2, _De), 10);                   \
-        _L3 = ROL(XOR(_L3, _Di), 15);                   \
-        _L4 = ROL(XOR(_L4, _Do), 56);                   \
-        _L5 = ROL(XOR(_L5, _Du), 27);                   \
-        KeccakP_ChiShift4(_L1, _L2, _L3, _L4, _L5);     \
-    } while (0)
-
-#define KeccakP_ThetaRhoPiChi4(_L1, _L2, _L3, _L4, _L5) \
-    do {                                                \
-        _L1 = ROL(XOR(_L1, _Da), 41);                   \
-        _L2 = ROL(XOR(_L2, _De), 2);                    \
-        _L3 = ROL(XOR(_L3, _Di), 62);                   \
-        _L4 = ROL(XOR(_L4, _Do), 55);                   \
-        _L5 = ROL(XOR(_L5, _Du), 39);                   \
-        KeccakP_ChiShift2(_L1, _L2, _L3, _L4, _L5);     \
-    } while (0)
-
-#define KeccakP_4rounds(i)                                               \
-    KeccakP_ThetaRhoPiChiIota0(_ba, _ge, _ki, _mo, _su,                  \
-                               CONST8_64(KeccakP1600RoundConstants[i])); \
-    KeccakP_ThetaRhoPiChi1(_ka, _me, _si, _bo, _gu);                     \
-    KeccakP_ThetaRhoPiChi2(_sa, _be, _gi, _ko, _mu);                     \
-    KeccakP_ThetaRhoPiChi3(_ga, _ke, _mi, _so, _bu);                     \
-    KeccakP_ThetaRhoPiChi4(_ma, _se, _bi, _go, _ku);                     \
-                                                                         \
-    KeccakP_ThetaRhoPiChiIota0(                                          \
-        _ba, _me, _gi, _so, _ku,                                         \
-        CONST8_64(KeccakP1600RoundConstants[i + 1]));                    \
-    KeccakP_ThetaRhoPiChi1(_sa, _ke, _bi, _mo, _gu);                     \
-    KeccakP_ThetaRhoPiChi2(_ma, _ge, _si, _ko, _bu);                     \
-    KeccakP_ThetaRhoPiChi3(_ka, _be, _mi, _go, _su);                     \
-    KeccakP_ThetaRhoPiChi4(_ga, _se, _ki, _bo, _mu);                     \
-                                                                         \
-    KeccakP_ThetaRhoPiChiIota0(                                          \
-        _ba, _ke, _si, _go, _mu,                                         \
-        CONST8_64(KeccakP1600RoundConstants[i + 2]));                    \
-    KeccakP_ThetaRhoPiChi1(_ma, _be, _ki, _so, _gu);                     \
-    KeccakP_ThetaRhoPiChi2(_ga, _me, _bi, _ko, _su);                     \
-    KeccakP_ThetaRhoPiChi3(_sa, _ge, _mi, _bo, _ku);                     \
-    KeccakP_ThetaRhoPiChi4(_ka, _se, _gi, _mo, _bu);                     \
-                                                                         \
-    KeccakP_ThetaRhoPiChiIota0(                                          \
-        _ba, _be, _bi, _bo, _bu,                                         \
-        CONST8_64(KeccakP1600RoundConstants[i + 3]));                    \
-    KeccakP_ThetaRhoPiChi1(_ga, _ge, _gi, _go, _gu);                     \
-    KeccakP_ThetaRhoPiChi2(_ka, _ke, _ki, _ko, _ku);                     \
-    KeccakP_ThetaRhoPiChi3(_ma, _me, _mi, _mo, _mu);                     \
-    KeccakP_ThetaRhoPiChi4(_sa, _se, _si, _so, _su)
-
-#define rounds24         \
-    KeccakP_4rounds(0);  \
-    KeccakP_4rounds(4);  \
-    KeccakP_4rounds(8);  \
-    KeccakP_4rounds(12); \
-    KeccakP_4rounds(16); \
-    KeccakP_4rounds(20)
-
-#define copyFromState(pState) \
-    _ba = pState[0];          \
-    _be = pState[1];          \
-    _bi = pState[2];          \
-    _bo = pState[3];          \
-    _bu = pState[4];          \
-    _ga = pState[5];          \
-    _ge = pState[6];          \
-    _gi = pState[7];          \
-    _go = pState[8];          \
-    _gu = pState[9];          \
-    _ka = pState[10];         \
-    _ke = pState[11];         \
-    _ki = pState[12];         \
-    _ko = pState[13];         \
-    _ku = pState[14];         \
-    _ma = pState[15];         \
-    _me = pState[16];         \
-    _mi = pState[17];         \
-    _mo = pState[18];         \
-    _mu = pState[19];         \
-    _sa = pState[20];         \
-    _se = pState[21];         \
-    _si = pState[22];         \
-    _so = pState[23];         \
-    _su = pState[24]
-
-#define copyToState(pState) \
-    pState[0] = _ba;        \
-    pState[1] = _be;        \
-    pState[2] = _bi;        \
-    pState[3] = _bo;        \
-    pState[4] = _bu;        \
-    pState[5] = _ga;        \
-    pState[6] = _ge;        \
-    pState[7] = _gi;        \
-    pState[8] = _go;        \
-    pState[9] = _gu;        \
-    pState[10] = _ka;       \
-    pState[11] = _ke;       \
-    pState[12] = _ki;       \
-    pState[13] = _ko;       \
-    pState[14] = _ku;       \
-    pState[15] = _ma;       \
-    pState[16] = _me;       \
-    pState[17] = _mi;       \
-    pState[18] = _mo;       \
-    pState[19] = _mu;       \
-    pState[20] = _sa;       \
-    pState[21] = _se;       \
-    pState[22] = _si;       \
-    pState[23] = _so;       \
-    pState[24] = _su
+#endif /* __clang__ */
 
 void KeccakP1600times8_PermuteAll_24rounds(void *states)
 {
-    V512 *statesAsLanes = (V512 *)states;
-    int i;
-    KeccakP_DeclareVars;
+    V512 *st = (V512 *)states;
+    V512 s00 = st[0], s10 = st[1], s20 = st[2], s30 = st[3], s40 = st[4];
+    V512 s01 = st[5], s11 = st[6], s21 = st[7], s31 = st[8], s41 = st[9];
+    V512 s02 = st[10], s12 = st[11], s22 = st[12], s32 = st[13],
+         s42 = st[14];
+    V512 s03 = st[15], s13 = st[16], s23 = st[17], s33 = st[18],
+         s43 = st[19];
+    V512 s04 = st[20], s14 = st[21], s24 = st[22], s34 = st[23],
+         s44 = st[24];
+#if defined(__clang__)
+    V512 d0, d1, d2, d3, d4, t0, t1;
+#else
+    V512 ct, c0, c1, c2, c3, c4;
+#endif
 
-    copyFromState(statesAsLanes);
-    for (i = 0; i < 24; i += 4) {
-        KeccakP_4rounds(i);
-    }
-    copyToState(statesAsLanes);
+    /* Pure pi-renaming across 24 rounds (order-24 cycle returns all 25
+     * state registers to their starting positions with zero register
+     * copies). */
+    K8_ROUND(00, 01, 02, 03, 04, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24,
+             30, 31, 32, 33, 34, 40, 41, 42, 43, 44, 0);
+    K8_ROUND(00, 30, 10, 40, 20, 11, 41, 21, 01, 31, 22, 02, 32, 12, 42,
+             33, 13, 43, 23, 03, 44, 24, 04, 34, 14, 1);
+    K8_ROUND(00, 33, 11, 44, 22, 41, 24, 02, 30, 13, 32, 10, 43, 21, 04,
+             23, 01, 34, 12, 40, 14, 42, 20, 03, 31, 2);
+    K8_ROUND(00, 23, 41, 14, 32, 24, 42, 10, 33, 01, 43, 11, 34, 02, 20,
+             12, 30, 03, 21, 44, 31, 04, 22, 40, 13, 3);
+    K8_ROUND(00, 12, 24, 31, 43, 42, 04, 11, 23, 30, 34, 41, 03, 10, 22,
+             21, 33, 40, 02, 14, 13, 20, 32, 44, 01, 4);
+    K8_ROUND(00, 21, 42, 13, 34, 04, 20, 41, 12, 33, 03, 24, 40, 11, 32,
+             02, 23, 44, 10, 31, 01, 22, 43, 14, 30, 5);
+    K8_ROUND(00, 02, 04, 01, 03, 20, 22, 24, 21, 23, 40, 42, 44, 41, 43,
+             10, 12, 14, 11, 13, 30, 32, 34, 31, 33, 6);
+    K8_ROUND(00, 10, 20, 30, 40, 22, 32, 42, 02, 12, 44, 04, 14, 24, 34,
+             11, 21, 31, 41, 01, 33, 43, 03, 13, 23, 7);
+    K8_ROUND(00, 11, 22, 33, 44, 32, 43, 04, 10, 21, 14, 20, 31, 42, 03,
+             41, 02, 13, 24, 30, 23, 34, 40, 01, 12, 8);
+    K8_ROUND(00, 41, 32, 23, 14, 43, 34, 20, 11, 02, 31, 22, 13, 04, 40,
+             24, 10, 01, 42, 33, 12, 03, 44, 30, 21, 9);
+    K8_ROUND(00, 24, 43, 12, 31, 34, 03, 22, 41, 10, 13, 32, 01, 20, 44,
+             42, 11, 30, 04, 23, 21, 40, 14, 33, 02, 10);
+    K8_ROUND(00, 42, 34, 21, 13, 03, 40, 32, 24, 11, 01, 43, 30, 22, 14,
+             04, 41, 33, 20, 12, 02, 44, 31, 23, 10, 11);
+    K8_ROUND(00, 04, 03, 02, 01, 40, 44, 43, 42, 41, 30, 34, 33, 32, 31,
+             20, 24, 23, 22, 21, 10, 14, 13, 12, 11, 12);
+    K8_ROUND(00, 20, 40, 10, 30, 44, 14, 34, 04, 24, 33, 03, 23, 43, 13,
+             22, 42, 12, 32, 02, 11, 31, 01, 21, 41, 13);
+    K8_ROUND(00, 22, 44, 11, 33, 14, 31, 03, 20, 42, 23, 40, 12, 34, 01,
+             32, 04, 21, 43, 10, 41, 13, 30, 02, 24, 14);
+    K8_ROUND(00, 32, 14, 41, 23, 31, 13, 40, 22, 04, 12, 44, 21, 03, 30,
+             43, 20, 02, 34, 11, 24, 01, 33, 10, 42, 15);
+    K8_ROUND(00, 43, 31, 24, 12, 13, 01, 44, 32, 20, 21, 14, 02, 40, 33,
+             34, 22, 10, 03, 41, 42, 30, 23, 11, 04, 16);
+    K8_ROUND(00, 34, 13, 42, 21, 01, 30, 14, 43, 22, 02, 31, 10, 44, 23,
+             03, 32, 11, 40, 24, 04, 33, 12, 41, 20, 17);
+    K8_ROUND(00, 03, 01, 04, 02, 30, 33, 31, 34, 32, 10, 13, 11, 14, 12,
+             40, 43, 41, 44, 42, 20, 23, 21, 24, 22, 18);
+    K8_ROUND(00, 40, 30, 20, 10, 33, 23, 13, 03, 43, 11, 01, 41, 31, 21,
+             44, 34, 24, 14, 04, 22, 12, 02, 42, 32, 19);
+    K8_ROUND(00, 44, 33, 22, 11, 23, 12, 01, 40, 34, 41, 30, 24, 13, 02,
+             14, 03, 42, 31, 20, 32, 21, 10, 04, 43, 20);
+    K8_ROUND(00, 14, 23, 32, 41, 12, 21, 30, 44, 03, 24, 33, 42, 01, 10,
+             31, 40, 04, 13, 22, 43, 02, 11, 20, 34, 21);
+    K8_ROUND(00, 31, 12, 43, 24, 21, 02, 33, 14, 40, 42, 23, 04, 30, 11,
+             13, 44, 20, 01, 32, 34, 10, 41, 22, 03, 22);
+    K8_ROUND(00, 13, 21, 34, 42, 02, 10, 23, 31, 44, 04, 12, 20, 33, 41,
+             01, 14, 22, 30, 43, 03, 11, 24, 32, 40, 23);
+
+    st[0] = s00;
+    st[1] = s10;
+    st[2] = s20;
+    st[3] = s30;
+    st[4] = s40;
+    st[5] = s01;
+    st[6] = s11;
+    st[7] = s21;
+    st[8] = s31;
+    st[9] = s41;
+    st[10] = s02;
+    st[11] = s12;
+    st[12] = s22;
+    st[13] = s32;
+    st[14] = s42;
+    st[15] = s03;
+    st[16] = s13;
+    st[17] = s23;
+    st[18] = s33;
+    st[19] = s43;
+    st[20] = s04;
+    st[21] = s14;
+    st[22] = s24;
+    st[23] = s34;
+    st[24] = s44;
 }
