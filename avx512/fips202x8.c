@@ -152,20 +152,17 @@ static inline void transpose4x8_store32(uint8_t *o0, uint8_t *o1,
 
 static inline void store1x8_u64(uint8_t *o0, uint8_t *o1, uint8_t *o2,
                                 uint8_t *o3, uint8_t *o4, uint8_t *o5,
-                                uint8_t *o6, uint8_t *o7, __m512i v)
+                                uint8_t *o6, uint8_t *o7, const __m512i *v)
 {
-    __m128d t = _mm_castsi128_pd(_mm512_castsi512_si128(v));
-    _mm_storel_pd((__attribute__((__may_alias__)) double *)o0, t);
-    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o1, t);
-    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 1));
-    _mm_storel_pd((__attribute__((__may_alias__)) double *)o2, t);
-    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o3, t);
-    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 2));
-    _mm_storel_pd((__attribute__((__may_alias__)) double *)o4, t);
-    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o5, t);
-    t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(v, 3));
-    _mm_storel_pd((__attribute__((__may_alias__)) double *)o6, t);
-    _mm_storeh_pd((__attribute__((__may_alias__)) double *)o7, t);
+    const uint8_t *p = (const uint8_t *)v;
+    memcpy(o0, p + 0, 8);
+    memcpy(o1, p + 8, 8);
+    memcpy(o2, p + 16, 8);
+    memcpy(o3, p + 24, 8);
+    memcpy(o4, p + 32, 8);
+    memcpy(o5, p + 40, 8);
+    memcpy(o6, p + 48, 8);
+    memcpy(o7, p + 56, 8);
 }
 
 static void keccakx8_squeezeblocks(uint8_t *out0, uint8_t *out1,
@@ -187,7 +184,7 @@ static void keccakx8_squeezeblocks(uint8_t *out0, uint8_t *out1,
         if (r == SHAKE256_RATE) {
             store1x8_u64(out0 + 128, out1 + 128, out2 + 128, out3 + 128,
                          out4 + 128, out5 + 128, out6 + 128, out7 + 128,
-                         s[16]);
+                         &s[16]);
         } else {
             transpose4x8_store32(out0 + 128, out1 + 128, out2 + 128,
                                  out3 + 128, out4 + 128, out5 + 128,
@@ -195,7 +192,7 @@ static void keccakx8_squeezeblocks(uint8_t *out0, uint8_t *out1,
                                  s[18], s[19]);
             store1x8_u64(out0 + 160, out1 + 160, out2 + 160, out3 + 160,
                          out4 + 160, out5 + 160, out6 + 160, out7 + 160,
-                         s[20]);
+                         &s[20]);
         }
         out0 += r;
         out1 += r;
@@ -267,7 +264,7 @@ void shake256x8_squeezeblock_contig(uint8_t *dst, keccakx8_state *state)
         dst + 2 * SHAKE256_RATE + 128, dst + 3 * SHAKE256_RATE + 128,
         dst + 4 * SHAKE256_RATE + 128, dst + 5 * SHAKE256_RATE + 128,
         dst + 6 * SHAKE256_RATE + 128, dst + 7 * SHAKE256_RATE + 128,
-        s[16]);
+        &s[16]);
 }
 
 void shake128x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
@@ -400,7 +397,6 @@ static inline void extract_lo4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
     size_t nwords = nbytes >> 3;
     size_t tail = nbytes & 7u;
     size_t w = 0;
-    __m128d t;
 
     for (; w + 4 <= nwords; w += 4) {
         __m256i v0, v1, v2, v3;
@@ -415,28 +411,18 @@ static inline void extract_lo4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
         _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
     }
     for (; w < nwords; ++w) {
-        t = _mm_castsi128_pd(_mm512_castsi512_si128(s[w]));
-        _mm_storel_pd((__attribute__((__may_alias__)) double *)&o0[8 * w],
-                      t);
-        _mm_storeh_pd((__attribute__((__may_alias__)) double *)&o1[8 * w],
-                      t);
-        t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[w], 1));
-        _mm_storel_pd((__attribute__((__may_alias__)) double *)&o2[8 * w],
-                      t);
-        _mm_storeh_pd((__attribute__((__may_alias__)) double *)&o3[8 * w],
-                      t);
+        const uint8_t *p = (const uint8_t *)&s[w];
+        memcpy(o0 + 8 * w, p + 0, 8);
+        memcpy(o1 + 8 * w, p + 8, 8);
+        memcpy(o2 + 8 * w, p + 16, 8);
+        memcpy(o3 + 8 * w, p + 24, 8);
     }
     if (tail) {
-        __m128i lo = _mm512_castsi512_si128(s[nwords]);
-        __m128i hi = _mm512_extracti64x2_epi64(s[nwords], 1);
-        uint64_t v0 = (uint64_t)_mm_cvtsi128_si64(lo);
-        uint64_t v1 = (uint64_t)_mm_extract_epi64(lo, 1);
-        uint64_t v2 = (uint64_t)_mm_cvtsi128_si64(hi);
-        uint64_t v3 = (uint64_t)_mm_extract_epi64(hi, 1);
-        memcpy(o0 + 8 * nwords, &v0, tail);
-        memcpy(o1 + 8 * nwords, &v1, tail);
-        memcpy(o2 + 8 * nwords, &v2, tail);
-        memcpy(o3 + 8 * nwords, &v3, tail);
+        const uint8_t *p = (const uint8_t *)&s[nwords];
+        memcpy(o0 + 8 * nwords, p + 0, tail);
+        memcpy(o1 + 8 * nwords, p + 8, tail);
+        memcpy(o2 + 8 * nwords, p + 16, tail);
+        memcpy(o3 + 8 * nwords, p + 24, tail);
     }
 }
 
@@ -447,7 +433,6 @@ static inline void extract_hi4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
     size_t nwords = nbytes >> 3;
     size_t tail = nbytes & 7u;
     size_t w = 0;
-    __m128d t;
 
     for (; w + 4 <= nwords; w += 4) {
         __m256i v0, v1, v2, v3;
@@ -462,28 +447,18 @@ static inline void extract_hi4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
         _mm256_storeu_si256((__m256i *)(o3 + 8 * w), v3);
     }
     for (; w < nwords; ++w) {
-        t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[w], 2));
-        _mm_storel_pd((__attribute__((__may_alias__)) double *)&o0[8 * w],
-                      t);
-        _mm_storeh_pd((__attribute__((__may_alias__)) double *)&o1[8 * w],
-                      t);
-        t = _mm_castsi128_pd(_mm512_extracti64x2_epi64(s[w], 3));
-        _mm_storel_pd((__attribute__((__may_alias__)) double *)&o2[8 * w],
-                      t);
-        _mm_storeh_pd((__attribute__((__may_alias__)) double *)&o3[8 * w],
-                      t);
+        const uint8_t *p = (const uint8_t *)&s[w];
+        memcpy(o0 + 8 * w, p + 32, 8);
+        memcpy(o1 + 8 * w, p + 40, 8);
+        memcpy(o2 + 8 * w, p + 48, 8);
+        memcpy(o3 + 8 * w, p + 56, 8);
     }
     if (tail) {
-        __m128i lo = _mm512_extracti64x2_epi64(s[nwords], 2);
-        __m128i hi = _mm512_extracti64x2_epi64(s[nwords], 3);
-        uint64_t v0 = (uint64_t)_mm_cvtsi128_si64(lo);
-        uint64_t v1 = (uint64_t)_mm_extract_epi64(lo, 1);
-        uint64_t v2 = (uint64_t)_mm_cvtsi128_si64(hi);
-        uint64_t v3 = (uint64_t)_mm_extract_epi64(hi, 1);
-        memcpy(o0 + 8 * nwords, &v0, tail);
-        memcpy(o1 + 8 * nwords, &v1, tail);
-        memcpy(o2 + 8 * nwords, &v2, tail);
-        memcpy(o3 + 8 * nwords, &v3, tail);
+        const uint8_t *p = (const uint8_t *)&s[nwords];
+        memcpy(o0 + 8 * nwords, p + 32, tail);
+        memcpy(o1 + 8 * nwords, p + 40, tail);
+        memcpy(o2 + 8 * nwords, p + 48, tail);
+        memcpy(o3 + 8 * nwords, p + 56, tail);
     }
 }
 
