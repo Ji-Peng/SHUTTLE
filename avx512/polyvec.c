@@ -130,6 +130,7 @@ _Static_assert(
  * matching shuttle_xof_stream_of() -- so dst[stream_idx] gets lane k's
  * bytes, which the N-way primitive guarantees equals the scalar xof over
  * nonces[stream]. */
+#    if !defined(SHA3_MODE)
 static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
                             const uint8_t *const nonces[XOF_STREAMS],
                             size_t nonce_len, size_t block_len,
@@ -157,7 +158,8 @@ static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
         }
     }
 }
-#endif /* USE_AVX512_XOF_NWAY && __AVX512F__ */
+#    endif /* !SHA3_MODE */
+#endif     /* USE_AVX512_XOF_NWAY && __AVX512F__ */
 
 /* ===================================================================== *
  *  Local little-endian byte helpers (data-independent schedule)         *
@@ -430,6 +432,91 @@ static void uniform_reject_chunk(uniform_stream *us, uint16_t *dst,
     (void)cnt;
 }
 
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \
+    defined(SHA3_MODE)
+/* SHA3_MODE ExpandA: tight initial SHAKE128 block count per lane (3 for
+ * 128, 4 for 256, 7 for 512 -- capped by UNIFORM_DRAW/168 so
+ * test_shortfall still forces continuation squeezes).  SHUTTLE-512 needs
+ * 1130 B/lane on average (sd 15.3 B), so 7 blocks (1176 B) covers 99.87%
+ * of lanes without wasting 2 extra blocks (4 8-way perms) per call.  A
+ * lane that exhausts its initial buffer extracts its live Keccak state
+ * directly from the 8-way state and squeezes 168-byte blocks scalar with
+ * no re-absorb or fast-forward. */
+#    define EXPAND_A_SHA3_DRAW_BLKS \
+        ((size_t)UNIFORM_DRAW / (size_t)SHAKE128_RATE)
+#    if SHUTTLE_MODE == 512
+#        define EXPAND_A_SHA3_BLOCKS \
+            (EXPAND_A_SHA3_DRAW_BLKS > 7u ? 7u : EXPAND_A_SHA3_DRAW_BLKS)
+#    else
+#        define EXPAND_A_SHA3_BLOCKS EXPAND_A_SHA3_DRAW_BLKS
+#    endif
+
+typedef struct {
+    const uint8_t *src;
+    size_t pos;
+    size_t avail;
+    const keccakx8_state *st8;
+    unsigned lane;
+    int ctx_ready;
+    keccak_state ctx;
+    uint8_t extra[SHAKE128_RATE];
+} expand_a_sha3_lane;
+
+#    if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#    endif
+static void
+expand_a_sha3_refill(expand_a_sha3_lane *ls)
+{
+    if (!ls->ctx_ready) {
+        uint64_t tmp[8];
+        unsigned w;
+        for (w = 0; w < 25; w++) {
+            _mm512_storeu_si512(tmp, ls->st8->s[w]);
+            ls->ctx.s[w] = tmp[ls->lane];
+        }
+        ls->ctx.pos = SHAKE128_RATE;
+        ls->ctx_ready = 1;
+    }
+    shake128_squeezeblocks(ls->extra, 1, &ls->ctx);
+    ls->src = ls->extra;
+    ls->pos = 0;
+    ls->avail = SHAKE128_RATE;
+}
+
+static void uniform_reject_chunk_sha3(expand_a_sha3_lane *ls,
+                                      uint16_t *dst, size_t count)
+{
+    const uint32_t mask = (1u << DQ_BITS) - 1u;
+    size_t cnt = 0;
+
+    while (cnt < count) {
+        size_t incap = (ls->avail - ls->pos) >> 1;
+#    if defined(USE_AVX512_SAMPLER) && defined(__AVX512F__)
+        if (incap >= 32 && cnt + 32 <= count) {
+            size_t consumed = uniform_reject_block_avx512(
+                dst, &cnt, count, ls->src + ls->pos, incap);
+            ls->pos += consumed << 1;
+            if (consumed != 0)
+                continue;
+        }
+#    else
+        (void)incap;
+#    endif
+        {
+            uint16_t a;
+            do {
+                if (ls->pos + (size_t)BQ > ls->avail)
+                    expand_a_sha3_refill(ls);
+                a = (uint16_t)get_le_masked(ls->src + ls->pos, BQ, mask);
+                ls->pos += BQ;
+            } while (a >= (uint16_t)Q);
+            dst[cnt++] = a;
+        }
+    }
+}
+#endif /* USE_AVX512_XOF_NWAY && __AVX512F__ && SHA3_MODE */
+
 /* ===================================================================== *
  *  ExpandA (DS 0x02, xof128, 16 lanes; A_gen direct in NTT domain)     *
  * ===================================================================== */
@@ -451,7 +538,67 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                    "EM*ELL*n must split into 16 lanes");
     _Static_assert(sizeof(poly16) == 2 * N, "poly16 flat layout");
 
-#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
+#if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \
+    defined(SHA3_MODE)
+    /* Gather-free, stack-local 8-way SHAKE128 ExpandA: 2 passes of 8
+     * lanes, squeezing EXPAND_A_SHA3_BLOCKS blocks/lane directly into an
+     * L1-resident stack buffer and consuming each pass immediately. */
+    {
+        uint8_t hdr[SEEDBYTES + 8];
+        uint8_t buf[8][EXPAND_A_SHA3_BLOCKS * SHAKE128_RATE];
+        keccakx8_state st;
+        const __m512i zero = _mm512_setzero_si512();
+        const __m512i rbit = _mm512_set1_epi64((long long)(1ULL << 63));
+        const unsigned hdr_words = (unsigned)(SEEDBYTES / 8 + 1);
+        unsigned pass, k, w;
+
+        _Static_assert((SEEDBYTES % 8) == 0 &&
+                           (SEEDBYTES / 8 + 1) < (SHAKE128_RATE / 8) &&
+                           XOF_STREAMS == 16 && BQ == 2,
+                       "ExpandA SHA3 broadcast absorb invariants");
+        memset(hdr, 0, sizeof(hdr));
+        hdr[0] = DS_EXPAND_A;
+        memcpy(hdr + 1, seedA, SEEDBYTES);
+        hdr[3 + SEEDBYTES] = 0x1Fu;
+
+        for (pass = 0; pass < 2; pass++) {
+            long long base = (long long)(pass * 8u);
+            for (w = 0; w < hdr_words; w++) {
+                st.s[w] =
+                    _mm512_set1_epi64((long long)load_le64(hdr + 8 * w));
+            }
+            st.s[SEEDBYTES / 8] = _mm512_or_si512(
+                st.s[SEEDBYTES / 8],
+                _mm512_set_epi64((base + 7) << 8, (base + 6) << 8,
+                                 (base + 5) << 8, (base + 4) << 8,
+                                 (base + 3) << 8, (base + 2) << 8,
+                                 (base + 1) << 8, (base + 0) << 8));
+            for (w = hdr_words; w < SHAKE128_RATE / 8 - 1; w++)
+                st.s[w] = zero;
+            st.s[SHAKE128_RATE / 8 - 1] = rbit;
+            for (w = SHAKE128_RATE / 8; w < 25; w++)
+                st.s[w] = zero;
+
+            shake128x8_squeezeblocks(buf[0], buf[1], buf[2], buf[3],
+                                     buf[4], buf[5], buf[6], buf[7],
+                                     EXPAND_A_SHA3_BLOCKS, &st);
+
+            for (k = 0; k < 8; k++) {
+                expand_a_sha3_lane ls;
+                t = pass * 8u + k;
+                ls.src = buf[k];
+                ls.pos = 0;
+                ls.avail = sizeof(buf[k]);
+                ls.st8 = &st;
+                ls.lane = k;
+                ls.ctx_ready = 0;
+                uniform_reject_chunk_sha3(&ls, abar + (size_t)t * wa, wa);
+                uniform_reject_chunk_sha3(&ls, hbar + (size_t)t * wh, wh);
+            }
+        }
+        return;
+    }
+#elif defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
     /* N-WAY BATCHED INITIAL FILL: draw the refill==0 FIRST SLICE
      * (UNIFORM_DRAW bytes) of all XOF_STREAMS lanes N-at-a-time (16-way
      * SM3 = 1 pass / 8-way SHAKE = 2 passes), byte-exact to 16 sequential
