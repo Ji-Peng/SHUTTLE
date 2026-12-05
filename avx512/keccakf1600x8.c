@@ -51,7 +51,6 @@ typedef __m512i V512;
     FIPS202X8_NAMESPACE(KeccakP1600times8_PermuteAll_24rounds)
 
 #define KeccakP_DeclareVars       \
-    V512 _Ba, _Be, _Bi, _Bo, _Bu; \
     V512 _Da, _De, _Di, _Do, _Du; \
     V512 _ba, _be, _bi, _bo, _bu; \
     V512 _ga, _ge, _gi, _go, _gu; \
@@ -59,60 +58,137 @@ typedef __m512i V512;
     V512 _ma, _me, _mi, _mo, _mu; \
     V512 _sa, _se, _si, _so, _su
 
-#define KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Bb1, _Bb2, _Bb3, \
-                              _Bb4, _Bb5, _Rr1, _Rr2, _Rr3, _Rr4, _Rr5)  \
-    _Bb1 = XOR(_L1, _Da);                                                \
-    _Bb2 = XOR(_L2, _De);                                                \
-    _Bb3 = XOR(_L3, _Di);                                                \
-    _Bb4 = XOR(_L4, _Do);                                                \
-    _Bb5 = XOR(_L5, _Du);                                                \
-    if (_Rr1 != 0)                                                       \
-        _Bb1 = ROL(_Bb1, _Rr1);                                          \
-    _Bb2 = ROL(_Bb2, _Rr2);                                              \
-    _Bb3 = ROL(_Bb3, _Rr3);                                              \
-    _Bb4 = ROL(_Bb4, _Rr4);                                              \
-    _Bb5 = ROL(_Bb5, _Rr5);                                              \
-    _L1 = Chi(_Ba, _Be, _Bi);                                            \
-    _L2 = Chi(_Be, _Bi, _Bo);                                            \
-    _L3 = Chi(_Bi, _Bo, _Bu);                                            \
-    _L4 = Chi(_Bo, _Bu, _Ba);                                            \
-    _L5 = Chi(_Bu, _Ba, _Be);
+/* In-place Theta D computation using 25 state + 5 D + 2 temp registers
+ * (avoids keeping both B[5] and D[5] live simultaneously across 32 ZMMs).
+ */
+#define KeccakP_ThetaD()                     \
+    do {                                     \
+        V512 _t0, _t1;                       \
+        _Da = XOR5(_ba, _ga, _ka, _ma, _sa); \
+        _De = XOR5(_be, _ge, _ke, _me, _se); \
+        _Di = XOR5(_bi, _gi, _ki, _mi, _si); \
+        _Do = XOR5(_bo, _go, _ko, _mo, _so); \
+        _Du = XOR5(_bu, _gu, _ku, _mu, _su); \
+        _t0 = _Da;                           \
+        _t1 = _De;                           \
+        _Da = XOR(ROL(_De, 1), _Du);         \
+        _De = XOR(ROL(_Di, 1), _t0);         \
+        _t0 = XOR(ROL(_t0, 1), _Do);         \
+        _Du = XOR(ROL(_Du, 1), _Di);         \
+        _Di = XOR(ROL(_Do, 1), _t1);         \
+        _Do = _Du;                           \
+        _Du = _t0;                           \
+    } while (0)
 
-#define KeccakP_ThetaRhoPiChiIota0(_L1, _L2, _L3, _L4, _L5, _rc)       \
-    _Ba = XOR5(_ba, _ga, _ka, _ma, _sa); /* Theta effect */            \
-    _Be = XOR5(_be, _ge, _ke, _me, _se);                               \
-    _Bi = XOR5(_bi, _gi, _ki, _mi, _si);                               \
-    _Bo = XOR5(_bo, _go, _ko, _mo, _so);                               \
-    _Bu = XOR5(_bu, _gu, _ku, _mu, _su);                               \
-    _Da = ROL(_Be, 1);                                                 \
-    _De = ROL(_Bi, 1);                                                 \
-    _Di = ROL(_Bo, 1);                                                 \
-    _Do = ROL(_Bu, 1);                                                 \
-    _Du = ROL(_Ba, 1);                                                 \
-    _Da = XOR(_Da, _Bu);                                               \
-    _De = XOR(_De, _Ba);                                               \
-    _Di = XOR(_Di, _Be);                                               \
-    _Do = XOR(_Do, _Bi);                                               \
-    _Du = XOR(_Du, _Bo);                                               \
-    KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Ba, _Be, _Bi, _Bo, \
-                          _Bu, 0, 44, 43, 21, 14);                     \
-    _L1 = XOR(_L1, _rc) /* Iota */
+#define KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5) \
+    do {                                           \
+        V512 _t0 = _L1, _t1 = _L2;                 \
+        _L1 = Chi(_L1, _L2, _L3);                  \
+        _L2 = Chi(_L2, _L3, _L4);                  \
+        _L3 = Chi(_L3, _L4, _L5);                  \
+        _L4 = Chi(_L4, _L5, _t0);                  \
+        _L5 = Chi(_L5, _t0, _t1);                  \
+    } while (0)
 
-#define KeccakP_ThetaRhoPiChi1(_L1, _L2, _L3, _L4, _L5)                \
-    KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Bi, _Bo, _Bu, _Ba, \
-                          _Be, 3, 45, 61, 28, 20)
+#define KeccakP_ChiShift1(_L1, _L2, _L3, _L4, _L5)  \
+    do {                                            \
+        V512 _tmp;                                  \
+        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
+        _tmp = _L1;                                 \
+        _L1 = _L2;                                  \
+        _L2 = _L3;                                  \
+        _L3 = _L4;                                  \
+        _L4 = _L5;                                  \
+        _L5 = _tmp;                                 \
+    } while (0)
 
-#define KeccakP_ThetaRhoPiChi2(_L1, _L2, _L3, _L4, _L5)                \
-    KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Bu, _Ba, _Be, _Bi, \
-                          _Bo, 18, 1, 6, 25, 8)
+#define KeccakP_ChiShift2(_L1, _L2, _L3, _L4, _L5)  \
+    do {                                            \
+        V512 _tmp;                                  \
+        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
+        _tmp = _L1;                                 \
+        _L1 = _L3;                                  \
+        _L3 = _L5;                                  \
+        _L5 = _L2;                                  \
+        _L2 = _L4;                                  \
+        _L4 = _tmp;                                 \
+    } while (0)
 
-#define KeccakP_ThetaRhoPiChi3(_L1, _L2, _L3, _L4, _L5)                \
-    KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Be, _Bi, _Bo, _Bu, \
-                          _Ba, 36, 10, 15, 56, 27)
+#define KeccakP_ChiShift3(_L1, _L2, _L3, _L4, _L5)  \
+    do {                                            \
+        V512 _tmp;                                  \
+        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
+        _tmp = _L1;                                 \
+        _L1 = _L4;                                  \
+        _L4 = _L2;                                  \
+        _L2 = _L5;                                  \
+        _L5 = _L3;                                  \
+        _L3 = _tmp;                                 \
+    } while (0)
 
-#define KeccakP_ThetaRhoPiChi4(_L1, _L2, _L3, _L4, _L5)                \
-    KeccakP_ThetaRhoPiChi(_L1, _L2, _L3, _L4, _L5, _Bo, _Bu, _Ba, _Be, \
-                          _Bi, 41, 2, 62, 55, 39)
+#define KeccakP_ChiShift4(_L1, _L2, _L3, _L4, _L5)  \
+    do {                                            \
+        V512 _tmp;                                  \
+        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5); \
+        _tmp = _L5;                                 \
+        _L5 = _L4;                                  \
+        _L4 = _L3;                                  \
+        _L3 = _L2;                                  \
+        _L2 = _L1;                                  \
+        _L1 = _tmp;                                 \
+    } while (0)
+
+#define KeccakP_ThetaRhoPiChiIota0(_L1, _L2, _L3, _L4, _L5, _rc) \
+    do {                                                         \
+        KeccakP_ThetaD();                                        \
+        _L1 = XOR(_L1, _Da);                                     \
+        _L2 = ROL(XOR(_L2, _De), 44);                            \
+        _L3 = ROL(XOR(_L3, _Di), 43);                            \
+        _L4 = ROL(XOR(_L4, _Do), 21);                            \
+        _L5 = ROL(XOR(_L5, _Du), 14);                            \
+        KeccakP_ChiShift0(_L1, _L2, _L3, _L4, _L5);              \
+        _L1 = XOR(_L1, _rc);                                     \
+    } while (0)
+
+#define KeccakP_ThetaRhoPiChi1(_L1, _L2, _L3, _L4, _L5) \
+    do {                                                \
+        _L1 = ROL(XOR(_L1, _Da), 3);                    \
+        _L2 = ROL(XOR(_L2, _De), 45);                   \
+        _L3 = ROL(XOR(_L3, _Di), 61);                   \
+        _L4 = ROL(XOR(_L4, _Do), 28);                   \
+        _L5 = ROL(XOR(_L5, _Du), 20);                   \
+        KeccakP_ChiShift3(_L1, _L2, _L3, _L4, _L5);     \
+    } while (0)
+
+#define KeccakP_ThetaRhoPiChi2(_L1, _L2, _L3, _L4, _L5) \
+    do {                                                \
+        _L1 = ROL(XOR(_L1, _Da), 18);                   \
+        _L2 = ROL(XOR(_L2, _De), 1);                    \
+        _L3 = ROL(XOR(_L3, _Di), 6);                    \
+        _L4 = ROL(XOR(_L4, _Do), 25);                   \
+        _L5 = ROL(XOR(_L5, _Du), 8);                    \
+        KeccakP_ChiShift1(_L1, _L2, _L3, _L4, _L5);     \
+    } while (0)
+
+#define KeccakP_ThetaRhoPiChi3(_L1, _L2, _L3, _L4, _L5) \
+    do {                                                \
+        _L1 = ROL(XOR(_L1, _Da), 36);                   \
+        _L2 = ROL(XOR(_L2, _De), 10);                   \
+        _L3 = ROL(XOR(_L3, _Di), 15);                   \
+        _L4 = ROL(XOR(_L4, _Do), 56);                   \
+        _L5 = ROL(XOR(_L5, _Du), 27);                   \
+        KeccakP_ChiShift4(_L1, _L2, _L3, _L4, _L5);     \
+    } while (0)
+
+#define KeccakP_ThetaRhoPiChi4(_L1, _L2, _L3, _L4, _L5) \
+    do {                                                \
+        _L1 = ROL(XOR(_L1, _Da), 41);                   \
+        _L2 = ROL(XOR(_L2, _De), 2);                    \
+        _L3 = ROL(XOR(_L3, _Di), 62);                   \
+        _L4 = ROL(XOR(_L4, _Do), 55);                   \
+        _L5 = ROL(XOR(_L5, _Du), 39);                   \
+        KeccakP_ChiShift2(_L1, _L2, _L3, _L4, _L5);     \
+    } while (0)
 
 #define KeccakP_4rounds(i)                                               \
     KeccakP_ThetaRhoPiChiIota0(_ba, _ge, _ki, _mo, _su,                  \
@@ -211,9 +287,12 @@ typedef __m512i V512;
 void KeccakP1600times8_PermuteAll_24rounds(void *states)
 {
     V512 *statesAsLanes = (V512 *)states;
+    int i;
     KeccakP_DeclareVars;
 
     copyFromState(statesAsLanes);
-    rounds24;
+    for (i = 0; i < 24; i += 4) {
+        KeccakP_4rounds(i);
+    }
     copyToState(statesAsLanes);
 }
