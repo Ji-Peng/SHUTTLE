@@ -176,14 +176,12 @@ int unpack_com(poly *comY_h, poly *comY_0,
  * bits), reconstructed as z = 2^b * Q + R with NO modular reduction and
  *       table span N_sym * 2^b < Q;
  *   (3) every decoded hint is in [0, H_h) (range-CHECK then reject, NEVER
- *       reduced mod H_h);
- *   (4) byte-for-byte re-encode check: re-encoding the recovered (z1, h)
- *       must reproduce the exact consumed length and exact bytes
- *       rp[0..consumed).
- *  Together with the trailing-zero check on
- * rp[consumed..RANS_RESERVED_BYTES) and bit-bijective seedC and z-low
- * blocks, any accepted byte string is guaranteed byte-for-byte equal to
- * pack_sig(seedC, z1, hint).
+ *       reduced mod H_h).
+ *  Given the rANS table properties verified by check-rans-canon, decoding
+ *  is the exact inverse of encoding on accepted containers.  Together with
+ *  the trailing-zero check on rp[consumed..RANS_RESERVED_BYTES) and
+ *  bit-bijective seedC and z-low blocks, any accepted byte string is
+ *  guaranteed byte-for-byte equal to pack_sig(seedC, z1, hint).
  */
 
 /* RAW (un-rANS'd) packers.  pack_sig_raw never fails. */

@@ -2,10 +2,11 @@
 #
 #   make                 # build all test binaries for all modes -> out/
 #   make check           # build + run every test for every mode (assert exit 0)
-#   make tables          # regenerate all @@AUTOGEN@@ regions from ../tools
-#   make check-consts    # reproducibility/drift gate (re-run generators, cmp)
+#   make tables          # regenerate all @@AUTOGEN@@ regions from ../tools (+ check-rans-canon)
+#   make check-consts    # reproducibility/drift gate (re-run generators, cmp, check-rans-canon)
 #   make check-warn      # ref pedantic+Werror warning gate
 #   make check-ydist     # SampleY 10^8-sample distribution gate
+#   make check-rans-canon# exhaustive rANS table/decoder canonicity gate (also in check/tables/check-consts)
 #   make speed speed_txt profile profile_txt   # benchmarks (sources land later)
 #   make ct-scan         # constant-time scan
 #   make clean
@@ -24,7 +25,7 @@ MODES ?= 128 256 512
 # Test suite: t_params + test_xof (XOF build-verify), t_reduce + test_ntt
 # (reduce/NTT), test_pack (poly arith + all (de)serialization), and the rest.
 TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt test_pack test_sampler test_approx test_samplers \
-         test_shortfall test_irs test_rounding test_rans test_sign test_msg_len test_api_bounds test_kat
+         test_shortfall test_irs test_rounding test_rans test_rans_canon test_sign test_msg_len test_api_bounds test_kat
 CC    ?= gcc
 
 # Exact NGCC Reference flags: pure ISO C99, NO asm/intrinsics,
@@ -144,7 +145,8 @@ tables:
 	  && python3 gen_ntt_ref_consts.py \
 	  && python3 gen_rcdt.py && python3 gen_approx_exp_poly.py && python3 gen_approx_log_poly.py \
 	  && python3 gen_irs_consts.py && python3 gen_rounding.py \
-	  && python3 gen_rans_tables.py && python3 SigSize.py
+	  && RANS_CANON_DEFERRED=1 python3 gen_rans_tables.py && python3 SigSize.py
+	@$(MAKE) --no-print-directory check-rans-canon
 	@echo "tables: regenerated params + bounds + ntt_ref + rcdt + approx + irs + rounding + rans"
 
 # Reproducible-constants drift gate (SEPARATE from `tables`).  Back up each
@@ -208,7 +210,7 @@ check-consts:
 	@echo "== irs.c (gen_irs_consts.py) + rounding_consts.h (gen_rounding.py) + rans.{h,c} (gen_rans_tables.py+SigSize.py) =="
 	@cp irs.c $(BINDIR)/irs.bak; cp ../tools/rounding_consts.h $(BINDIR)/rnd.bak; cp rans.h $(BINDIR)/rans.bak; cp rans.c $(BINDIR)/rans_c.bak
 	@( cd ../tools && python3 gen_irs_consts.py >/dev/null 2>&1 && python3 gen_rounding.py >/dev/null 2>&1 \
-	     && python3 gen_rans_tables.py >/dev/null 2>&1 && python3 SigSize.py >/dev/null 2>&1 ) \
+	     && RANS_CANON_DEFERRED=1 python3 gen_rans_tables.py >/dev/null 2>&1 && python3 SigSize.py >/dev/null 2>&1 ) \
 	  || { echo "  FAIL: irs/rounding/rans generator error"; exit 1; }
 	@cmp -s irs.c $(BINDIR)/irs.bak && echo "  PASS: irs.c (2r^2 ln2 const) reproducible" \
 	  || { echo "  FAIL: irs.c drift"; exit 1; }
@@ -219,6 +221,10 @@ check-consts:
 	@cmp -s rans.c $(BINDIR)/rans_c.bak && echo "  PASS: rans.c (static const dsym tables) reproducible" \
 	  || { echo "  FAIL: rans.c drift"; exit 1; }
 	@rm -f $(BINDIR)/irs.bak $(BINDIR)/rnd.bak $(BINDIR)/rans.bak $(BINDIR)/rans_c.bak
+	@echo "== rANS canonicity gate (check-rans-canon) =="
+	@$(MAKE) --no-print-directory check-rans-canon >/dev/null 2>&1 \
+	  && echo "  PASS: check-rans-canon (rANS tables canonical)" \
+	  || { echo "  FAIL: check-rans-canon"; exit 1; }
 	@echo "check-consts: all generated constants reproducible"
 
 # Reference warning gate: the ref build MUST be clean under -Werror -Wpedantic
@@ -272,7 +278,8 @@ check-ydist:
 # rANS container canonicity gate: exhaustive check that every decode step
 # inverts the encoder step on the whole state range and that the decoder
 # accepts only encoder outputs (the injectivity that strong unforgeability
-# needs); about a minute per mode, so not part of `check`.
+# needs).  Included in `check`, and run mandatorily by `tables`,
+# `check-consts`, and `tools/gen_rans_tables.py`.
 check-rans-canon:
 	@$(MAKE) --no-print-directory check TESTS=test_rans_canon MODE=$(MODE) \
 	  MODES="$(MODES)" BINDIR=$(BINDIR)

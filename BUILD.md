@@ -30,7 +30,7 @@ The mandated perf flags carry `-std=c99 -Wpedantic`, which warns on `__m256i`, i
 
 ## Reproducible constants
 
-Every runtime constant lives in an `@@AUTOGEN:<name>@@ BEGIN/END` region inside a hand-written header, emitted by a `tools/gen_*.py` generator with an audit log in `tools/log/`. `make tables` regenerates all regions; `make check-consts` re-runs the generators and `cmp`s against the committed bytes (drift gate). `gen_params.py` (derived NTT/mask/size constants) and `gen_bounds.py` (integer squared-norm thresholds) both write `params.h` and `tools/log/{params,bounds}_derivation.txt`. No magic numbers.
+Every runtime constant lives in an `@@AUTOGEN:<name>@@ BEGIN/END` region inside a hand-written header, emitted by a `tools/gen_*.py` generator with an audit log in `tools/log/`. `make tables` regenerates all regions and runs the mandatory `check-rans-canon` gate on the regenerated rANS tables (also run directly by `tools/gen_rans_tables.py`, by `make check-consts`, and by `make -C ref check`); `make check-consts` re-runs the generators and `cmp`s against the committed bytes (drift gate). `gen_params.py` (derived NTT/mask/size constants) and `gen_bounds.py` (integer squared-norm thresholds) both write `params.h` and `tools/log/{params,bounds}_derivation.txt`. No magic numbers.
 
 ## Open placeholders (all pinned; kept for provenance)
 

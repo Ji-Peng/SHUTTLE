@@ -15,6 +15,14 @@ multiply-by-reciprocal (RCP/RSH/BIAS) for the division-free encoder and an
 M-entry val->slot SLOT lookup for the O(1) decoder; verify_sym checks
 RCP == plain divide over the encoder's x range.
 
+Mandatory canonicity gate: because sigDecode relies on the rANS table
+properties for container canonicity without a runtime re-encode check,
+regenerating the tables (any non-`--dry-run` invocation) runs
+`make -C ref check-rans-canon` and fails on error.  `ref/Makefile`'s
+`tables` and `check-consts` targets set `RANS_CANON_DEFERRED=1` while
+running `SigSize.py` immediately afterward, then run `check-rans-canon`
+on the final `ref/rans.{h,c}`.
+
 Examples:
   # Legacy 10-bit (byte-identical to committed ref/rans.{h,c}):
   python3 gen_rans_tables.py
@@ -26,6 +34,8 @@ Examples:
 import argparse
 import os
 import random
+import subprocess
+import sys
 
 import autogen
 import rans_model
@@ -354,6 +364,15 @@ def main(argv=None):
     print("Patched @@AUTOGEN:rans_dsym@@ in %s" % rans_c_path)
     print("  reciprocal tables (RCP/RSH/BIAS) self-check: PASS (x/freq exact)")
     print("  audit log: tools/log/rans_tables.txt")
+    if not os.environ.get("RANS_CANON_DEFERRED"):
+        ref_dir = os.path.normpath(os.path.join(here, "..", "ref"))
+        print("\nRunning mandatory canonicity gate: make -C %s check-rans-canon"
+              % ref_dir)
+        res = subprocess.run(["make", "-C", ref_dir, "check-rans-canon"])
+        if res.returncode != 0:
+            sys.stderr.write("ERROR: check-rans-canon failed after "
+                             "regenerating rANS tables\n")
+            return res.returncode
     return 0
 
 

@@ -2696,9 +2696,10 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
  *     byte in [bp, in_len) to be zero, and stores bp in *consumed.
  * Returns 0 on success; -1 on ANY non-canonical condition (initial-state
  * range, truncation, non-terminal end state, trailing bytes / non-zero
- * padding).  The hint range-check and byte-for-byte re-encode check live
- * in pack_sig/unpack_sig (packing.c).  Outputs are NOT cleared on failure
- * here; the wrapper clears them. */
+ * padding).  The hint range-check lives in unpack_sig (packing.c);
+ * container canonicity follows from these decoder checks and the table
+ * properties verified by check-rans-canon.  Outputs are NOT cleared on
+ * failure here; the wrapper clears them. */
 int shuttle_rans_decode(int32_t *q0, int32_t *qs, int32_t *h, size_t nq0,
                         size_t nqs, size_t nh, const uint8_t *in,
                         size_t in_len, size_t *consumed);

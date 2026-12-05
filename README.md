@@ -152,7 +152,7 @@ make -C ref tables
 make -C ref check-consts
 ```
 
-`make tables` regenerates the derived parameter and bound constants, the NTT roots and constant tables, the sampler distribution tables, the fixed-point exp/log polynomial kernels, the IRS test constant, the rounding constants, and the rANS frequency/reciprocal tables. `make check-consts` re-runs each generator into a scratch copy and byte-compares against the committed header, failing on any drift; it also re-runs the quad-precision verifiers that prove the exp and log kernels meet their precision targets. This makes the entire constant surface auditable: a reviewer can regenerate everything from scratch and confirm bit-for-bit identity with what ships.
+`make tables` regenerates the derived parameter and bound constants, the NTT roots and constant tables, the sampler distribution tables, the fixed-point exp/log polynomial kernels, the IRS test constant, the rounding constants, and the rANS frequency/reciprocal tables, and then runs the mandatory `make -C ref check-rans-canon` gate (which also runs when invoking `tools/gen_rans_tables.py` directly, during `make -C ref check-consts`, and as part of `make -C ref check`) to prove that decoding is the exact inverse of encoding on accepted rANS containers across the full state range. `make check-consts` re-runs each generator into a scratch copy and byte-compares against the committed header, failing on any drift; it also re-runs the quad-precision verifiers that prove the exp and log kernels meet their precision targets and the `check-rans-canon` gate. This makes the entire constant surface auditable: a reviewer can regenerate everything from scratch and confirm bit-for-bit identity with what ships.
 
 ## Security audit
 

@@ -642,7 +642,6 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
     const uint8_t *p = sig;
     int i;
     int32_t q0[SIG_NQ0], qs[SIG_NQS], hh[SIG_NH];
-    uint8_t recom[RANS_RESERVED_BYTES];
     uint32_t fail = 0;
 
     /* (1) seedC verbatim. */
@@ -661,18 +660,26 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
      *     z1 low-bit block is in 1-to-1 correspondence with its bytes.
      *   - For the fixed symbol count SIG_NQ0 + SIG_NQS + SIG_NH,
      *     shuttle_rans_decode checks initial states in [RANS_L,
-     * 256*RANS_L), decodes exactly that many symbols stopping at byte
-     * cursor `consumed <= RANS_RESERVED_BYTES`, checks terminal states ==
-     *     RANS_L, and verifies every padding byte rp[consumed..RESERVED)
-     *     is 0x00.  Because each rANS decode step is the exact inverse of
-     *     enc_put on [RANS_L, 256*RANS_L), `consumed` is uniquely pinned
-     *     even if the final encoded byte of com is 0x00.
-     *   - Step (5) re-encodes the recovered (z1, h) and requires
-     *     relen == consumed and memcmp(recom, rp, consumed) == 0.
-     * Combined with the zero-padding check on [consumed, RESERVED),
-     * unpack_sig accepts `sig` ONLY if `sig` is byte-for-byte identical
+     *     256*RANS_L), decodes exactly that many symbols stopping at byte
+     *     cursor `consumed <= RANS_RESERVED_BYTES`, checks terminal
+     *     states == RANS_L, and verifies every padding byte in
+     *     rp[consumed..RANS_RESERVED_BYTES) is 0x00.
+     *   - Given the table properties verified by check-rans-canon
+     *     (consistent FREQ/CDF/SLOT and packed decode entries with decode
+     *     biases 0..freq-1, and an encoder reciprocal step that equals
+     *     exact division on the full post-renormalisation state range and
+     *     is inverted by the decode step), decoding is the exact inverse
+     *     of encoding on accepted containers: each decode step uniquely
+     *     determines the prior state and the number of renormalisation
+     *     bytes read, so walking back from terminal states == RANS_L
+     *     uniquely pins `consumed` and every byte of rp[0..consumed),
+     *     even if the final encoded byte is 0x00.
+     * Combined with the zero-padding check on
+     * [consumed, RANS_RESERVED_BYTES), the coding-support width invariant
+     * (N_sym * 2^b < Q), and the hint range check into [0, H_h),
+     * unpack_sig accepts `sig` only if `sig` is byte-for-byte identical
      * to pack_sig(seedC, z1, h); hence unpack_sig is injective on all
-     * accepted signatures. */
+     * accepted signatures without a separate re-encode pass. */
     const uint8_t *rp = p;
     size_t consumed = 0;
     if (shuttle_rans_decode(q0, qs, hh, SIG_NQ0, SIG_NQS, SIG_NH, rp,
@@ -710,23 +717,5 @@ int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
         p += (RANS_ZS_LO_PACKEDBYTES / ELL);
     }
 
-    /* (5) Byte-for-byte re-encode injectivity check: re-encode (z1, h)
-     * and verify exact match with rp[0..consumed) (padding bytes
-     * [consumed, RANS_RESERVED_BYTES) were already verified zero in
-     * shuttle_rans_decode, and any mismatch here rejects). */
-    /* The symbols pack_sig would gather from (z1, h) are exactly the
-     * decoded (q0, qs, hh): z1 = 2^b*head + low with 0 <= low < 2^b, so
-     * the arithmetic shift z1 >> b returns head, and h is hh verbatim.
-     * Re-encoding the decoded arrays therefore re-encodes pack_sig's
-     * symbol sequence without the gather pass. */
-    {
-        size_t relen;
-        if (shuttle_rans_encode(recom, &relen, RANS_RESERVED_BYTES, q0, qs,
-                                hh, SIG_NQ0, SIG_NQS, SIG_NH) != 0 ||
-            relen != consumed || memcmp(recom, rp, consumed) != 0) {
-            sig_clear_outputs(z1, h);
-            return -1;
-        }
-    }
     return 0;
 }
