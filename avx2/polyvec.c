@@ -92,9 +92,15 @@
  * the refill nonce/rc bookkeeping in exactly one place and matters not at
  * all for throughput.
  */
-#if defined(USE_AVX2_XOF_NWAY) && defined(__AVX2__)
+#if defined(SAMPLE_Y_AVX2_STREAM) && defined(__AVX2__)
 #    define SHUTTLE_XOF_DECLARE_AVX2 1
 #    include "symmetric.h" /* xof_ctx_avx2, xof128/256_avx2_init/squeeze */
+#    if defined(SHA3_MODE)
+#        include "fips202.h"
+#    endif
+#endif
+
+#if defined(USE_AVX2_XOF_NWAY) && defined(__AVX2__)
 
 /* At most XOF_STREAMS/XOF_LANES_AVX2 N-way passes cover the 16 logical
  * streams (2 for 8-way SM3, 4 for 4-way SHAKE).  XOF_STREAMS is a multiple
@@ -891,10 +897,126 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 
 /* ===================================================================== *
  *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
- * ===================================================================== */
+ * ===================================================================== *
+ * Under SAMPLE_Y_AVX2_STREAM, the SAMPLE_Y_LANES sub-streams are split
+ * across two N-way AVX2 contexts (2 x 4-way SHAKE256 in SHA3_MODE,
+ * 2 x 8-way SM3 XOF in NGCC default mode) and squeezed in alternating
+ * half-units (4 x 136 = 544 B in SHA3_MODE, 8 x 128 = 1024 B in NGCC
+ * mode), producing the identical lane-major byte sequence while avoiding
+ * an unused second-half permutation when the final mini-batch finishes in
+ * the first half-unit. */
+#if defined(SAMPLE_Y_AVX2_STREAM) && defined(__AVX2__)
+#    define SAMPLE_Y_HALF_LANES (SAMPLE_Y_LANES / 2)
+#    define SAMPLE_Y_HALF_UNIT_BYTES \
+        (SAMPLE_Y_HALF_LANES * SAMPLE_Y_LANE_UNIT_BYTES)
+_Static_assert(SAMPLE_Y_HALF_LANES == XOF_LANES_AVX2,
+               "SampleY half-unit lane count matches XOF_LANES_AVX2");
+_Static_assert(2 * sizeof(xof_ctx_avx2) <=
+                   sizeof(((sample_y_stream *)0)->nway_opaque),
+               "sample_y_stream nway_opaque fits two xof_ctx_avx2 states");
+
+#    if defined(SHA3_MODE)
+static inline void shake256x4_extract_rate136(uint8_t *dst,
+                                              const keccakx4_state *st)
+{
+    uint64_t w16[4];
+    int i, l;
+
+    for (i = 0; i < 16; i += 4) {
+        __m256i t0 = _mm256_unpacklo_epi64(st->s[i + 0], st->s[i + 1]);
+        __m256i t1 = _mm256_unpackhi_epi64(st->s[i + 0], st->s[i + 1]);
+        __m256i t2 = _mm256_unpacklo_epi64(st->s[i + 2], st->s[i + 3]);
+        __m256i t3 = _mm256_unpackhi_epi64(st->s[i + 2], st->s[i + 3]);
+        _mm256_storeu_si256(
+            (__m256i *)(dst + 0 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * i),
+            _mm256_permute2x128_si256(t0, t2, 0x20));
+        _mm256_storeu_si256(
+            (__m256i *)(dst + 1 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * i),
+            _mm256_permute2x128_si256(t1, t3, 0x20));
+        _mm256_storeu_si256(
+            (__m256i *)(dst + 2 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * i),
+            _mm256_permute2x128_si256(t0, t2, 0x31));
+        _mm256_storeu_si256(
+            (__m256i *)(dst + 3 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * i),
+            _mm256_permute2x128_si256(t1, t3, 0x31));
+    }
+    _mm256_storeu_si256((__m256i *)w16, st->s[16]);
+    for (l = 0; l < 4; l++) {
+        memcpy(dst + l * SAMPLE_Y_LANE_UNIT_BYTES + 128, &w16[l], 8);
+    }
+    shuttle_zeroize(w16, sizeof(w16));
+}
+
+/* Permute both 4-lane states together with round-interleaved f1600x4x2 and
+ * write one full 1088-byte (8 x 136 B) lane-major SampleY unit to `dst`.
+ */
+static inline void shake256x4x2_squeeze_unit(uint8_t *dst,
+                                             keccakx4_state st[2])
+{
+    f1600x4x2(st[0].s, st[1].s, KeccakF_RoundConstants);
+    shake256x4_extract_rate136(dst, &st[0]);
+    shake256x4_extract_rate136(dst + SAMPLE_Y_HALF_UNIT_BYTES, &st[1]);
+}
+#    endif
+#endif
+
 void sample_y_stream_init(sample_y_stream *ys,
                           const uint8_t seedY[SECRETSEEDBYTES])
 {
+#if defined(SAMPLE_Y_AVX2_STREAM) && defined(__AVX2__)
+#    if defined(SHA3_MODE)
+    /* Gather-free broadcast absorb of 0x08 || seedY || LE8(j) into two
+     * 4-way Keccak states (st[0] for j = 0..3, st[1] for j = 4..7). */
+    uint8_t blk[SHAKE256_RATE];
+    keccakx4_state *st = (keccakx4_state *)(void *)ys->nway_opaque;
+    int i;
+
+    _Static_assert((SECRETSEEDBYTES % 8) == 0 &&
+                       (2 + SECRETSEEDBYTES) < SHAKE256_RATE,
+                   "SampleY SHAKE256 input fits one block with aligned j");
+    memset(blk, 0, sizeof(blk));
+    blk[0] = DS_SAMPLE_Y;
+    memcpy(blk + 1, seedY, SECRETSEEDBYTES);
+    blk[2 + SECRETSEEDBYTES] = 0x1Fu;
+    blk[SHAKE256_RATE - 1] |= 0x80u;
+    for (i = 0; i < SHAKE256_RATE / 8; i++) {
+        __m256i w = _mm256_set1_epi64x((long long)load_le64(blk + 8 * i));
+        st[0].s[i] = w;
+        st[1].s[i] = w;
+    }
+    st[0].s[SECRETSEEDBYTES / 8] = _mm256_or_si256(
+        st[0].s[SECRETSEEDBYTES / 8],
+        _mm256_set_epi64x(3LL << 8, 2LL << 8, 1LL << 8, 0LL));
+    st[1].s[SECRETSEEDBYTES / 8] = _mm256_or_si256(
+        st[1].s[SECRETSEEDBYTES / 8],
+        _mm256_set_epi64x(7LL << 8, 6LL << 8, 5LL << 8, 4LL << 8));
+    for (i = SHAKE256_RATE / 8; i < 25; i++) {
+        st[0].s[i] = _mm256_setzero_si256();
+        st[1].s[i] = _mm256_setzero_si256();
+    }
+    shuttle_zeroize(blk, sizeof(blk));
+#    else
+    uint8_t nonces[SAMPLE_Y_LANES][1 + SECRETSEEDBYTES + 1];
+    xof_ctx_avx2 *st = (xof_ctx_avx2 *)(void *)ys->nway_opaque;
+    unsigned h, k;
+
+    for (h = 0; h < 2u; h++) {
+        const uint8_t *ptrs[XOF_LANES_AVX2];
+        for (k = 0; k < (unsigned)XOF_LANES_AVX2; k++) {
+            unsigned j = h * (unsigned)XOF_LANES_AVX2 + k;
+            nonces[j][0] = DS_SAMPLE_Y;
+            memcpy(nonces[j] + 1, seedY, SECRETSEEDBYTES);
+            nonces[j][1 + SECRETSEEDBYTES] = (uint8_t)j;
+            ptrs[k] = nonces[j];
+        }
+        xof256_avx2_init(&st[h], ptrs, sizeof(nonces[0]));
+    }
+    shuttle_zeroize(nonces, sizeof(nonces));
+#    endif
+    ys->next_lane = 0;
+    ys->pos = 0;
+    ys->avail = 0;
+#else
     uint8_t in[1 + SECRETSEEDBYTES + 1];
     unsigned j;
     in[0] = DS_SAMPLE_Y;
@@ -907,10 +1029,60 @@ void sample_y_stream_init(sample_y_stream *ys,
     ys->next_lane = 0;
     ys->pos = 0;
     ys->avail = 0;
+#endif
 }
 
 void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
 {
+#if defined(SAMPLE_Y_AVX2_STREAM) && defined(__AVX2__)
+#    if defined(SHA3_MODE)
+    while (ys->avail < need) {
+        uint8_t *dst;
+        if (ys->pos + ys->avail + (size_t)SAMPLE_Y_UNIT_BYTES >
+            sizeof(ys->buf)) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
+        }
+        dst = ys->buf + ys->pos + ys->avail;
+        {
+            PROF_START(ts);
+            shake256x4x2_squeeze_unit(
+                dst, (keccakx4_state *)(void *)ys->nway_opaque);
+            PROF_SQ(SAMPLE_Y_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
+        }
+        ys->avail += SAMPLE_Y_UNIT_BYTES;
+    }
+#    else
+    while (ys->avail < need) {
+        uint8_t *dst;
+        if (ys->pos + ys->avail + (size_t)SAMPLE_Y_HALF_UNIT_BYTES >
+            sizeof(ys->buf)) {
+            if (ys->avail)
+                memmove(ys->buf, ys->buf + ys->pos, ys->avail);
+            ys->pos = 0;
+        }
+        dst = ys->buf + ys->pos + ys->avail;
+        {
+            PROF_START(ts);
+            xof_ctx_avx2 *st = (xof_ctx_avx2 *)(void *)ys->nway_opaque;
+            uint8_t *outp[XOF_LANES_AVX2];
+            unsigned k;
+            for (k = 0; k < (unsigned)XOF_LANES_AVX2; k++) {
+                outp[k] =
+                    dst + (size_t)k * (size_t)SAMPLE_Y_LANE_UNIT_BYTES;
+            }
+            xof256_avx2_squeeze(&st[ys->next_lane], outp,
+                                SAMPLE_Y_LANE_UNIT_BYTES);
+            PROF_SQ(SAMPLE_Y_HALF_UNIT_BYTES);
+            PROF_STOP(PT_G_SHAKE, ts);
+        }
+        ys->next_lane ^= 1u;
+        ys->avail += SAMPLE_Y_HALF_UNIT_BYTES;
+    }
+#    endif
+#else
     while (ys->avail < need) {
         if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
             sizeof(ys->buf)) {
@@ -928,6 +1100,7 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);
         ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
+#endif
 }
 
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
@@ -937,11 +1110,14 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     const size_t sign_bytes = (total + 7u) / 8u;
     size_t coefcnt = 0;
     size_t batches = 0;
+    gauss_pool pool;
+    int exhausted;
+#if defined(PROF_TIME) || defined(PROF_RAND) || \
+    !(defined(USE_AVX2_SAMPLER) && defined(__AVX2__))
     int32_t x[GAUSS_BATCH];
     uint8_t yv[GAUSS_BATCH];
     uint64_t thr[GAUSS_BATCH];
-    gauss_pool pool;
-    int exhausted;
+#endif
 
     if (total > (size_t)KVEC * (size_t)N)
         return 1;
@@ -965,6 +1141,12 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
         batch = ys->buf + ys->pos;
 
+#if !(defined(PROF_TIME) || defined(PROF_RAND)) && \
+    defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
+        consumed = gauss_minibatch_avx2(dst, &coefcnt, total, batch, signs,
+                                        &pool);
+        (void)consumed;
+#else
         {
             PROF_START(tb);
             sampler_sigma2(x, batch, &pool);
@@ -992,6 +1174,7 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
             (void)consumed;
             PROF_STOP(PT_G_FINAL, tf);
         }
+#endif
 
         ys->pos += SAMPLE_Y_BATCH_BYTES;
         ys->avail -= SAMPLE_Y_BATCH_BYTES;
@@ -1000,9 +1183,12 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
 
     exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
+#if defined(PROF_TIME) || defined(PROF_RAND) || \
+    !(defined(USE_AVX2_SAMPLER) && defined(__AVX2__))
     shuttle_zeroize(x, sizeof(x));
     shuttle_zeroize(yv, sizeof(yv));
     shuttle_zeroize(thr, sizeof(thr));
+#endif
     shuttle_zeroize(&pool, sizeof(pool));
     return exhausted;
 }

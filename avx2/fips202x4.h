@@ -46,6 +46,11 @@ typedef struct {
 #    define f1600x4 FIPS202X4_NAMESPACE(f1600x4)
 void f1600x4(__m256i *s, const uint64_t *rc);
 
+/* Two independent 4-lane Keccak-f[1600] permutations interleaved round by
+ * round so out-of-order execution overlaps their dependency chains. */
+#    define f1600x4x2 FIPS202X4_NAMESPACE(f1600x4x2)
+void f1600x4x2(__m256i *a, __m256i *b, const uint64_t *rc);
+
 #    define shake128x4_absorb_once \
         FIPS202X4_NAMESPACE(shake128x4_absorb_once)
 void shake128x4_absorb_once(keccakx4_state *state, const uint8_t *in0,

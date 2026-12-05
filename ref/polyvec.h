@@ -120,11 +120,21 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
 #    else
 #        define SAMPLE_Y_NWAY_U64S 336
 #    endif
+#elif defined(USE_AVX2_XOF_NWAY) || defined(USE_AVX2_SAMPLER)
+#    define SAMPLE_Y_AVX2_STREAM 1
+#    if defined(SHA3_MODE)
+#        define SAMPLE_Y_NWAY_U64S 200
+#    else
+#        define SAMPLE_Y_NWAY_U64S 336
+#    endif
 #endif
 
 typedef struct {
 #if defined(USE_AVX512_XOF_NWAY)
     uint64_t nway_opaque[SAMPLE_Y_NWAY_U64S] __attribute__((aligned(64)));
+#elif defined(SAMPLE_Y_AVX2_STREAM)
+    uint64_t nway_opaque[SAMPLE_Y_NWAY_U64S] __attribute__((aligned(32)));
+    unsigned next_lane;
 #else
     xof_ctx lanes[SAMPLE_Y_LANES];
     unsigned next_lane;

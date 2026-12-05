@@ -317,6 +317,10 @@ typedef struct {
     uint32_t cb[SAMPLE_Y_POOL_S_WORDS];
     uint32_t ctc[SAMPLE_Y_POOL_S_WORDS];
 #endif
+#if defined(USE_AVX2_SAMPLER)
+    uint32_t t_lo[SAMPLE_Y_POOL_T_WORDS];
+    uint32_t t_hi[SAMPLE_Y_POOL_T_WORDS];
+#endif
     uint32_t cnt_s, cnt_t, exhausted;
 } gauss_pool;
 
@@ -372,6 +376,12 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
 int gauss_minibatch_avx512(int32_t *r, size_t *coefcnt, size_t len,
                            const uint8_t *batch, const uint8_t *signs,
                            gauss_pool *pool);
+#endif
+
+#if defined(USE_AVX2_SAMPLER)
+int gauss_minibatch_avx2(int32_t *r, size_t *coefcnt, size_t len,
+                         const uint8_t *batch, const uint8_t *signs,
+                         gauss_pool *pool);
 #endif
 
 #endif /* SHUTTLE_SAMPLER_H */
