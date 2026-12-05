@@ -316,8 +316,6 @@ typedef struct {
 #if defined(USE_AVX512_SAMPLER) || defined(USE_AVX2_SAMPLER)
     uint32_t cb[SAMPLE_Y_POOL_S_WORDS];
     uint32_t ctc[SAMPLE_Y_POOL_S_WORDS];
-#endif
-#if defined(USE_AVX2_SAMPLER)
     uint32_t t_lo[SAMPLE_Y_POOL_T_WORDS];
     uint32_t t_hi[SAMPLE_Y_POOL_T_WORDS];
 #endif
