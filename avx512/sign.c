@@ -101,6 +101,10 @@
 #include "reduce.h"
 #include "rounding.h"
 #include "symmetric.h" /* xof256_init/_squeeze, xof_ctx */
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512F__)
+#    include "fips202x8.h"
+#endif
 #include "test/prof.h" /* PROF_* probes -- all ((void)0) unless PROF_TIME/PROF_RAND */
 #include "zeroize.h"
 
@@ -240,6 +244,42 @@ static void hash_ch(
     xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
 #endif
 }
+
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512F__)
+/* Compute HashCh (seedC) and IRS coins together: the four HashCh tree
+ * leaves occupy lanes 0..3 and the four IRS coin streams occupy lanes
+ * 4..7 of one 8-way Keccak state, cutting 4->2 (128), 5->3 (256) and
+ * 8->4 (512) 8-way permutations per signing attempt. */
+static void hash_ch_and_irs(
+    uint8_t seedC[CHALLENGESEEDBYTES], uint8_t coins[IRS_COIN_BYTES],
+    const uint8_t encbuf[1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES],
+    const uint8_t seed_y[SECRETSEEDBYTES])
+{
+    struct {
+        uint8_t root[1 + SHAKE256_LANES * TREE_CV_BYTES];
+        xof_ctx ctx;
+    } s;
+    uint8_t *dig[SHAKE256_LANES];
+    unsigned i;
+
+    _Static_assert(TREE_CH_CHUNK >= SHAKE256_RATE - 2,
+                   "HashCh leaf chunk must fill at least block 0");
+    _Static_assert((SECRETSEEDBYTES % 8) == 0 &&
+                       (3 + SECRETSEEDBYTES) < SHAKE256_RATE,
+                   "IRS seed_y input must fit one SHAKE256 block");
+
+    for (i = 0; i < SHAKE256_LANES; i++)
+        dig[i] = s.root + 1 + (size_t)i * TREE_CV_BYTES;
+    s.root[0] = DS_HASH_CH;
+    shake256_hash_ch_and_irs_x8(
+        dig, TREE_CV_BYTES, DS_HASH_CH_LEAF, encbuf + 1, TREE_CH_CHUNK,
+        coins, IRS_LANE_BYTES, DS_IRS, seed_y, SECRETSEEDBYTES);
+    xof256_init(&s.ctx, s.root, sizeof s.root);
+    xof256_squeeze(&s.ctx, seedC, CHALLENGESEEDBYTES);
+    shuttle_zeroize(&s, sizeof s);
+}
+#endif
 
 /* ===================================================================== *
  *  Local constant-time + small helpers                                  *
@@ -698,14 +738,23 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         }
 
         /* Steps h-i: seed_c = HashCh(EncodeCom(w_h, w_0) || mu) (0x04);
-         * c = SampleC(seed_c) (0x07, weight tau, all +1). */
+         * c = SampleC(seed_c) (0x07, weight tau, all +1).  Under SHA3
+         * AVX-512, HashCh's 4 leaves share one 8-way Keccak call with the
+         * 4 IRS coin streams (both depend only on public encbuf / seedY).
+         */
         PROF_CTX(PC_CHALLENGE);
         {
             PROF_START(t_ch);
             encode_com_vec(sec.encbuf + 1, sec.comY_h, &sec.comY_0);
             memcpy(sec.encbuf + 1 + ENCODECOM_VEC_BYTES, mu,
                    CHALLENGESEEDBYTES);
+#if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+    defined(__AVX512F__)
+            hash_ch_and_irs(sec.seedC, sec.irs_coin, sec.encbuf,
+                            sec.seedY);
+#else
             hash_ch(sec.seedC, sec.encbuf);
+#endif
             sample_c(&sec.c, sec.seedC);
             PROF_STOP(PT_CHALLENGE, t_ch);
         }
@@ -715,7 +764,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_IRS);
         {
             PROF_START(t_irs);
+#if !(defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
+      defined(__AVX512F__))
             irs_coins(sec.irs_coin, sec.seedY);
+#endif
 
             /* NOTE: passes y (uncompressed), NOT y'. */
             reject_sample(sec.irs_coin, sec.z_tilde, sec.y, &sec.c,

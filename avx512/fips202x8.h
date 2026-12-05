@@ -74,4 +74,13 @@ void shake256x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
                 const uint8_t *in5, const uint8_t *in6, const uint8_t *in7,
                 size_t inlen);
 
+#define shake256_hash_ch_and_irs_x8 \
+    FIPS202X8_NAMESPACE(shake256_hash_ch_and_irs_x8)
+void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
+                                 size_t ch_diglen, uint8_t ch_leaf_tag,
+                                 const uint8_t *ch_in, size_t ch_chunk,
+                                 uint8_t *irs_coins, size_t irs_lane_bytes,
+                                 uint8_t irs_tag, const uint8_t *seed_y,
+                                 size_t seed_y_len);
+
 #endif /* SHUTTLE_FIPS202X8_H */
