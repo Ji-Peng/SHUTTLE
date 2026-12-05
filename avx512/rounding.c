@@ -396,6 +396,36 @@ static void poly_to_ntt_dom(poly16 *out, const poly *in)
 }
 
 #ifdef SHUTTLE_ROUNDING_SIMD
+/* poly_to_ntt_dom_small: poly_to_ntt_dom for the signer's compressed mask
+ * y' only, whose coefficients satisfy |y'| < q.  On (-q, q) freeze is
+ * x + (q if x < 0), one masked add per lane instead of the full Barrett.
+ *
+ * Range: SampleY emits z = WIDE_K*x + y with x a count over the
+ * WIDE_RCDT_LEN-entry table (x <= WIDE_RCDT_LEN) and 0 <= y < WIDE_K, then
+ * a sign, so |z| <= WIDE_K*(WIDE_RCDT_LEN + 1) - 1; CompressY divides by
+ * an alpha >= 1 with rounding, which never increases |z|.  The static
+ * assertion below pins |z| < q.  Verify keeps poly_to_ntt_dom (its z1
+ * comes from the signature and only has the decode-side bound). */
+_Static_assert((int64_t)WIDE_K *(WIDE_RCDT_LEN + 1) - 1 < (int64_t)Q,
+               "SampleY output must lie in (-q, q)");
+_Static_assert(ALPHA_1 >= 1 && ALPHA_S >= 1 && ALPHA_E >= 1,
+               "CompressY divisors never enlarge a coefficient");
+static void poly_to_ntt_dom_small(poly16 *out, const poly *in)
+{
+    const __m512i vq = _mm512_set1_epi32((int)Q);
+    unsigned k;
+    for (k = 0; k < N; k += 16) {
+        __m512i x = _mm512_loadu_si512((const void *)&in->coeffs[k]);
+        __mmask16 neg = _mm512_movepi32_mask(x);
+        x = _mm512_mask_add_epi32(x, neg, x, vq);
+        _mm256_storeu_si256((__m256i *)&out->coeffs[k],
+                            _mm512_cvtepi32_epi16(x));
+    }
+    poly_ntt_simd(out);
+}
+#endif
+
+#ifdef SHUTTLE_ROUNDING_SIMD
 /* import_cached: lay a CANONICAL (ref bit-reversed) cached NTT operand
  * into the AVX backend-native slot order via nttunpack (shuffle-only, no
  * butterflies).  Called once per cached operand per mat_mul (== once per
@@ -564,9 +594,15 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
 
     {
         PROF_START(t_fwd);
+#ifdef SHUTTLE_ROUNDING_SIMD
+        poly_to_ntt_dom_small(&sec.x0h, &yp[0]);
+        for (j = 0; j < ELL; ++j)
+            poly_to_ntt_dom_small(&sec.xsh[j], &yp[1 + j]);
+#else
         poly_to_ntt_dom(&sec.x0h, &yp[0]);
         for (j = 0; j < ELL; ++j)
             poly_to_ntt_dom(&sec.xsh[j], &yp[1 + j]);
+#endif
         PROF_STOP(PT_NTT_FWD, t_fwd);
     }
 

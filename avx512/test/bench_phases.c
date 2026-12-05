@@ -73,6 +73,7 @@ enum {
     PH_COMMIT,
     PH_C_IMPORT,
     PH_C_FWD,
+    PH_C_FWDNTT,
     PH_C_PW,
     PH_C_INV,
     PH_HIGHBITS,
@@ -91,6 +92,7 @@ static const char *ph_name[PH_COUNT] = {"setup (unpack_sk+stretch)",
                                         "commit (mat_mul_2q)",
                                         "  1 Ahat import",
                                         "  1 fwd NTT (+freeze)",
+                                        "  1 fwd NTT alone",
                                         "  1 pointwise",
                                         "  1 inv NTT",
                                         "highbits split",
@@ -194,6 +196,8 @@ int main(void)
             static poly16 tmp16, tmp16b;
             TIME_PHASE(o[PH_C_IMPORT], import_cached(&tmp16, &hAgen[0]));
             TIME_PHASE(o[PH_C_FWD], poly_to_ntt_dom(&tmp16b, &yp[1]));
+            TIME_PHASE(o[PH_C_FWDNTT], poly_ntt_simd(&tmp16b));
+            poly_to_ntt_dom(&tmp16b, &yp[1]);
             TIME_PHASE(o[PH_C_PW], poly_pointwise_montgomery_simd(
                                        &tmp16, &tmp16b, &bhat[0]));
             TIME_PHASE(o[PH_C_INV], poly_invntt_tomont_simd(&tmp16));

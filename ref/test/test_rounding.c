@@ -780,6 +780,22 @@ static int test_norm(void)
     return fails;
 }
 
+/* Exhaustive: on (-q, q) freeze(x) == x + (q if x < 0), the masked add the
+ * signer's small-range forward-NTT bridge uses for y'. */
+static int test_small_freeze(void)
+{
+    int fails = 0;
+    int32_t x;
+    for (x = -(int32_t)Q + 1; x < (int32_t)Q; x++) {
+        int32_t want = freeze(x);
+        int32_t got = x + ((int32_t)Q & -(int32_t)(x < 0));
+        fails += (want != got);
+    }
+    printf("[small freeze] exhaustive (-q,q): %s (%d)\n",
+           fails ? "FAIL" : "PASS", fails);
+    return fails;
+}
+
 int main(void)
 {
     int fails = 0;
@@ -792,6 +808,7 @@ int main(void)
     fails += test_mod2q();
     fails += test_hint();
     fails += test_norm();
+    fails += test_small_freeze();
 
     printf("\nSUMMARY test_rounding (SHUTTLE-%d, scalar) fails=%d\n",
            SHUTTLE_MODE, fails);
