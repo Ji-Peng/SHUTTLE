@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #if defined(__AVX512VL__)
 #    include <immintrin.h>
 #endif
@@ -36,30 +37,14 @@
  **************************************************/
 static uint64_t load64(const uint8_t x[8])
 {
-    unsigned int i;
-    uint64_t r = 0;
-
-    for (i = 0; i < 8; i++)
-        r |= (uint64_t)x[i] << 8 * i;
-
+    uint64_t r;
+    memcpy(&r, x, sizeof(r));
     return r;
 }
 
-/*************************************************
- * Name:        store64
- *
- * Description: Store a 64-bit integer to array of 8 bytes in little-endian
- *order
- *
- * Arguments:   - uint8_t *x: pointer to the output byte array (allocated)
- *              - uint64_t u: input 64-bit unsigned integer
- **************************************************/
 static void store64(uint8_t x[8], uint64_t u)
 {
-    unsigned int i;
-
-    for (i = 0; i < 8; i++)
-        x[i] = u >> 8 * i;
+    memcpy(x, &u, sizeof(u));
 }
 
 /* Keccak round constants */
@@ -606,18 +591,34 @@ static unsigned int keccak_absorb(uint64_t s[25], unsigned int pos,
                                   unsigned int r, const uint8_t *in,
                                   size_t inlen)
 {
+    uint8_t *sb = (uint8_t *)s;
     unsigned int i;
 
     while (pos + inlen >= r) {
-        for (i = pos; i < r; i++)
-            s[i / 8] ^= (uint64_t)*in++ << 8 * (i % 8);
-        inlen -= r - pos;
+        if (pos == 0) {
+            for (i = 0; i < r / 8; i++)
+                s[i] ^= load64(in + 8 * i);
+            in += r;
+            inlen -= r;
+        } else {
+            for (i = pos; i < r; i++)
+                sb[i] ^= *in++;
+            inlen -= r - pos;
+        }
         KeccakF1600_StatePermute(s);
         pos = 0;
     }
 
+    if (pos == 0) {
+        unsigned int nwords = (unsigned int)(inlen >> 3);
+        for (i = 0; i < nwords; i++)
+            s[i] ^= load64(in + 8 * i);
+        pos = 8 * nwords;
+        in += pos;
+        inlen -= pos;
+    }
     for (i = pos; i < pos + inlen; i++)
-        s[i / 8] ^= (uint64_t)*in++ << 8 * (i % 8);
+        sb[i] ^= *in++;
 
     return i;
 }
@@ -661,43 +662,33 @@ static unsigned int keccak_squeeze(uint8_t *out, size_t outlen,
                                    uint64_t s[25], unsigned int pos,
                                    unsigned int r)
 {
-    unsigned int i;
+    const uint8_t *sb = (const uint8_t *)s;
 
     while (outlen) {
+        size_t take;
         if (pos == r) {
             KeccakF1600_StatePermute(s);
             pos = 0;
         }
-        for (i = pos; i < r && i < pos + outlen; i++)
-            *out++ = s[i / 8] >> 8 * (i % 8);
-        outlen -= i - pos;
-        pos = i;
+        take = (size_t)(r - pos);
+        if (outlen < take)
+            take = outlen;
+        memcpy(out, sb + pos, take);
+        out += take;
+        outlen -= take;
+        pos += (unsigned int)take;
     }
 
     return pos;
 }
 
-/*************************************************
- * Name:        keccak_absorb_once
- *
- * Description: Absorb step of Keccak;
- *              non-incremental, starts by zeroeing the state.
- *
- * Arguments:   - uint64_t *s: pointer to (uninitialized) output Keccak
- *state
- *              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
- *              - const uint8_t *in: pointer to input to be absorbed into s
- *              - size_t inlen: length of input in bytes
- *              - uint8_t p: domain-separation byte for different
- *Keccak-derived functions
- **************************************************/
 static void keccak_absorb_once(uint64_t s[25], unsigned int r,
                                const uint8_t *in, size_t inlen, uint8_t p)
 {
     unsigned int i;
+    uint8_t *sb = (uint8_t *)s;
 
-    for (i = 0; i < 25; i++)
-        s[i] = 0;
+    memset(s, 0, 25 * sizeof(uint64_t));
 
     while (inlen >= r) {
         for (i = 0; i < r / 8; i++)
@@ -707,10 +698,15 @@ static void keccak_absorb_once(uint64_t s[25], unsigned int r,
         KeccakF1600_StatePermute(s);
     }
 
-    for (i = 0; i < inlen; i++)
-        s[i / 8] ^= (uint64_t)in[i] << 8 * (i % 8);
+    {
+        unsigned int nwords = (unsigned int)(inlen >> 3);
+        for (i = 0; i < nwords; i++)
+            s[i] ^= load64(in + 8 * i);
+        for (i = 8 * nwords; i < inlen; i++)
+            sb[i] ^= in[i];
+    }
 
-    s[i / 8] ^= (uint64_t)p << 8 * (i % 8);
+    sb[inlen] ^= p;
     s[(r - 1) / 8] ^= 1ULL << 63;
 }
 
