@@ -1494,41 +1494,11 @@ static inline int64_t u_q44_to_ceil(__int128 u)
  *     bit-identical to scalar shuttle_log_mulhi.
  */
 #if defined(SHUTTLE_IRS_SIMD)
-/* Transposed copy of kShuttleLogPoly[4][14] so each degree k loads all 4
- * segment coefficients in one aligned 32-byte vector load (public table,
- * no gather). */
-static const int64_t irs_log_col[SHUTTLE_LOG_POLY_DEGREE + 1]
-                                [SHUTTLE_LOG_POLY_SEGMENTS]
-    __attribute__((aligned(32))) = {
-        {kShuttleLogPoly[0][0], kShuttleLogPoly[1][0],
-         kShuttleLogPoly[2][0], kShuttleLogPoly[3][0]},
-        {kShuttleLogPoly[0][1], kShuttleLogPoly[1][1],
-         kShuttleLogPoly[2][1], kShuttleLogPoly[3][1]},
-        {kShuttleLogPoly[0][2], kShuttleLogPoly[1][2],
-         kShuttleLogPoly[2][2], kShuttleLogPoly[3][2]},
-        {kShuttleLogPoly[0][3], kShuttleLogPoly[1][3],
-         kShuttleLogPoly[2][3], kShuttleLogPoly[3][3]},
-        {kShuttleLogPoly[0][4], kShuttleLogPoly[1][4],
-         kShuttleLogPoly[2][4], kShuttleLogPoly[3][4]},
-        {kShuttleLogPoly[0][5], kShuttleLogPoly[1][5],
-         kShuttleLogPoly[2][5], kShuttleLogPoly[3][5]},
-        {kShuttleLogPoly[0][6], kShuttleLogPoly[1][6],
-         kShuttleLogPoly[2][6], kShuttleLogPoly[3][6]},
-        {kShuttleLogPoly[0][7], kShuttleLogPoly[1][7],
-         kShuttleLogPoly[2][7], kShuttleLogPoly[3][7]},
-        {kShuttleLogPoly[0][8], kShuttleLogPoly[1][8],
-         kShuttleLogPoly[2][8], kShuttleLogPoly[3][8]},
-        {kShuttleLogPoly[0][9], kShuttleLogPoly[1][9],
-         kShuttleLogPoly[2][9], kShuttleLogPoly[3][9]},
-        {kShuttleLogPoly[0][10], kShuttleLogPoly[1][10],
-         kShuttleLogPoly[2][10], kShuttleLogPoly[3][10]},
-        {kShuttleLogPoly[0][11], kShuttleLogPoly[1][11],
-         kShuttleLogPoly[2][11], kShuttleLogPoly[3][11]},
-        {kShuttleLogPoly[0][12], kShuttleLogPoly[1][12],
-         kShuttleLogPoly[2][12], kShuttleLogPoly[3][12]},
-        {kShuttleLogPoly[0][13], kShuttleLogPoly[1][13],
-         kShuttleLogPoly[2][13], kShuttleLogPoly[3][13]},
-};
+/* Column k of kShuttleLogPoly[4][14]: the four segment coefficients of
+ * degree k in one vector (public constants, no gather). */
+#    define IRS_LOG_COL(k)                                                 \
+        _mm256_set_epi64x(kShuttleLogPoly[3][k], kShuttleLogPoly[2][k],   \
+                          kShuttleLogPoly[1][k], kShuttleLogPoly[0][k])
 
 static inline uint64_t irs_be64(const uint8_t buf[8])
 {
@@ -1624,14 +1594,13 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         x0_hi = _mm512_srli_epi64(x0, 32);
         x1_hi = _mm512_srli_epi64(x1, 32);
 
-        col = _mm512_castsi256_si512(_mm256_load_si256(
-            (const __m256i *)irs_log_col[SHUTTLE_LOG_POLY_DEGREE]));
+        col = _mm512_castsi256_si512(IRS_LOG_COL(SHUTTLE_LOG_POLY_DEGREE));
         acc0 = _mm512_permutexvar_epi64(idx0, col);
         acc1 = _mm512_permutexvar_epi64(idx1, col);
 
         for (k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; --k) {
             col = _mm512_castsi256_si512(
-                _mm256_load_si256((const __m256i *)irs_log_col[k]));
+                IRS_LOG_COL(k));
             acc0 = _mm512_add_epi64(
                 _mm512_permutexvar_epi64(idx0, col),
                 irs_log_mulhi_x8(acc0, x0, x0_hi, mask32, vround, vzero));
@@ -1719,13 +1688,12 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         x0_hi = _mm256_srli_epi64(x0, 32);
         x1_hi = _mm256_srli_epi64(x1, 32);
 
-        col = _mm256_load_si256(
-            (const __m256i *)irs_log_col[SHUTTLE_LOG_POLY_DEGREE]);
+        col = IRS_LOG_COL(SHUTTLE_LOG_POLY_DEGREE);
         acc0 = _mm256_permutevar8x32_epi32(col, idx0);
         acc1 = _mm256_permutevar8x32_epi32(col, idx1);
 
         for (k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; --k) {
-            col = _mm256_load_si256((const __m256i *)irs_log_col[k]);
+            col = IRS_LOG_COL(k);
             acc0 = _mm256_add_epi64(
                 _mm256_permutevar8x32_epi32(col, idx0),
                 irs_log_mulhi_x4(acc0, x0, x0_hi, mask32, vround, vzero));
