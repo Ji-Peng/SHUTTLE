@@ -780,18 +780,23 @@ static int test_norm(void)
     return fails;
 }
 
-/* Exhaustive: on (-q, q) freeze(x) == x + (q if x < 0), the masked add the
- * signer's small-range forward-NTT bridge uses for y'. */
+/* Exhaustive checks of the masked-add freezes in the avx512 signer
+ * commitment: on (-q, q) freeze(x) == x + (q if x < 0) (forward-NTT
+ * bridge for y'); on (-q, 2q) freeze(x) == x + (q if x < 0) - (q if the
+ * sum >= q) (t + y'_e before the lift). */
 static int test_small_freeze(void)
 {
     int fails = 0;
     int32_t x;
-    for (x = -(int32_t)Q + 1; x < (int32_t)Q; x++) {
+    for (x = -(int32_t)Q + 1; x < 2 * (int32_t)Q; x++) {
         int32_t want = freeze(x);
-        int32_t got = x + ((int32_t)Q & -(int32_t)(x < 0));
-        fails += (want != got);
+        int32_t r = x + ((int32_t)Q & -(int32_t)(x < 0));
+        if (x < (int32_t)Q)
+            fails += (want != r);
+        r -= (int32_t)Q & -(int32_t)(r >= (int32_t)Q);
+        fails += (want != r);
     }
-    printf("[small freeze] exhaustive (-q,q): %s (%d)\n",
+    printf("[small freeze] exhaustive (-q,q) and (-q,2q): %s (%d)\n",
            fails ? "FAIL" : "PASS", fails);
     return fails;
 }

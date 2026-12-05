@@ -611,24 +611,32 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
                        &sec.tbuf);
 #ifdef SHUTTLE_ROUNDING_SIMD
         {
-            const simdv vone = simdv_set1(1);
-            const simdv vq = simdv_set1((int)Q);
-            const simdv vdq = simdv_set1((int)DQ);
-            for (k = 0; k < N; k += SIMD_W) {
-                simdv tv =
-                    simdv_add(simdv_load(&sec.t.coeffs[k]),
-                              simdv_load(&yp[1 + ELL + i].coeffs[k]));
-                tv = simd_freeze(tv);
-                simdv v = simdv_add(tv, tv);
+            /* t in [0,q) and |y'_e| < q (see poly_to_ntt_dom_small), so
+             * t + y'_e lies in (-q, 2q) and freeze is one masked add and
+             * one masked subtract of q; the lift 2*t (+q*parity) lies in
+             * [0, 3q) and one masked subtract of 2q reduces it. */
+            const __m512i vone = _mm512_set1_epi32(1);
+            const __m512i vq = _mm512_set1_epi32((int)Q);
+            const __m512i vdq = _mm512_set1_epi32((int)DQ);
+            for (k = 0; k < N; k += 16) {
+                __m512i tv = _mm512_add_epi32(
+                    _mm512_loadu_si512((const void *)&sec.t.coeffs[k]),
+                    _mm512_loadu_si512(
+                        (const void *)&yp[1 + ELL + i].coeffs[k]));
+                tv = _mm512_mask_add_epi32(tv, _mm512_movepi32_mask(tv),
+                                           tv, vq);
+                tv = _mm512_mask_sub_epi32(
+                    tv, _mm512_cmpge_epi32_mask(tv, vq), tv, vq);
+                __m512i v = _mm512_add_epi32(tv, tv);
                 if (i == 0) {
-                    simdv par =
-                        simdv_and(simdv_load(&yp[0].coeffs[k]), vone);
-                    v = simdv_add(v, simdv_mullo(vq, par));
+                    __mmask16 odd = _mm512_test_epi32_mask(
+                        _mm512_loadu_si512((const void *)&yp[0].coeffs[k]),
+                        vone);
+                    v = _mm512_mask_add_epi32(v, odd, v, vq);
                 }
-                simdv neg =
-                    simdv_srai(simdv_sub(simdv_sub(vdq, vone), v), 31);
-                v = simdv_sub(v, simdv_and(neg, vdq));
-                simdv_store(&comY[i].coeffs[k], v);
+                v = _mm512_mask_sub_epi32(
+                    v, _mm512_cmpge_epi32_mask(v, vdq), v, vdq);
+                _mm512_storeu_si512((void *)&comY[i].coeffs[k], v);
             }
         }
 #else
