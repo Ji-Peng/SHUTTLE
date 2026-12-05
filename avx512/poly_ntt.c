@@ -28,6 +28,8 @@
  */
 #include "poly_ntt.h"
 
+#include <immintrin.h>
+
 /* ===================================================================== *
  *  Scheme-facing shim: CANONICAL / scalar convention (byte-exact).      *
  * ===================================================================== */
@@ -133,7 +135,44 @@ void poly_pointwise_montgomery_simd(poly16 *c, const poly16 *a,
 #endif
 }
 
+/* poly_ntt_simd_import_from: canonical (ref order) NTT-domain poly ->
+ * AVX-512 backend-native slot order, dst may equal src.
+ *
+ * The native layout produced by the asm nttunpack is, in every config, an
+ * even/odd de-interleave inside each 64-coefficient block:
+ *   native[64b + k]      = canonical[64b + 2k]      (k < 32)
+ *   native[64b + 32 + k] = canonical[64b + 2k + 1]  (k < 32)
+ * so each block is two vpermt2w over its two input zmm words, with no
+ * int32 widening.  test_ntt_avx512 checks this map against the asm
+ * nttunpack on the index vector (which pins the whole permutation) and on
+ * random polys.  The data is public (the cached matrix). */
+void poly_ntt_simd_import_from(poly16 *dst, const poly16 *src)
+{
+    const __m512i ev = _mm512_set_epi16(
+        62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32, 30,
+        28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i od = _mm512_add_epi16(ev, _mm512_set1_epi16(1));
+    int i;
+    _Static_assert(N % 64 == 0, "import works on 64-coefficient blocks");
+    for (i = 0; i < N; i += 64) {
+        __m512i lo = _mm512_loadu_si512((const void *)&src->coeffs[i]);
+        __m512i hi =
+            _mm512_loadu_si512((const void *)&src->coeffs[i + 32]);
+        _mm512_storeu_si512((void *)&dst->coeffs[i],
+                            _mm512_permutex2var_epi16(lo, ev, hi));
+        _mm512_storeu_si512((void *)&dst->coeffs[i + 32],
+                            _mm512_permutex2var_epi16(lo, od, hi));
+    }
+}
+
 void poly_ntt_simd_import(poly16 *a)
+{
+    poly_ntt_simd_import_from(a, a);
+}
+
+/* poly_ntt_simd_import_asm: the vendored asm nttunpack (int32 input),
+ * kept as the reference the de-interleave above is tested against. */
+void poly_ntt_simd_import_asm(poly16 *a)
 {
     int32_t src[N];
     int i;

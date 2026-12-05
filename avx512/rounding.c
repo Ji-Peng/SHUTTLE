@@ -109,6 +109,7 @@ void poly_invntt_tomont_simd(poly16 *a);
 void poly_pointwise_montgomery_simd(poly16 *c, const poly16 *a,
                                     const poly16 *b);
 void poly_ntt_simd_import(poly16 *a);
+void poly_ntt_simd_import_from(poly16 *dst, const poly16 *src);
 /* SIMD (ymm/zmm) lane-wise mirrors of the scalar reduce/center/hint folds
  * used to vectorize the freeze-glue / use_hint / norm loops below.  Every
  * helper is bit-exact to its reduce.c / rounding.c scalar counterpart, so
@@ -402,8 +403,7 @@ static void poly_to_ntt_dom(poly16 *out, const poly *in)
  * (canonical) operand into the order the SIMD pointwise consumes. */
 static void import_cached(poly16 *dst, const poly16 *canonical)
 {
-    *dst = *canonical;
-    poly_ntt_simd_import(dst); /* canonical -> native (nttunpack) */
+    poly_ntt_simd_import_from(dst, canonical); /* canonical -> native */
 }
 
 /* simd_pw_canon: canonicalize a SIMD pointwise output to [0,q).

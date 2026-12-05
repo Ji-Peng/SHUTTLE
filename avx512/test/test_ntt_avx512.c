@@ -39,6 +39,8 @@ void poly_invntt_tomont_simd(poly16 *a);
 void poly_pointwise_montgomery_simd(poly16 *c, const poly16 *a,
                                     const poly16 *b);
 void poly_ntt_simd_import(poly16 *a);
+void poly_ntt_simd_import_asm(poly16 *a);
+void poly_ntt_simd_import_from(poly16 *dst, const poly16 *src);
 
 #define MONT16 ((uint16_t)((1u << 16) % Q))
 static uint16_t U(uint16_t x)
@@ -166,6 +168,31 @@ int main(void)
     printf("[3] nttunpack(ntt_ref(p)) == ntt_avx(p), 5000: %s (%d)\n",
            f3 ? "FAIL" : "PASS", f3);
 
+    /* [3b] the de-interleave import equals the asm nttunpack.  On the
+     * index vector (coefficient i holds i) every output slot names its
+     * source slot, so agreement there fixes the whole permutation; random
+     * polys and the out-of-place entry are checked as well. */
+    int f3b = 0;
+    {
+        poly16 a, b, c;
+        for (int i = 0; i < N; i++)
+            a.coeffs[i] = b.coeffs[i] = (uint16_t)i;
+        poly_ntt_simd_import(&a);
+        poly_ntt_simd_import_asm(&b);
+        f3b += memcmp(&a, &b, sizeof a) != 0;
+        for (int it = 0; it < 1000; it++) {
+            for (int i = 0; i < N; i++)
+                a.coeffs[i] = b.coeffs[i] = (uint16_t)(rand() % Q);
+            poly_ntt_simd_import_from(&c, &a);
+            poly_ntt_simd_import_asm(&b);
+            f3b += memcmp(&c, &b, sizeof c) != 0;
+        }
+    }
+    printf(
+        "[3b] de-interleave import == asm nttunpack (index + 1000): "
+        "%s (%d)\n",
+        f3b ? "FAIL" : "PASS", f3b);
+
     /* [4] full-layer scalar == AVX2 byte-exact in [0,q), random +
      * edge. */
     int f4 = 0;
@@ -232,11 +259,10 @@ int main(void)
                 break;
             }
     }
-    printf(
-        "[4b] scalar==AVX2 byte-exact (full product), 2000: %s (%d)\n",
-        f5 ? "FAIL" : "PASS", f5);
+    printf("[4b] scalar==AVX2 byte-exact (full product), 2000: %s (%d)\n",
+           f5 ? "FAIL" : "PASS", f5);
 
-    int fails = f1 + f2 + f3 + f4 + f5;
+    int fails = f1 + f2 + f3 + f3b + f4 + f5;
     printf("\nSUMMARY test_ntt_avx512 (SHUTTLE-%d, AVX512) fails=%d\n",
            SHUTTLE_MODE, fails);
     return fails ? 1 : 0;

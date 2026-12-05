@@ -311,6 +311,21 @@ profile_run:
 	  $(BINDIR)/speed_profile_$$m; echo; \
 	done
 
+# Isolated per-phase Sign microbenchmark (test/bench_phases.c includes
+# sign.c, so sign.c is left out of the source list).  BENCH_EXTRA passes
+# e.g. -DNREP=N -DNROUND=N.
+.PHONY: bench_phases
+BENCH_EXTRA ?=
+bench_phases:
+	@mkdir -p $(BINDIR)
+	@for m in $(MODES); do \
+	  case $$m in 128) qs=$(QSET_128);; 256) qs=$(QSET_256);; 512) qs=$(QSET_512);; esac; \
+	  $(CC) $(CFLAGS) -I../ref/ntt/$$qs $(MODEFLAG) -DSHUTTLE_MODE=$$m $(BENCH_EXTRA) \
+	    test/bench_phases.c $(filter-out sign.c rounding.c SIG_AlgorithmInstance.c,$(SCHEME_SRC)) $(KAT_XOF) \
+	    $$qs/ntt_avx512.S $$qs/ntt_consts_avx512.c ../ref/ntt/$$qs/ntt_ref.c $(NWAY_XOF) \
+	    $(LDLIBS) -lm -o $(BINDIR)/bench_phases_$$m || exit 1; \
+	done
+
 profile_txt:
 	@{ echo "=== SHUTTLE  avx512/  per-component profile (cycles/op, make profile) ==="; \
 	   echo " xof modes: NGCC then SHA3 (both passes below)"; \
