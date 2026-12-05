@@ -275,8 +275,9 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
 }
 
 /* ===================================================================== *
- *  SampleY pool format (scalar fallback; matches ref/sampler.c)         *
+ *  SampleY pool format (AVX-512 prescan/resolve + scalar fallback)       *
  * ===================================================================== */
+#if !defined(SHUTTLE_SAMPLER_Y_AVX512)
 static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
                            const uint32_t Z[][3], int entries)
 {
@@ -290,6 +291,169 @@ static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
     }
     return z;
 }
+#else
+/* Top 24 bits (Z[i][2] >> 8) of SHUTTLE_RCDT_Z[0..35] zero-padded to 32
+ * entries for the 5-step register-permute binary search: rows 0..16 hold
+ * the 17 strictly decreasing nonzero top24 values, and rows 17..35 all
+ * have top24 == 0 (asserted in tools/gen_rcdt.py). */
+#    define RCDT_Z_NONZERO_TOP 17
+#    define RCDT_Z_TOP_PAD 32
+static const uint32_t RCDT_Z_TOP_LM[RCDT_Z_TOP_PAD]
+    __attribute__((aligned(64))) = {
+        0x00C79994U, 0x0091D9D0U, 0x0063548CU, 0x003EC320U, 0x0024A7FBU,
+        0x0013BAD6U, 0x0009C344U, 0x00046EB3U, 0x0001D7EDU, 0x0000B391U,
+        0x00003E71U, 0x000013D3U, 0x000005BEU, 0x00000184U, 0x0000005DU,
+        0x00000014U, 0x00000004U, 0x00000000U, 0x00000000U, 0x00000000U,
+        0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+        0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+        0x00000000U, 0x00000000U};
+
+/* Precompute per-pool-word CDT tie corrections across all 16 pool words in
+ * parallel: bit i of cb[k] (0 <= i < 17) is 1 iff pool word k is below the
+ * low 72 bits of row i; ctc[k] sums those borrows over the 19 zero-top24
+ * rows i = 17..35. */
+static inline void gauss_pool_prepare_avx512(gauss_pool *p)
+{
+    const __m512i slo = _mm512_loadu_si512((const void *)p->s_lo);
+    const __m512i smid = _mm512_loadu_si512((const void *)p->s_mid);
+    const __m512i shi = _mm512_loadu_si512((const void *)p->s_hi);
+    const __m512i one = _mm512_set1_epi32(1);
+    __m512i cb = _mm512_setzero_si512();
+    __m512i ctc = _mm512_setzero_si512();
+    int i;
+
+    for (i = 0; i < RCDT_Z_NONZERO_TOP; i++) {
+        __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
+        __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
+        __m512i z2 =
+            _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFu));
+        __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
+        m = _mm512_cmplt_epu32_mask(smid,
+                                    _mm512_mask_add_epi32(z1, m, z1, one));
+        m = _mm512_cmplt_epu32_mask(shi,
+                                    _mm512_mask_add_epi32(z2, m, z2, one));
+        cb = _mm512_mask_or_epi32(cb, m, cb,
+                                  _mm512_set1_epi32((int)(1u << i)));
+    }
+    for (i = RCDT_Z_NONZERO_TOP; i < RCDT_Z_ENTRIES; i++) {
+        __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
+        __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
+        __m512i z2 =
+            _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFu));
+        __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
+        m = _mm512_cmplt_epu32_mask(smid,
+                                    _mm512_mask_add_epi32(z1, m, z1, one));
+        m = _mm512_cmplt_epu32_mask(shi,
+                                    _mm512_mask_add_epi32(z2, m, z2, one));
+        ctc = _mm512_mask_add_epi32(ctc, m, ctc, one);
+    }
+    _mm512_storeu_si512((void *)p->cb, cb);
+    _mm512_storeu_si512((void *)p->ctc, ctc);
+}
+
+static inline void unpack32_le24(const uint8_t *cdt_rand, __m512i *fa,
+                                 __m512i *fb)
+{
+    const __m512i shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1));
+    const __m512i p0 = _mm512_setr_epi32(0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8,
+                                         8, 9, 10, 11, 11);
+    const __m512i p1 = _mm512_setr_epi32(4, 5, 6, 6, 7, 8, 9, 9, 10, 11,
+                                         12, 12, 13, 14, 15, 15);
+    __m512i r0 = _mm512_loadu_si512((const void *)(cdt_rand + 0));
+    __m512i r1 = _mm512_loadu_si512((const void *)(cdt_rand + 32));
+    *fa = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(p0, r0), shuf);
+    *fb = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(p1, r1), shuf);
+}
+
+static inline __m512i prefix16_inclusive_epi32(__m512i a)
+{
+    const __m512i zero = _mm512_setzero_si512();
+    a = _mm512_add_epi32(a, _mm512_alignr_epi32(a, zero, 15));
+    a = _mm512_add_epi32(a, _mm512_alignr_epi32(a, zero, 14));
+    a = _mm512_add_epi32(a, _mm512_alignr_epi32(a, zero, 12));
+    return _mm512_add_epi32(a, _mm512_alignr_epi32(a, zero, 8));
+}
+
+static inline __m512i pool_indices16_epi32(__mmask16 amb, __m512i *cnt,
+                                           __mmask16 *exh, int words)
+{
+    const __m512i last = _mm512_set1_epi32(words - 1);
+    __m512i a = _mm512_maskz_mov_epi32(amb, _mm512_set1_epi32(1));
+    __m512i incl = prefix16_inclusive_epi32(a);
+    __m512i idx = _mm512_add_epi32(_mm512_sub_epi32(incl, a), *cnt);
+    *exh = amb & _mm512_cmpgt_epu32_mask(idx, last);
+    *cnt = _mm512_add_epi32(
+        *cnt, _mm512_permutexvar_epi32(_mm512_set1_epi32(15), incl));
+    return idx;
+}
+
+static inline __mmask16 prescan16_z(__m512i f, __m512i top_lo,
+                                    __m512i top_hi, __m512i *cnt,
+                                    __mmask16 *fz)
+{
+    __m512i c = _mm512_setzero_si512();
+    __mmask16 amb;
+    int s;
+    *fz = _mm512_cmpeq_epi32_mask(f, _mm512_setzero_si512());
+    amb = *fz;
+    for (s = RCDT_Z_TOP_PAD / 2; s > 0; s >>= 1) {
+        __m512i probe = _mm512_add_epi32(c, _mm512_set1_epi32(s - 1));
+        __m512i zt = _mm512_permutex2var_epi32(top_lo, probe, top_hi);
+        amb |= _mm512_cmpeq_epi32_mask(f, zt);
+        c = _mm512_mask_add_epi32(c, _mm512_cmplt_epu32_mask(f, zt), c,
+                                  _mm512_set1_epi32(s));
+    }
+    *cnt = c;
+    return amb;
+}
+
+static inline __m512i resolve16_z(__m512i c, __mmask16 amb, __mmask16 fz,
+                                  __mmask16 ex, __m512i idx,
+                                  __m512i cb_vec, __m512i ctc_vec)
+{
+    const __m512i one = _mm512_set1_epi32(1);
+    __m512i cb_sel = _mm512_mask_permutexvar_epi32(
+        _mm512_set1_epi32((1 << RCDT_Z_NONZERO_TOP) - 1), (__mmask16)~ex,
+        idx, cb_vec);
+    __m512i ctc_sel = _mm512_mask_permutexvar_epi32(
+        _mm512_set1_epi32(RCDT_Z_ENTRIES - RCDT_Z_NONZERO_TOP),
+        (__mmask16)~ex, idx, ctc_vec);
+    __m512i bit = _mm512_and_si512(_mm512_srlv_epi32(cb_sel, c), one);
+    __m512i corr = _mm512_mask_blend_epi32(fz, bit, ctc_sel);
+    return _mm512_add_epi32(c, _mm512_maskz_mov_epi32(amb, corr));
+}
+
+static inline void sampler_sigma2_avx512(int32_t *x_out,
+                                         const uint8_t *cdt_rand,
+                                         gauss_pool *pool)
+{
+    const __m512i top_lo = _mm512_load_si512((const void *)RCDT_Z_TOP_LM);
+    const __m512i top_hi =
+        _mm512_load_si512((const void *)(RCDT_Z_TOP_LM + 16));
+    const __m512i cb_vec = _mm512_loadu_si512((const void *)pool->cb);
+    const __m512i ctc_vec = _mm512_loadu_si512((const void *)pool->ctc);
+    __m512i fa, fb, ca, cb, ida, idb;
+    __mmask16 fza, fzb, amba, ambb, exa = 0, exb = 0;
+    __m512i cnt = _mm512_set1_epi32((int)pool->cnt_s);
+
+    unpack32_le24(cdt_rand, &fa, &fb);
+    amba = prescan16_z(fa, top_lo, top_hi, &ca, &fza);
+    ambb = prescan16_z(fb, top_lo, top_hi, &cb, &fzb);
+    ida = pool_indices16_epi32(amba, &cnt, &exa, SAMPLE_Y_POOL_S_WORDS);
+    idb = pool_indices16_epi32(ambb, &cnt, &exb, SAMPLE_Y_POOL_S_WORDS);
+    _mm512_storeu_si512(
+        (void *)(x_out + 0),
+        resolve16_z(ca, amba, fza, exa, ida, cb_vec, ctc_vec));
+    _mm512_storeu_si512(
+        (void *)(x_out + 16),
+        resolve16_z(cb, ambb, fzb, exb, idb, cb_vec, ctc_vec));
+    pool->cnt_s = (uint32_t)_mm512_cvtsi512_si32(cnt);
+    pool->exhausted |=
+        1u ^ ct_is_zero_u32((uint32_t)exa |
+                            ((uint32_t)exb << 16)); /* ct: no branch */
+}
+#endif
 
 void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
@@ -309,12 +473,19 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     p->cnt_s = 0;
     p->cnt_t = 0;
     p->exhausted = 0;
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    gauss_pool_prepare_avx512(p);
+#else
     gauss_pool_prepare(p);
+#endif
 }
 
 void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
                     gauss_pool *pool)
 {
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    sampler_sigma2_avx512(x_out, cdt_rand, pool);
+#else
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
         uint32_t f = load_le24(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
@@ -331,6 +502,7 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
             (f << 8);
         x_out[j] = cdt_count96(v0, v1, v2, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
     }
+#endif
 }
 
 #if defined(SHUTTLE_SAMPLER_Y_AVX512)

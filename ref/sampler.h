@@ -313,6 +313,10 @@ typedef struct {
     uint32_t
         s_hi[SAMPLE_Y_POOL_S_WORDS];   /* bits 64..71 of 72-bit CDT word */
     uint64_t t[SAMPLE_Y_POOL_T_WORDS]; /* 48-bit Bernoulli tail word     */
+#if defined(USE_AVX512_SAMPLER)
+    uint32_t cb[SAMPLE_Y_POOL_S_WORDS];
+    uint32_t ctc[SAMPLE_Y_POOL_S_WORDS];
+#endif
     uint32_t cnt_s, cnt_t, exhausted;
 } gauss_pool;
 
