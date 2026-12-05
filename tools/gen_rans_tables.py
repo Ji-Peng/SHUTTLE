@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """gen_rans_tables.py -- emit the THREE rANS frequency tables per SHUTTLE set
 into @@AUTOGEN:rans_tables@@ of ref/rans.h and the compile-time static const
-packed decoder tables into @@AUTOGEN:rans_dsym@@ of ref/rans.c.
+packed encoder/decoder tables into @@AUTOGEN:rans_esym@@ and
+@@AUTOGEN:rans_dsym@@ of ref/rans.c.
 
 Three tables per set (each FREQ sums to M = 2^prob_bits):
   * RANS_Q0   : retained quotient Q0 = floor(z0 / 2^b0), z0 = round(y/alpha_1)
@@ -161,10 +162,39 @@ def emit_table(name, syms, freqs, prob_bits=PROB_BITS):
              name, prob_scale, _fmt_rows(slot)))
 
 
-def emit_dsym(var_name, syms, freqs, prob_bits=PROB_BITS):
-    """Render compile-time static const rans_dsym[M] for ref/rans.c."""
+def emit_esym(var_name, syms, freqs, prob_bits=PROB_BITS):
+    """Render compile-time static const rans_esym[N] for ref/rans.c."""
     prob_scale = 1 << prob_bits
-    assert prob_scale <= 65536, "freq/bias pack in 16 bits requires M <= 65536"
+    n = len(syms)
+    cdf = [0]
+    for f in freqs:
+        cdf.append(cdf[-1] + f)
+    assert cdf[-1] == prob_scale
+    entries = []
+    for start, f in zip(cdf, freqs):
+        rc, sh, bi = rans_sym_init(start, f, prob_scale=prob_scale)
+        verify_sym(start, f, rc, sh, bi, prob_bits=prob_bits)
+        x_max = ((RANS_L >> prob_bits) << 8) * f
+        m_freq = prob_scale - f
+        rsh32 = 32 + sh
+        assert 0 <= x_max <= 0xFFFFFFFF
+        assert 0 <= bi <= 0xFFFFFFFF
+        assert 0 <= m_freq <= 0xFFFF
+        assert 32 <= rsh32 <= 63
+        entries.append(
+            "{%uu, %uu, %uu, %uu, %uu}" % (x_max, rc, bi, m_freq, rsh32))
+    rows = []
+    for i in range(0, len(entries), 2):
+        rows.append("    " + ", ".join(entries[i:i + 2]) + ",")
+    return ("static const rans_esym %s[%d] = {\n%s\n};\n" %
+            (var_name, n, "\n".join(rows)))
+
+
+def emit_dsym(var_name, syms, freqs, prob_bits=PROB_BITS):
+    """Render compile-time static const 32-bit packed rans_dsym[M] for ref/rans.c.
+    Bit layout: (freq << 20) | (bias << 8) | (uint8_t)(int8_t)sym."""
+    prob_scale = 1 << prob_bits
+    assert prob_bits <= 12, "12-bit freq/bias pack requires prob_bits <= 12"
     lo = syms[0]
     cdf = [0]
     for f in freqs:
@@ -175,12 +205,17 @@ def emit_dsym(var_name, syms, freqs, prob_bits=PROB_BITS):
     for v in range(prob_scale):
         while not (cdf[s] <= v < cdf[s + 1]):
             s += 1
-        fb = (freqs[s] << 16) | (v - cdf[s])
+        f = freqs[s]
+        bias = v - cdf[s]
         sym = lo + s
-        entries.append("{0x%08xu, %d}" % (fb, sym))
+        assert 1 <= f < 4096, "freq %d exceeds 12 bits" % f
+        assert 0 <= bias < 4096, "bias %d exceeds 12 bits" % bias
+        assert -128 <= sym <= 127, "sym %d exceeds int8_t" % sym
+        packed = (f << 20) | (bias << 8) | (sym & 0xFF)
+        entries.append("0x%08xu" % packed)
     rows = []
-    for i in range(0, len(entries), 4):
-        rows.append("    " + ", ".join(entries[i:i + 4]) + ",")
+    for i in range(0, len(entries), 6):
+        rows.append("    " + ", ".join(entries[i:i + 6]) + ",")
     return ("static const rans_dsym %s[%d] = {\n%s\n};\n" %
             (var_name, prob_scale, "\n".join(rows)))
 
@@ -272,6 +307,7 @@ def main(argv=None):
                "encoder x range.")
     log.append("")
     blocks = []
+    esym_blocks = []
     dsym_blocks = []
     summary = []
     for sec, P in rans_model.SETS.items():
@@ -337,13 +373,22 @@ def main(argv=None):
                  + "#endif\n")
         blocks.append(block)
         dhead = "#if" if not dsym_blocks else "#elif"
+        esym_blocks.append(
+            "%s SHUTTLE_MODE == %s\n" % (dhead, sec)
+            + emit_esym("rans_q0_esym", q0syms, q0freq, prob_bits=prob_bits)
+            + emit_esym("rans_qs_esym", qssyms, qsfreq, prob_bits=prob_bits)
+            + emit_esym("rans_hint_esym", hsyms, hfreq, prob_bits=prob_bits))
         dsym_blocks.append(
             "%s SHUTTLE_MODE == %s\n" % (dhead, sec)
             + emit_dsym("rans_q0_dsym", q0syms, q0freq, prob_bits=prob_bits)
             + emit_dsym("rans_qs_dsym", qssyms, qsfreq, prob_bits=prob_bits)
             + emit_dsym("rans_hint_dsym", hsyms, hfreq, prob_bits=prob_bits))
+    esym_body = (
+        "/* Precomputed packed per-slot encode tables (tools/gen_rans_tables.py).\n"
+        " * Static const in .rodata: single cache-line entry per slot. */\n"
+        + "".join(esym_blocks) + "#endif\n")
     dsym_body = (
-        "/* Precomputed per-val decode tables (tools/gen_rans_tables.py).\n"
+        "/* Precomputed 32-bit packed per-val decode tables (tools/gen_rans_tables.py).\n"
         " * Static const in .rodata: thread-safe with zero runtime init. */\n"
         + "".join(dsym_blocks) + "#endif\n")
     body = (_body_head(prob_bits, summary) + "\n" + "\n".join(blocks))
@@ -355,13 +400,15 @@ def main(argv=None):
     path = os.path.normpath(os.path.join(here, "..", "ref", "rans.h"))
     rans_c_path = os.path.normpath(os.path.join(here, "..", "ref", "rans.c"))
     autogen.patch_region(path, "rans_tables", body)
+    autogen.patch_region(rans_c_path, "rans_esym", esym_body)
     autogen.patch_region(rans_c_path, "rans_dsym", dsym_body)
     logdir = os.path.join(here, "log")
     os.makedirs(logdir, exist_ok=True)
     with open(os.path.join(logdir, "rans_tables.txt"), "w") as f:
         f.write("\n".join(log) + "\n")
     print("\nPatched @@AUTOGEN:rans_tables@@ in %s" % path)
-    print("Patched @@AUTOGEN:rans_dsym@@ in %s" % rans_c_path)
+    print("Patched @@AUTOGEN:rans_esym@@ + @@AUTOGEN:rans_dsym@@ in %s" %
+          rans_c_path)
     print("  reciprocal tables (RCP/RSH/BIAS) self-check: PASS (x/freq exact)")
     print("  audit log: tools/log/rans_tables.txt")
     if not os.environ.get("RANS_CANON_DEFERRED"):
