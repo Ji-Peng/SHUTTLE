@@ -138,25 +138,26 @@ void poly16_add(poly16 *c, const poly16 *a, const poly16 *b)
 int64_t poly_sqnorm(const poly *a)
 {
 #ifdef SHUTTLE_POLY_SIMD
-    /* 8 coeffs / iteration: reduce32 -> center mod q (simd_bmodpm_q) ->
-     * square -> accumulate in int64.  The centered |r| <= (q-1)/2 < 2^15,
-     * so r*r < 2^30; the two int64x4 lane accumulators (even/odd 32-bit
-     * lanes) cannot overflow over N <= 1024 terms (N*(q/2)^2 << 2^63).
-     * _mm256_mul_epi32 squares the even 32-bit lanes into int64; the odd
-     * lanes are shifted down 32 and squared the same way. */
-    __m256i acc_e = _mm256_setzero_si256();
-    __m256i acc_o = _mm256_setzero_si256();
+    /* 16 coeffs / iteration: center mod q into [-(q-1)/2, (q-1)/2] (fits
+     * signed int16 since (q-1)/2 <= 30720 < 2^15), pack two ymm into 16
+     * int16, square-and-add adjacent pairs via vpmaddwd (each pair sum <=
+     * 2*30720^2 < 2^31, no signed int32 overflow), then widen to int64. */
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i vmask32 = _mm256_set1_epi64x(0xFFFFFFFFLL);
     unsigned k;
-    for (k = 0; k < N; k += 8) {
-        __m256i c = _mm256_loadu_si256((const __m256i *)&a->coeffs[k]);
-        __m256i r = simd_bmodpm_q(c); /* centered (-q/2, q/2]          */
-        __m256i pe = _mm256_mul_epi32(r, r); /* even lanes r^2 -> int64 */
-        __m256i ro = _mm256_srli_epi64(r, 32); /* odd lanes -> even slot */
-        __m256i po = _mm256_mul_epi32(ro, ro); /* odd lanes r^2 -> int64 */
-        acc_e = _mm256_add_epi64(acc_e, pe);
-        acc_o = _mm256_add_epi64(acc_o, po);
+    for (k = 0; k < N; k += 16) {
+        __m256i c0 = _mm256_loadu_si256((const __m256i *)&a->coeffs[k]);
+        __m256i c1 =
+            _mm256_loadu_si256((const __m256i *)&a->coeffs[k + 8]);
+        __m256i r0 = simd_bmodpm_q(c0);
+        __m256i r1 = simd_bmodpm_q(c1);
+        __m256i r16 = _mm256_packs_epi32(r0, r1);
+        __m256i sq = _mm256_madd_epi16(r16, r16);
+        __m256i lo = _mm256_and_si256(sq, vmask32);
+        __m256i hi = _mm256_srli_epi64(sq, 32);
+        acc = _mm256_add_epi64(acc, _mm256_add_epi64(lo, hi));
     }
-    return simd_hsum_epi64(_mm256_add_epi64(acc_e, acc_o));
+    return simd_hsum_epi64(acc);
 #else
     int64_t acc = 0;
     unsigned i;

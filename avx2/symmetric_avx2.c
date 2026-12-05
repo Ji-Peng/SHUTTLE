@@ -113,24 +113,26 @@ void xof256_avx2_squeeze(xof_ctx_avx2 *ctx,
 void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
                      const uint8_t *const in[SHAKE256_LANES], size_t inlen)
 {
-    keccakx4_state st;
-    uint8_t blk[SHAKE256_LANES][SHAKE256_RATE];
+    struct {
+        keccakx4_state st;
+        uint8_t blk[SHAKE256_LANES][SHAKE256_RATE];
+    } s;
     size_t off = 0;
     unsigned k;
 
-    shake256x4_absorb_once(&st, in[0], in[1], in[2], in[3], inlen);
+    shake256x4_absorb_once(&s.st, in[0], in[1], in[2], in[3], inlen);
     while (off + SHAKE256_RATE <= outlen) {
         shake256x4_squeezeblocks(out[0] + off, out[1] + off, out[2] + off,
-                                 out[3] + off, 1, &st);
+                                 out[3] + off, 1, &s.st);
         off += SHAKE256_RATE;
     }
     if (off < outlen) {
-        shake256x4_squeezeblocks(blk[0], blk[1], blk[2], blk[3], 1, &st);
+        shake256x4_squeezeblocks(s.blk[0], s.blk[1], s.blk[2], s.blk[3], 1,
+                                 &s.st);
         for (k = 0; k < SHAKE256_LANES; k++)
-            memcpy(out[k] + off, blk[k], outlen - off);
+            memcpy(out[k] + off, s.blk[k], outlen - off);
     }
-    shuttle_zeroize(&st, sizeof st);
-    shuttle_zeroize(blk, sizeof blk);
+    shuttle_zeroize(&s, sizeof s);
 }
 
 #else /* NGCC_MODE: 8-way SM3 Hash_DRBG XOF ============================= \

@@ -137,25 +137,25 @@ void poly16_add(poly16 *c, const poly16 *a, const poly16 *b)
 int64_t poly_sqnorm(const poly *a)
 {
 #ifdef SHUTTLE_POLY_SIMD
-    /* 16 coeffs / iteration: reduce32 -> center mod q (simd_bmodpm_q) ->
-     * square -> accumulate in int64.  The centered |r| <= (q-1)/2 < 2^15,
-     * so r*r < 2^30; the two int64x8 lane accumulators (even/odd 32-bit
-     * lanes) cannot overflow over N <= 1024 terms (N*(q/2)^2 << 2^63).
-     * _mm512_mul_epi32 squares the even 32-bit lanes into int64; the odd
-     * lanes are shifted down 32 and squared the same way. */
-    __m512i acc_e = _mm512_setzero_si512();
-    __m512i acc_o = _mm512_setzero_si512();
+    /* 32 coeffs / iteration: center mod q into [-(q-1)/2, (q-1)/2] (fits
+     * signed int16 since (q-1)/2 <= 30720 < 2^15), pack two zmm into 32
+     * int16, square-and-add adjacent pairs via vpmaddwd (each pair sum <=
+     * 2*30720^2 < 2^31, no signed int32 overflow), then widen to int64. */
+    __m512i acc = _mm512_setzero_si512();
+    const __m512i vmask32 = _mm512_set1_epi64(0xFFFFFFFFLL);
     unsigned k;
-    for (k = 0; k < N; k += 16) {
-        __m512i c = _mm512_loadu_si512((const void *)&a->coeffs[k]);
-        __m512i r = simd_bmodpm_q(c); /* centered (-q/2, q/2]           */
-        __m512i pe = _mm512_mul_epi32(r, r); /* even lanes r^2 -> int64  */
-        __m512i ro = _mm512_srli_epi64(r, 32); /* odd lanes -> even slot */
-        __m512i po = _mm512_mul_epi32(ro, ro); /* odd lanes r^2 -> int64 */
-        acc_e = _mm512_add_epi64(acc_e, pe);
-        acc_o = _mm512_add_epi64(acc_o, po);
+    for (k = 0; k < N; k += 32) {
+        __m512i c0 = _mm512_loadu_si512((const void *)&a->coeffs[k]);
+        __m512i c1 = _mm512_loadu_si512((const void *)&a->coeffs[k + 16]);
+        __m512i r0 = simd_bmodpm_q(c0);
+        __m512i r1 = simd_bmodpm_q(c1);
+        __m512i r16 = _mm512_packs_epi32(r0, r1);
+        __m512i sq = _mm512_madd_epi16(r16, r16);
+        __m512i lo = _mm512_and_si512(sq, vmask32);
+        __m512i hi = _mm512_srli_epi64(sq, 32);
+        acc = _mm512_add_epi64(acc, _mm512_add_epi64(lo, hi));
     }
-    return _mm512_reduce_add_epi64(_mm512_add_epi64(acc_e, acc_o));
+    return _mm512_reduce_add_epi64(acc);
 #else
     int64_t acc = 0;
     unsigned i;
