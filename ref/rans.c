@@ -22,6 +22,8 @@
 #    include <immintrin.h>
 #endif
 
+#include "zeroize.h"
+
 #define PB RANS_PROB_BITS
 #define PSCALE (1u << PB)
 #define RN RANS_INTERLEAVED_STREAMS
@@ -710,6 +712,7 @@ static inline int enc_put_safe(uint32_t *xp, uint8_t *out, size_t *posp,
 #if RANS_INTERLEAVED_STREAMS == 2
 #    if defined(__x86_64__) && \
         (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
+#        define RANS_ENC_OFFS 1
 /* Convert src[0..cnt-1] to byte offsets (s + tbl_off) << 4 into
  * rans_all_esym, checking 0 <= src[i] - lo < nn in SIMD when available.
  * Returns 0 on success, -2 if any symbol is out of support. */
@@ -920,10 +923,9 @@ static int enc_run_offs(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
 static int enc_run_pair(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
                         size_t *posp, const int32_t *src, size_t cnt,
                         size_t t0, int32_t lo, uint32_t nn,
-                        const rans_esym *tbl)
+                        const rans_esym *tbl, uint16_t offs[1024])
 {
     uint32_t tbl_off = (uint32_t)(tbl - rans_all_esym);
-    uint16_t offs[1024];
     size_t j = cnt;
 
     while (j > 0) {
@@ -1035,29 +1037,39 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
     size_t pos = cap;
 
 #if RANS_INTERLEAVED_STREAMS == 2
+#    ifdef RANS_ENC_OFFS
+    uint16_t offs[1024];
+#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl)                 \
+            enc_run_pair(&x0, &x1, out, &pos, src, cnt, t0, lo, nn, tbl, \
+                         offs)
+#    else
+#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl) \
+            enc_run_pair(&x0, &x1, out, &pos, src, cnt, t0, lo, nn, tbl)
+#    endif
     uint32_t x0 = x[0];
     uint32_t x1 = x[1];
-    if (enc_run_pair(&x0, &x1, out, &pos, h, nh, nq0 + nqs, RANS_HINT_LO,
-                     (uint32_t)RANS_HINT_N, rans_hint_esym) != 0)
-        return -2;
-    if (enc_run_pair(&x0, &x1, out, &pos, qs, nqs, nq0, RANS_QS_LO,
-                     (uint32_t)RANS_QS_N, rans_qs_esym) != 0)
-        return -2;
-    if (enc_run_pair(&x0, &x1, out, &pos, q0, nq0, (size_t)0, RANS_Q0_LO,
-                     (uint32_t)RANS_Q0_N, rans_q0_esym) != 0)
-        return -2;
+    if (ENC_PAIR_CALL(h, nh, nq0 + nqs, RANS_HINT_LO,
+                      (uint32_t)RANS_HINT_N, rans_hint_esym) != 0)
+        goto fail;
+    if (ENC_PAIR_CALL(qs, nqs, nq0, RANS_QS_LO, (uint32_t)RANS_QS_N,
+                      rans_qs_esym) != 0)
+        goto fail;
+    if (ENC_PAIR_CALL(q0, nq0, (size_t)0, RANS_Q0_LO, (uint32_t)RANS_Q0_N,
+                      rans_q0_esym) != 0)
+        goto fail;
+#    undef ENC_PAIR_CALL
     x[0] = x0;
     x[1] = x1;
 #else
     if (enc_run_generic(x, out, &pos, h, nh, nq0 + nqs, RANS_HINT_LO,
                         (uint32_t)RANS_HINT_N, rans_hint_esym) != 0)
-        return -2;
+        goto fail;
     if (enc_run_generic(x, out, &pos, qs, nqs, nq0, RANS_QS_LO,
                         (uint32_t)RANS_QS_N, rans_qs_esym) != 0)
-        return -2;
+        goto fail;
     if (enc_run_generic(x, out, &pos, q0, nq0, (size_t)0, RANS_Q0_LO,
                         (uint32_t)RANS_Q0_N, rans_q0_esym) != 0)
-        return -2;
+        goto fail;
 #endif
 
     /* Flush all RN states, state 0 first (lands last in the stream, so
@@ -1065,7 +1077,7 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
     for (int s = 0; s < RN; s++)
         for (int b = 0; b < 4; b++) {
             if (pos == 0)
-                return -2;
+                goto fail;
             out[--pos] = (uint8_t)(x[s] & 0xffu);
             x[s] >>= 8;
         }
@@ -1073,6 +1085,17 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
     memmove(out, out + pos, used);
     *out_len = used;
     return 0;
+
+fail:
+#if RANS_INTERLEAVED_STREAMS == 2
+    x[0] = x0;
+    x[1] = x1;
+#    ifdef RANS_ENC_OFFS
+    shuttle_zeroize(offs, sizeof(offs));
+#    endif
+#endif
+    shuttle_zeroize(x, sizeof(x));
+    return -2;
 }
 
 /* Compact 32-bit per-`val` decode entry (16 KiB per model, 48 KiB total):
