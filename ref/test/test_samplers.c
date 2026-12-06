@@ -439,10 +439,10 @@ static int oracle_sample_y(int32_t *out,
     pos += SAMPLE_Y_POOL_BYTES;
 
     for (j = 0; j < SAMPLE_Y_POOL_S_WORDS; j++) {
-        const uint8_t *sp = pb + 9u * j;
+        const uint8_t *sp = pb + 10u * j;
         s_lo[j] = load_le32(sp);
         s_mid[j] = load_le32(sp + 4);
-        s_hi[j] = (uint32_t)sp[8];
+        s_hi[j] = load_le16(sp + 8);
     }
     for (j = 0; j < SAMPLE_Y_POOL_T_WORDS; j++) {
         const uint8_t *wp = pb + SAMPLE_Y_POOL_S_BYTES + 6u * j;
@@ -455,12 +455,12 @@ static int oracle_sample_y(int32_t *out,
         int32_t xs[GAUSS_BATCH];
         int s;
         for (s = 0; s < GAUSS_BATCH; s++) {
-            uint32_t f = load_le24(batch + 3 * s);
+            uint32_t f = load_le16(batch + 2 * s);
             int i, amb = (f == 0);
-            uint32_t v0 = 0, v1 = 0, v2 = f << 8;
+            uint32_t v0 = 0, v1 = 0, v2 = f << 16;
             uint8_t one[96];
             for (i = 0; i < RCDT_Z_ENTRIES; i++)
-                amb |= (f == (SHUTTLE_RCDT_Z[i][2] >> 8));
+                amb |= (f == (SHUTTLE_RCDT_Z[i][2] >> 16));
             if (cs < SAMPLE_Y_POOL_S_WORDS) {
                 v0 = s_lo[cs];
                 v1 = s_mid[cs];
@@ -479,8 +479,8 @@ static int oracle_sample_y(int32_t *out,
             cdt_scan96(&xs[s], one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
         }
         for (s = 0; s < GAUSS_BATCH && coefcnt < total; s++) {
-            uint8_t yv = batch[96 + s];
-            uint32_t w16 = load_le16(batch + 128 + 2 * s);
+            uint8_t yv = batch[64 + s];
+            uint32_t w16 = load_le16(batch + 96 + 2 * s);
             uint64_t thr =
                 shuttle_exp63_thr((uint32_t)xs[s], (uint32_t)yv);
             uint32_t uh = (w16 >> 1) & 0x7FFFu;
@@ -667,11 +667,11 @@ static int test_resolve_u_pool(void)
         mb0 = ys.buf + 8u + SAMPLE_Y_POOL_BYTES;
         mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
         for (j = 0; j < GAUSS_BATCH; j++) {
-            mb0[3 * j + 0] = 1u;          /* non-ambiguous f = 1 */
-            mb0[96 + j] = 255u;           /* y = 255 */
-            mb0[128 + 2 * j + 0] = 0xFEu; /* u_h = 0x7FFF -> rejects */
-            mb0[128 + 2 * j + 1] = 0xFFu;
-            mb1[3 * j + 0] = 1u; /* non-ambiguous f = 1, y = 0, fold = 0 */
+            mb0[2 * j + 0] = 2u;         /* non-ambiguous f = 2 */
+            mb0[64 + j] = 255u;          /* y = 255 */
+            mb0[96 + 2 * j + 0] = 0xFEu; /* u_h = 0x7FFF -> rejects */
+            mb0[96 + 2 * j + 1] = 0xFFu;
+            mb1[2 * j + 0] = 2u; /* non-ambiguous f = 2, y = 0, fold = 0 */
         }
         ys.pos = 0;
         ys.avail = pre_bytes;
@@ -686,11 +686,11 @@ static int test_resolve_u_pool(void)
         mb0 = ys.buf + 4u + SAMPLE_Y_POOL_BYTES;
         mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
         for (j = 0; j < GAUSS_BATCH; j++) {
-            mb0[3 * j + 0] = 1u;
-            mb0[96 + j] = 255u;
-            mb0[128 + 2 * j + 0] = 0xFEu;
-            mb0[128 + 2 * j + 1] = 0xFFu;
-            mb1[3 * j + 0] = 1u;
+            mb0[2 * j + 0] = 2u;
+            mb0[64 + j] = 255u;
+            mb0[96 + 2 * j + 0] = 0xFEu;
+            mb0[96 + 2 * j + 1] = 0xFFu;
+            mb1[2 * j + 0] = 2u;
         }
         ys.pos = 0;
         ys.avail =
@@ -700,10 +700,10 @@ static int test_resolve_u_pool(void)
             fail = 1;
 
         sample_y_stream_init(&ys, seedY);
-        memset(ys.buf, 0, 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES);
+        memset(ys.buf, 0, pre_bytes);
         ys.pos = 0;
-        ys.avail = 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES;
-        ex = sample_y_stream_vec(&ys, dst64, 32u, SAMPLE_Y_BATCH_CAP);
+        ys.avail = pre_bytes;
+        ex = sample_y_stream_vec(&ys, dst64, 64u, SAMPLE_Y_BATCH_CAP);
         if (ex != 1)
             fail = 1;
     }
@@ -749,9 +749,9 @@ static int test_cursor_determinism(void)
         printf("    NOISE_MINIBATCH_RAND_BYTES macro inconsistent\n");
         fail = 1;
     }
-    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 6 ||
+    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 5 ||
         SAMPLE_Y_POOL_BYTES !=
-            9 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
+            10 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
         printf("    SampleY batch / pool byte budget inconsistent\n");
         fail = 1;
     }

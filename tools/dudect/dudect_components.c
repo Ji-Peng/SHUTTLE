@@ -276,18 +276,21 @@ static int probe_pool(void)
         if (!c) {
             uint8_t *b = slot + SAMPLE_Y_POOL_BYTES;
             for (int j = 0; j < GAUSS_BATCH; j++) {
-                uint32_t f = SHUTTLE_RCDT_Z[j % RCDT_Z_ENTRIES][2] >> 8;
+                uint32_t f = SHUTTLE_RCDT_Z[j % RCDT_Z_ENTRIES][2] >> 16;
                 uint8_t yv = (uint8_t)(1u + ((17u * (unsigned)j) % 255u));
                 uint64_t tj = shuttle_exp63_thr(0, yv);
                 uint32_t w16 =
                     ((uint32_t)(tj >> SAMPLE_Y_TAIL_POOL_BITS) << 1) |
-                    (b[128 + 2 * j] & 1u);
-                b[3 * j + 0] = (uint8_t)(f & 0xFFu);
-                b[3 * j + 1] = (uint8_t)((f >> 8) & 0xFFu);
-                b[3 * j + 2] = (uint8_t)((f >> 16) & 0xFFu);
-                b[96 + j] = yv;
-                b[128 + 2 * j + 0] = (uint8_t)(w16 & 0xFFu);
-                b[128 + 2 * j + 1] = (uint8_t)((w16 >> 8) & 0xFFu);
+                    (b[SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES +
+                       2 * j] &
+                     1u);
+                b[2 * j + 0] = (uint8_t)(f & 0xFFu);
+                b[2 * j + 1] = (uint8_t)((f >> 8) & 0xFFu);
+                b[SAMPLE_Y_CDT_RAND_BYTES + j] = yv;
+                b[SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + 2 * j +
+                  0] = (uint8_t)(w16 & 0xFFu);
+                b[SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + 2 * j +
+                  1] = (uint8_t)((w16 >> 8) & 0xFFu);
             }
         }
     }

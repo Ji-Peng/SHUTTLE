@@ -1565,7 +1565,7 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     if (total > (size_t)KVEC * (size_t)N)
         return 1;
 
-    /* Each 192-byte mini-batch yields at most 32 coefficients, so at least
+    /* Each 160-byte mini-batch yields at most 32 coefficients, so at least
      * min(batch_cap, ceil(total / 32)) mini-batches are guaranteed to be
      * read before sample_y_stream_vec returns. */
     {

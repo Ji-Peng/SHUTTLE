@@ -19,7 +19,8 @@
  * j < L (SHA3-128: SHAKE128, L=8, U=168 B; SHA3-256/512: SHAKE256, L=8,
  * U=136 B; NGCC: L=16, U=128 B), concatenated in lane-major L x U units
  * into one continuous stream: sign block (ceil(KVEC*N/8) B) || pool block
- * (336 B) || up to SAMPLE_Y_BATCH_CAP 192-byte mini-batches.
+ * (SAMPLE_Y_POOL_BYTES B) || up to SAMPLE_Y_BATCH_CAP 160-byte
+ * mini-batches.
  */
 #include "polyvec.h"
 

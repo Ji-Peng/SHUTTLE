@@ -1,38 +1,38 @@
 === SHUTTLE SampleY single-stream pool-format certification ===
-pool: W_s = 16 CDT words (72 bit, 9 B), W_t = 32 Bernoulli words (48 bit, 6 B); 336 B total
-mini-batch: 32 candidates, 192 B ([32x3B f:24] [32x1B y:8] [32x2B fold|u_h:15])
-RCDT_Z: 36 rows, 17 distinct nonzero top24 + zero -> 18 distinct values
-p_s = 18/2^24 = 2^-19.830, p_t = 2^-15
+pool: W_s = 33/37/45 CDT words (80 bit, 10 B), W_t = 32 Bernoulli words (48 bit, 6 B); 522/562/642 B total
+mini-batch: 32 candidates, 160 B ([32x2B f:16] [32x1B y:8] [32x2B fold|u_h:15])
+RCDT_Z: 36 rows, 14 distinct nonzero top16 + zero -> 15 distinct values
+p_s = 15/2^16 = 2^-12.093, p_t = 2^-15
 acceptance acc = 0.889843593360 (certified lower bound: 978393377801/2^40)
 
 SHUTTLE-128: T = 1792 total outputs, B = 24 worst-case attempts/sig
-  SAMPLE_Y_BATCH_CAP = 73 mini-batches (2336 candidates; unconstrained optimum c = 73, log2 eps_attempt = -195.31, log2 eps_sig = -190.72)
+  SAMPLE_Y_BATCH_CAP = 73 mini-batches (2336 candidates; unconstrained optimum c = 72, log2 eps_attempt = -160.26, log2 eps_sig = -155.68)
   log2 P[Bin(2336, acc_lo) < 1792]   = -210.10
-  log2 P[Bin(2336, p_s) > 16]       = -195.31
+  log2 P[Bin(2336, p_s) > 33]       = -159.59
   log2 P[Bin(2336, p_t) > 32]       = -248.87
-  log2 eps_pool per attempt       = -195.31
-  log2 eps_pool per sig (xB=24)   = -190.72   (gate: < -150)
-  log2 (2^80 queries * 2 eps_att / (1/2)) = -113.31   (joint pointwise factor - 1 over Q_s)
-  expected stream consumption     = 62.9 mini-batches, 12643 B (9.41 SHA3 1344B units / 6.17 NGCC 2048B units)
+  log2 eps_pool per attempt       = -159.59
+  log2 eps_pool per sig (xB=24)   = -155.01   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -77.59   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 62.9 mini-batches, 10815 B (8.05 SHA3 1344B units / 5.28 NGCC 2048B units)
 
 SHUTTLE-256: T = 3072 total outputs, B = 38 worst-case attempts/sig
-  SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 120, log2 eps_attempt = -183.09, log2 eps_sig = -177.84)
+  SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 119, log2 eps_attempt = -157.57, log2 eps_sig = -152.32)
   log2 P[Bin(3840, acc_lo) < 3072]   = -195.11
-  log2 P[Bin(3840, p_s) > 16]       = -183.09
+  log2 P[Bin(3840, p_s) > 37]       = -157.12
   log2 P[Bin(3840, p_t) > 32]       = -225.14
-  log2 eps_pool per attempt       = -183.09
-  log2 eps_pool per sig (xB=38)   = -177.84   (gate: < -150)
-  log2 (2^80 queries * 2 eps_att / (1/2)) = -101.09   (joint pointwise factor - 1 over Q_s)
-  expected stream consumption     = 107.9 mini-batches, 21434 B (19.70 SHA3 1088B units / 10.47 NGCC 2048B units)
+  log2 eps_pool per attempt       = -157.12
+  log2 eps_pool per sig (xB=38)   = -151.87   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -75.12   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 107.9 mini-batches, 18207 B (16.73 SHA3 1088B units / 8.89 NGCC 2048B units)
 
 SHUTTLE-512: T = 6144 total outputs, B = 66 worst-case attempts/sig
-  SAMPLE_Y_BATCH_CAP = 231 mini-batches (7392 candidates; unconstrained optimum c = 232, log2 eps_attempt = -166.90, log2 eps_sig = -160.86)
+  SAMPLE_Y_BATCH_CAP = 231 mini-batches (7392 candidates; unconstrained optimum c = 231, log2 eps_attempt = -159.49, log2 eps_sig = -153.44)
   log2 P[Bin(7392, acc_lo) < 6144]   = -169.87
-  log2 P[Bin(7392, p_s) > 16]       = -167.01
+  log2 P[Bin(7392, p_s) > 45]       = -159.49
   log2 P[Bin(7392, p_t) > 32]       = -194.02
-  log2 eps_pool per attempt       = -166.82
-  log2 eps_pool per sig (xB=66)   = -160.78   (gate: < -150)
-  log2 (2^80 queries * 2 eps_att / (1/2)) = -84.82   (joint pointwise factor - 1 over Q_s)
-  expected stream consumption     = 215.8 mini-batches, 42532 B (39.09 SHA3 1088B units / 20.77 NGCC 2048B units)
+  log2 eps_pool per attempt       = -159.49
+  log2 eps_pool per sig (xB=66)   = -153.44   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -77.49   (joint pointwise factor - 1 over Q_s)
+  expected stream consumption     = 215.8 mini-batches, 35933 B (33.03 SHA3 1088B units / 17.55 NGCC 2048B units)
 
 VERDICT: PASS

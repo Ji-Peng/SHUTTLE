@@ -184,7 +184,9 @@ def main():
     args = ap.parse_args()
 
     unit_bytes = sample_y_unit_macros(SAMPLER_H)
-    ws = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS")
+    ws_by_mode = {
+        m: mode_macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS", m) for m in MODES
+    }
     ws_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORD_BYTES")
     wt = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORDS")
     wt_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORD_BYTES")
@@ -193,15 +195,23 @@ def main():
     tpool = macro(SAMPLER_H, "SAMPLE_Y_TAIL_POOL_BITS")
     tbits = tfresh + tpool
 
-    pool_bytes = ws * ws_bytes + wt * wt_bytes
     batch_bytes = BATCH * (sfresh // 8 + 1 + (tfresh + 1) // 8)
-    if (ws, ws_bytes, wt, wt_bytes, sfresh, tfresh, tpool, pool_bytes, batch_bytes) != (
-        16, 9, 32, 6, 24, 15, 48, 336, 192
-    ):
+    if (
+        ws_by_mode[128],
+        ws_by_mode[256],
+        ws_by_mode[512],
+        ws_bytes,
+        wt,
+        wt_bytes,
+        sfresh,
+        tfresh,
+        tpool,
+        batch_bytes,
+    ) != (33, 37, 45, 10, 32, 6, 16, 15, 48, 160):
         raise SystemExit(
             f"unexpected sampler.h layout constants: "
-            f"ws={ws}x{ws_bytes}B wt={wt}x{wt_bytes}B sfresh={sfresh} "
-            f"tfresh={tfresh} tpool={tpool}"
+            f"ws={ws_by_mode}x{ws_bytes}B wt={wt}x{wt_bytes}B sfresh={sfresh} "
+            f"tfresh={tfresh} tpool={tpool} batch={batch_bytes}"
         )
 
     Z = rcdt_tables()["Z"]
@@ -209,7 +219,9 @@ def main():
     assert vals == sorted(vals, reverse=True)
     nz_tops = [v >> (96 - sfresh) for v in vals if (v >> (96 - sfresh)) != 0]
     if len(nz_tops) != len(set(nz_tops)):
-        raise SystemExit("nonzero top24 prefixes of SHUTTLE_RCDT_Z are not distinct")
+        raise SystemExit(
+            f"nonzero top{sfresh} prefixes of SHUTTLE_RCDT_Z are not distinct"
+        )
     tops = sorted(set(nz_tops) | {0})
     p_s = Fraction(len(tops), 1 << sfresh)
     p_t = Fraction(1, 1 << tfresh)
@@ -235,17 +247,29 @@ def main():
     out = []
     out.append("=== SHUTTLE SampleY single-stream pool-format certification ===")
     out.append(
-        "pool: W_s = %d CDT words (%d bit, %d B), W_t = %d Bernoulli words "
-        "(%d bit, %d B); %d B total"
-        % (ws, 96 - sfresh, ws_bytes, wt, tpool, wt_bytes, pool_bytes)
+        "pool: W_s = %d/%d/%d CDT words (%d bit, %d B), W_t = %d Bernoulli words "
+        "(%d bit, %d B); %d/%d/%d B total"
+        % (
+            ws_by_mode[128],
+            ws_by_mode[256],
+            ws_by_mode[512],
+            96 - sfresh,
+            ws_bytes,
+            wt,
+            tpool,
+            wt_bytes,
+            ws_by_mode[128] * ws_bytes + wt * wt_bytes,
+            ws_by_mode[256] * ws_bytes + wt * wt_bytes,
+            ws_by_mode[512] * ws_bytes + wt * wt_bytes,
+        )
     )
     out.append(
-        "mini-batch: %d candidates, %d B ([32x3B f:%d] [32x1B y:8] [32x2B fold|u_h:%d])"
-        % (BATCH, batch_bytes, sfresh, tfresh)
+        "mini-batch: %d candidates, %d B ([32x%dB f:%d] [32x1B y:8] [32x2B fold|u_h:%d])"
+        % (BATCH, batch_bytes, sfresh // 8, sfresh, tfresh)
     )
     out.append(
-        "RCDT_Z: %d rows, %d distinct nonzero top24 + zero -> %d distinct values"
-        % (len(vals), len(nz_tops), len(tops))
+        "RCDT_Z: %d rows, %d distinct nonzero top%d + zero -> %d distinct values"
+        % (len(vals), len(nz_tops), sfresh, len(tops))
     )
     out.append(
         "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d"
@@ -260,6 +284,8 @@ def main():
     for mode, d in MODES.items():
         T = d["KVEC"] * d["N"]
         B = d["B"]
+        ws = ws_by_mode[mode]
+        pool_bytes = ws * ws_bytes + wt * wt_bytes
         c_hdr = mode_macro(SAMPLER_H, "SAMPLE_Y_BATCH_CAP", mode)
         c_min = math.ceil(T / (BATCH * float(acc)))
         best = None

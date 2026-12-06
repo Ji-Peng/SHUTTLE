@@ -6,7 +6,7 @@
  *   - `cdt_scan96` and `noise_magnitude_batch` for ExpandS keygen noise
  *     (grouped 12-byte full-width 96-bit borrow-fold scan).
  *   - `gauss_pool_load`, `sampler_sigma2`, `sampler_thresh63_batch`,
- *     `gauss_finalize`, and `gauss_finalize_batch` for SampleY's 24-bit
+ *     `gauss_finalize`, and `gauss_finalize_batch` for SampleY's 16-bit
  * CDT + 15-bit Q63 Bernoulli pool format.
  *
  * Constant-time guarantees:
@@ -72,7 +72,7 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
 }
 
 /* ===================================================================== *
- *  SampleY pool format: pool load, 24+72-bit CDT, Q63 threshold & tail  *
+ *  SampleY pool format: pool load, 16+80-bit CDT, Q63 threshold & tail  *
  * ===================================================================== */
 
 void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
@@ -83,7 +83,12 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
         const uint8_t *sp = rand + SAMPLE_Y_POOL_S_WORD_BYTES * k;
         p->s_lo[k] = load_le32(sp);
         p->s_mid[k] = load_le32(sp + 4);
-        p->s_hi[k] = (uint32_t)sp[8];
+        p->s_hi[k] = load_le16(sp + 8);
+    }
+    for (; k < SAMPLE_Y_POOL_S_STRIDE; k++) {
+        p->s_lo[k] = 0;
+        p->s_mid[k] = 0;
+        p->s_hi[k] = 0;
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *wp = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
@@ -101,9 +106,9 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
 {
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
-        uint32_t f = load_le24(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
+        uint32_t f = load_le16(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
         uint32_t amb =
-            cdt_top24_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+            cdt_top16_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
         uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_S_WORDS);
         uint32_t v0 =
@@ -112,7 +117,7 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
             pool_select_u32(pool->s_mid, SAMPLE_Y_POOL_S_WORDS, idx);
         uint32_t v2 =
             pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx) |
-            (f << 8);
+            (f << 16);
         x_out[j] = cdt_count96(v0, v1, v2, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
     }
 }
