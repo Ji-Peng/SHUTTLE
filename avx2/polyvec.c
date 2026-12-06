@@ -138,6 +138,20 @@ static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
     const unsigned passes =
         (nfill + (unsigned)XOF_LANES_AVX2 - 1) / (unsigned)XOF_LANES_AVX2;
     unsigned pass, k;
+#    if defined(SHA3_MODE)
+    /* SHAKE128 in whole rate blocks: run the lanes eight at a time on two
+     * round-interleaved 4-way states (f1600x4x2), which keeps both
+     * dependency chains in flight instead of permuting one 4-way state at
+     * a time.  Lane k of each group is stream (8*group + k). */
+    if (use_xof128 && (block_len % SHAKE128_RATE) == 0) {
+        unsigned g;
+        for (g = 0; g < (nfill + 7u) / 8u; g++)
+            shake128x8_squeeze_once(dst + 8u * g,
+                                    block_len / SHAKE128_RATE,
+                                    nonces + 8u * g, nonce_len);
+        return;
+    }
+#    endif
     for (pass = 0; pass < passes; pass++) {
         const uint8_t *seedp[XOF_LANES_AVX2];
         uint8_t *outp[XOF_LANES_AVX2];

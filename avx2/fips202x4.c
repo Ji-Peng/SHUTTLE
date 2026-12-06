@@ -140,6 +140,60 @@ void shake256x4_squeezeblocks(uint8_t *out0, uint8_t *out1, uint8_t *out2,
                            state->s);
 }
 
+/* Write the SHAKE128 rate (21 words) of the four lanes of `s` to out[0..3]
+ * (lane l to out[l]).  Words are transposed four at a time with
+ * unpack/permute so every lane gets 32-byte stores; the last word goes out
+ * with 8-byte stores. */
+static inline void extract_rate168(uint8_t *const out[4],
+                                   const __m256i s[25])
+{
+    unsigned i;
+    for (i = 0; i + 4 <= SHAKE128_RATE / 8; i += 4) {
+        __m256i t0 = _mm256_unpacklo_epi64(s[i + 0], s[i + 1]);
+        __m256i t1 = _mm256_unpackhi_epi64(s[i + 0], s[i + 1]);
+        __m256i t2 = _mm256_unpacklo_epi64(s[i + 2], s[i + 3]);
+        __m256i t3 = _mm256_unpackhi_epi64(s[i + 2], s[i + 3]);
+        _mm256_storeu_si256((__m256i *)(out[0] + 8 * i),
+                            _mm256_permute2x128_si256(t0, t2, 0x20));
+        _mm256_storeu_si256((__m256i *)(out[1] + 8 * i),
+                            _mm256_permute2x128_si256(t1, t3, 0x20));
+        _mm256_storeu_si256((__m256i *)(out[2] + 8 * i),
+                            _mm256_permute2x128_si256(t0, t2, 0x31));
+        _mm256_storeu_si256((__m256i *)(out[3] + 8 * i),
+                            _mm256_permute2x128_si256(t1, t3, 0x31));
+    }
+    for (; i < SHAKE128_RATE / 8; i++) {
+        store2_u64_xmm(out[0] + 8 * i, out[1] + 8 * i,
+                       _mm256_castsi256_si128(s[i]));
+        store2_u64_xmm(out[2] + 8 * i, out[3] + 8 * i,
+                       _mm256_extracti128_si256(s[i], 1));
+    }
+}
+
+void shake128x8_squeeze_once(uint8_t *const out[8], size_t nblocks,
+                             const uint8_t *const in[8], size_t inlen)
+{
+    keccakx4_state st[2];
+    uint8_t *o[8];
+    size_t b;
+    unsigned k;
+
+    keccakx4_absorb_once(st[0].s, SHAKE128_RATE, in[0], in[1], in[2],
+                         in[3], inlen, 0x1F);
+    keccakx4_absorb_once(st[1].s, SHAKE128_RATE, in[4], in[5], in[6],
+                         in[7], inlen, 0x1F);
+    for (k = 0; k < 8; k++)
+        o[k] = out[k];
+    for (b = 0; b < nblocks; b++) {
+        f1600x4x2(st[0].s, st[1].s, KeccakF_RoundConstants);
+        extract_rate168(o, st[0].s);
+        extract_rate168(o + 4, st[1].s);
+        for (k = 0; k < 8; k++)
+            o[k] += SHAKE128_RATE;
+    }
+    shuttle_zeroize(st, sizeof(st));
+}
+
 void shake128x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
                 size_t outlen, const uint8_t *in0, const uint8_t *in1,
                 const uint8_t *in2, const uint8_t *in3, size_t inlen)

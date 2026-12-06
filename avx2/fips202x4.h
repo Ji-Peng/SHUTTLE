@@ -75,6 +75,15 @@ void shake256x4_squeezeblocks(uint8_t *out0, uint8_t *out1, uint8_t *out2,
                               uint8_t *out3, size_t nblocks,
                               keccakx4_state *state);
 
+/* Eight-lane SHAKE128 on two round-interleaved 4-way states (f1600x4x2):
+ * lane k absorbs in[k] (inlen < SHAKE128_RATE bytes) and receives the
+ * first nblocks * SHAKE128_RATE output bytes at out[k].  Byte-identical to
+ * eight scalar SHAKE128 calls. */
+#    define shake128x8_squeeze_once \
+        FIPS202X4_NAMESPACE(shake128x8_squeeze_once)
+void shake128x8_squeeze_once(uint8_t *const out[8], size_t nblocks,
+                             const uint8_t *const in[8], size_t inlen);
+
 #    define shake128x4 FIPS202X4_NAMESPACE(shake128x4)
 void shake128x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
                 size_t outlen, const uint8_t *in0, const uint8_t *in1,
