@@ -206,6 +206,35 @@ int main(void)
                  memcmp(&snap, &drng_algorithm, sizeof(snap)), 0);
     }
 
+    /* Fail-closed DRBG: uninitialized / zeroed drng_algorithm must reject
+     * get_random_number, sig_keygen, and sig_sign with error (-10 for
+     * sig_keygen/sig_sign), and invalid init_random_number must fail. */
+    {
+        DRNG_ctx saved = drng_algorithm;
+        unsigned char tmp_rand[32];
+        unsigned long long out_pk = 0, out_sk = 0, out_sn = 0;
+
+        memset(&drng_algorithm, 0, sizeof(drng_algorithm));
+        check_eq("get_random_number(uninit) != 0",
+                 get_random_number(&drng_algorithm, tmp_rand,
+                                   sizeof(tmp_rand) * 8) != 0,
+                 1);
+        check_eq(
+            "get_random_number(NULL) != 0",
+            get_random_number(NULL, tmp_rand, sizeof(tmp_rand) * 8) != 0,
+            1);
+        check_eq("init_random_number(NULL, ...) != 0",
+                 init_random_number(NULL, tmp_rand, sizeof(tmp_rand)) != 0,
+                 1);
+        check_eq("init_random_number(ctx, NULL, 16) != 0",
+                 init_random_number(&drng_algorithm, NULL, 16) != 0, 1);
+        check_eq("sig_keygen(uninit DRBG) == -10",
+                 sig_keygen(pk, &out_pk, sk, &out_sk), -10);
+        check_eq("sig_sign(uninit DRBG) == -10",
+                 sig_sign(sk, sk_len, msg, sizeof(msg), sn, &out_sn), -10);
+        drng_algorithm = saved;
+    }
+
     free(pk);
     free(sk);
     free(sn);

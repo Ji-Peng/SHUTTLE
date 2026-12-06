@@ -83,6 +83,18 @@ int crypto_sign_verify(const unsigned char *sig, size_t siglen,
 // DRNG_ctx for generating pseudorandom numbers within the SIG scheme
 extern DRNG_ctx drng_algorithm;
 
+/* Constant-time check that drng_algorithm has been instantiated
+ * (reseed_counter != 0^55).  Guards sig_keygen/sig_sign even if linked
+ * against an external DRBG implementation without its own init guard. */
+static int drng_is_initialized(const DRNG_ctx *ctx)
+{
+    unsigned int acc = 0;
+    size_t i;
+    for (i = 0; i < SEEDLEN; i++)
+        acc |= (unsigned int)ctx->reseed_counter[i];
+    return (int)(((acc | (0u - acc)) >> 31) & 1u);
+}
+
 // The following should be used to get pseudorandom numbers
 // get_random_number(&drng_algorithm, random_number,
 // random_number_len_bits);
@@ -114,6 +126,8 @@ int sig_keygen(unsigned char *pk, unsigned long long *pk_len_bytes,
     if (pk == NULL || pk_len_bytes == NULL || sk == NULL ||
         sk_len_bytes == NULL)
         return -2;
+    if (!drng_is_initialized(&drng_algorithm))
+        return -10;
     /* Draw xi (2*lambda bits = SECRETSEEDBYTES bytes) from the DRBG. */
     if (get_random_number(&drng_algorithm, xi,
                           (unsigned long long)SECRETSEEDBYTES * 8) != 0) {
@@ -142,6 +156,8 @@ int sig_sign(unsigned char *sk, unsigned long long sk_len_bytes,
         return -2;
     if (m_len_bytes > (unsigned long long)((size_t)-1))
         return -4;
+    if (!drng_is_initialized(&drng_algorithm))
+        return -10;
     /* Hedged signing: draw rnd (RNDBYTES) from the DRBG.  For a purely
      * deterministic KAT one would zero rnd instead; the byte schedule
      * (xi for KeyGen, then rnd for each Sign) is pinned per MODE.
