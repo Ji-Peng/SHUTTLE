@@ -411,11 +411,13 @@ static void import_cached(poly16 *dst, const poly16 *canonical)
 static void simd_pw_canon(poly16 *a)
 {
 #    if SHUTTLE_NTT_SIGNED
+    const __m256i vq = _mm256_set1_epi16((short)Q);
     unsigned k;
-    for (k = 0; k < N; ++k) {
-        int16_t x = (int16_t)a->coeffs[k];
-        x = (int16_t)(x + ((x >> 15) & (int16_t)Q)); /* x<0 ? x+q : x */
-        a->coeffs[k] = (uint16_t)x;
+    for (k = 0; k < N; k += 16) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)&a->coeffs[k]);
+        x = _mm256_add_epi16(
+            x, _mm256_and_si256(_mm256_srai_epi16(x, 15), vq));
+        _mm256_storeu_si256((__m256i *)&a->coeffs[k], x);
     }
 #    else
     (void)a; /* unsigned valley configs: pointwise already [0,q) */
@@ -922,6 +924,296 @@ int key_relation_ok_ntt(const poly16 bhat[EM],
     shuttle_zeroize(&sec, sizeof(sec));
     return (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
 }
+
+#if defined(SHUTTLE_ROUNDING_SIMD) && SHUTTLE_MODE == 512
+static inline void simd_poly16_rev(poly16 *dst, const poly16 *src)
+{
+    const __m256i shuf = _mm256_setr_epi8(
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12,
+        13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+    unsigned k;
+    for (k = 0; k < N; k += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)&src->coeffs[k]);
+        __m256i t = _mm256_shuffle_epi8(v, shuf);
+        __m256i r = _mm256_permute2x128_si256(t, t, 0x01);
+        _mm256_storeu_si256((__m256i *)&dst->coeffs[N - 16u - k], r);
+    }
+}
+
+int key_relation_and_corr_ntt(int32_t sk_corr[N], poly16 shat_out[ELL],
+                              poly16 ehat_out[EM], const poly16 bhat[EM],
+                              const poly16 Ahat_native[EM * ELL],
+                              const poly s[ELL], const poly ep[EM])
+{
+    struct {
+        poly16 rev;
+        poly16 acc;
+        poly16 acc_e;
+        poly16 prod;
+        poly16 ones;
+    } sec;
+    uint32_t diff = 0;
+    int rel_ok, norm_ok;
+    int64_t S0, E0, V;
+    int i, j;
+    unsigned k;
+    __m256i vdiff = _mm256_setzero_si256();
+
+    {
+        const __m256i vmont = _mm256_set1_epi32((int)MONT);
+#    if !SHUTTLE_NTT_SIGNED
+        const __m256i vq32 = _mm256_set1_epi32((int)Q);
+#    endif
+        for (j = 0; j < ELL; ++j) {
+            for (k = 0; k < N; k += 16) {
+                __m256i a = _mm256_mullo_epi32(
+                    _mm256_loadu_si256((const __m256i *)&s[j].coeffs[k]),
+                    vmont);
+                __m256i b = _mm256_mullo_epi32(
+                    _mm256_loadu_si256(
+                        (const __m256i *)&s[j].coeffs[k + 8]),
+                    vmont);
+#    if SHUTTLE_NTT_SIGNED
+                simd_freeze_pack16(&shat_out[j].coeffs[k], a, b);
+#    else
+                a = _mm256_add_epi32(
+                    a, _mm256_and_si256(_mm256_srai_epi32(a, 31), vq32));
+                b = _mm256_add_epi32(
+                    b, _mm256_and_si256(_mm256_srai_epi32(b, 31), vq32));
+                __m256i pk = _mm256_packus_epi32(a, b);
+                pk = _mm256_permute4x64_epi64(pk, 0xD8);
+                _mm256_storeu_si256((__m256i *)&shat_out[j].coeffs[k], pk);
+#    endif
+            }
+            poly_ntt_simd(&shat_out[j]);
+        }
+    }
+
+    for (i = 0; i < EM; ++i) {
+        {
+            const __m256i vq32 = _mm256_set1_epi32((int)Q);
+            for (k = 0; k < N; k += 16) {
+                __m256i a =
+                    _mm256_loadu_si256((const __m256i *)&ep[i].coeffs[k]);
+                __m256i b = _mm256_loadu_si256(
+                    (const __m256i *)&ep[i].coeffs[k + 8]);
+                a = _mm256_add_epi32(
+                    a, _mm256_and_si256(_mm256_srai_epi32(a, 31), vq32));
+                b = _mm256_add_epi32(
+                    b, _mm256_and_si256(_mm256_srai_epi32(b, 31), vq32));
+                __m256i pk = _mm256_packus_epi32(a, b);
+                pk = _mm256_permute4x64_epi64(pk, 0xD8);
+                _mm256_storeu_si256((__m256i *)&ehat_out[i].coeffs[k], pk);
+            }
+            poly_ntt_simd(&ehat_out[i]);
+        }
+
+        for (j = 0; j < ELL; ++j) {
+            poly_pointwise_montgomery_simd(
+                &sec.prod, &Ahat_native[i * ELL + j], &shat_out[j]);
+            simd_pw_canon(&sec.prod);
+            if (j == 0)
+                sec.acc = sec.prod;
+            else
+                poly16_add(&sec.acc, &sec.acc, &sec.prod);
+        }
+
+#    if SHUTTLE_NTT_SIGNED
+        {
+            const __m256i vq32 = _mm256_set1_epi32((int)Q);
+            const __m256i vqm1 = _mm256_set1_epi32((int)Q - 1);
+            for (k = 0; k < N; k += 8) {
+                __m256i bv = _mm256_cvtepi16_epi32(
+                    _mm_loadu_si128((const __m128i *)&bhat[i].coeffs[k]));
+                __m256i ev = _mm256_cvtepi16_epi32(_mm_loadu_si128(
+                    (const __m128i *)&ehat_out[i].coeffs[k]));
+                __m256i rv = _mm256_cvtepu16_epi32(
+                    _mm_loadu_si128((const __m128i *)&sec.acc.coeffs[k]));
+                __m256i lhs = simd_freeze(_mm256_sub_epi32(bv, ev));
+                rv = _mm256_sub_epi32(
+                    rv,
+                    _mm256_and_si256(_mm256_cmpgt_epi32(rv, vqm1), vq32));
+                vdiff = _mm256_or_si256(vdiff, _mm256_xor_si256(lhs, rv));
+            }
+        }
+#    else
+        {
+            const __m256i vq16 = _mm256_set1_epi16((int16_t)(uint16_t)Q);
+            const __m256i vsign = _mm256_set1_epi16((int16_t)-32768);
+            for (k = 0; k < N; k += 16) {
+                __m256i bv = _mm256_loadu_si256(
+                    (const __m256i *)&bhat[i].coeffs[k]);
+                __m256i ev = _mm256_loadu_si256(
+                    (const __m256i *)&ehat_out[i].coeffs[k]);
+                __m256i rv = _mm256_loadu_si256(
+                    (const __m256i *)&sec.acc.coeffs[k]);
+                bv = _mm256_min_epu16(bv, _mm256_sub_epi16(bv, vq16));
+                ev = _mm256_min_epu16(ev, _mm256_sub_epi16(ev, vq16));
+                rv = _mm256_min_epu16(rv, _mm256_sub_epi16(rv, vq16));
+                __m256i lt =
+                    _mm256_cmpgt_epi16(_mm256_xor_si256(ev, vsign),
+                                       _mm256_xor_si256(bv, vsign));
+                __m256i lhs = _mm256_add_epi16(_mm256_sub_epi16(bv, ev),
+                                               _mm256_and_si256(lt, vq16));
+                vdiff = _mm256_or_si256(vdiff, _mm256_xor_si256(lhs, rv));
+            }
+        }
+#    endif
+    }
+    diff = (uint32_t)(_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                          vdiff, _mm256_setzero_si256())) ^
+                      -1);
+    rel_ok = (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
+
+    S0 = poly_array_sqnorm(s, (unsigned)ELL);
+    E0 = poly_array_sqnorm(ep, (unsigned)EM);
+    V = (int64_t)ALPHA_1 * ALPHA_1 + (int64_t)(ALPHA_S * ALPHA_S) * S0 +
+        (int64_t)(ALPHA_E * ALPHA_E) * E0;
+    norm_ok = (int)(1u ^ ct_lt_u64((uint64_t)(BK_SQ - BK_LOW_SQ),
+                                   (uint64_t)V - (uint64_t)BK_LOW_SQ));
+
+    /* Exact autocorrelation C[d] = <sk_tilde, sk_tilde * X^d> via 2 iNTTs,
+     * reusing shat and ehat.  Under V <= BK_SQ, |S_d| <= S0 < Q/2 and
+     * |E_d| <= E0 < Q/2 across all three parameter sets. */
+    {
+        const __m256i vone16 = _mm256_set1_epi16(1);
+        const __m256i vq32 = _mm256_set1_epi32((int)Q);
+        const __m256i vhalfq = _mm256_set1_epi32((int)(Q / 2));
+        const __m256i vas2 = _mm256_set1_epi32((int)(ALPHA_S * ALPHA_S));
+        const __m256i vae2 = _mm256_set1_epi32((int)(ALPHA_E * ALPHA_E));
+
+        for (k = 0; k < N; k += 16)
+            _mm256_storeu_si256((__m256i *)&sec.ones.coeffs[k], vone16);
+
+        for (j = 0; j < ELL; ++j) {
+            simd_poly16_rev(&sec.rev, &shat_out[j]);
+            poly_pointwise_montgomery_simd(&sec.prod, &shat_out[j],
+                                           &sec.rev);
+            simd_pw_canon(&sec.prod);
+            if (j == 0)
+                sec.acc = sec.prod;
+            else
+                poly16_add(&sec.acc, &sec.acc, &sec.prod);
+        }
+        poly_pointwise_montgomery_simd(&sec.acc, &sec.acc, &sec.ones);
+        simd_pw_canon(&sec.acc);
+        poly_pointwise_montgomery_simd(&sec.acc, &sec.acc, &sec.ones);
+        simd_pw_canon(&sec.acc);
+        poly_invntt_tomont_simd(&sec.acc);
+
+        for (i = 0; i < EM; ++i) {
+            simd_poly16_rev(&sec.rev, &ehat_out[i]);
+            poly_pointwise_montgomery_simd(&sec.prod, &ehat_out[i],
+                                           &sec.rev);
+            simd_pw_canon(&sec.prod);
+            if (i == 0)
+                sec.acc_e = sec.prod;
+            else
+                poly16_add(&sec.acc_e, &sec.acc_e, &sec.prod);
+        }
+        poly_invntt_tomont_simd(&sec.acc_e);
+
+        for (k = 0; k < N; k += 8) {
+            __m256i sv = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)&sec.acc.coeffs[k]));
+            __m256i ev = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)&sec.acc_e.coeffs[k]));
+            sv = _mm256_sub_epi32(
+                sv,
+                _mm256_and_si256(_mm256_cmpgt_epi32(sv, vhalfq), vq32));
+            ev = _mm256_sub_epi32(
+                ev,
+                _mm256_and_si256(_mm256_cmpgt_epi32(ev, vhalfq), vq32));
+            _mm256_storeu_si256(
+                (__m256i *)&sk_corr[k],
+                _mm256_add_epi32(_mm256_mullo_epi32(sv, vas2),
+                                 _mm256_mullo_epi32(ev, vae2)));
+        }
+        sk_corr[0] = (int32_t)V;
+    }
+
+    shuttle_zeroize(&sec, sizeof(sec));
+    return rel_ok & norm_ok;
+}
+
+/* Reconstruct compressed z = yp - [1, s, e'] * c' directly in the NTT
+ * domain reusing shat (MONT * NTT(s)) and ehat (NTT(e')). */
+void irs_finish_z_ntt(poly z[KVEC], const poly yp[KVEC],
+                      const unsigned short *jl, const int16_t *ev,
+                      unsigned int cnt, const poly16 shat[ELL],
+                      const poly16 ehat[EM])
+{
+    struct {
+        poly16 chat;
+        poly16 chat_rinv;
+        poly16 prod;
+        poly16 ones;
+    } sec;
+    const __m256i vone16 = _mm256_set1_epi16(1);
+    const __m256i vq32 = _mm256_set1_epi32((int)Q);
+    const __m256i vhalfq = _mm256_set1_epi32((int)(Q / 2));
+    unsigned int s, k;
+    int i;
+
+    memmove(&z[0], &yp[0], sizeof(poly));
+    if (cnt == 0u) {
+        memmove(&z[1], &yp[1], (KVEC - 1) * sizeof(poly));
+        return;
+    }
+
+    memset(&sec.chat, 0, sizeof(sec.chat));
+    for (s = 0; s < cnt; ++s) {
+        int32_t e = (int32_t)ct_barrier_u32((uint32_t)(int32_t)ev[s]);
+        int32_t m = e >> 31; /* ct: no branch; 0 if +1, -1 if -1 */
+        z[0].coeffs[jl[s]] -= e;
+        sec.chat.coeffs[jl[s]] = (uint16_t)(1 + (m & ((int32_t)Q - 2)));
+    }
+    poly_ntt_simd(&sec.chat);
+
+    for (k = 0; k < N; k += 16)
+        _mm256_storeu_si256((__m256i *)&sec.ones.coeffs[k], vone16);
+    poly_pointwise_montgomery_simd(&sec.chat_rinv, &sec.chat, &sec.ones);
+
+    for (i = 0; i < ELL; ++i) {
+        poly_pointwise_montgomery_simd(&sec.prod, &sec.chat_rinv,
+                                       &shat[i]);
+        poly_invntt_tomont_simd(&sec.prod);
+        for (k = 0; k < N; k += 8) {
+            __m256i pv = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)&sec.prod.coeffs[k]));
+            pv = _mm256_sub_epi32(
+                pv,
+                _mm256_and_si256(_mm256_cmpgt_epi32(pv, vhalfq), vq32));
+            _mm256_storeu_si256(
+                (__m256i *)&z[1 + i].coeffs[k],
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(
+                        (const __m256i *)&yp[1 + i].coeffs[k]),
+                    pv));
+        }
+    }
+
+    for (i = 0; i < EM; ++i) {
+        poly_pointwise_montgomery_simd(&sec.prod, &sec.chat, &ehat[i]);
+        poly_invntt_tomont_simd(&sec.prod);
+        for (k = 0; k < N; k += 8) {
+            __m256i pv = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)&sec.prod.coeffs[k]));
+            pv = _mm256_sub_epi32(
+                pv,
+                _mm256_and_si256(_mm256_cmpgt_epi32(pv, vhalfq), vq32));
+            _mm256_storeu_si256(
+                (__m256i *)&z[1 + ELL + i].coeffs[k],
+                _mm256_sub_epi32(
+                    _mm256_loadu_si256(
+                        (const __m256i *)&yp[1 + ELL + i].coeffs[k]),
+                    pv));
+        }
+    }
+
+    shuttle_zeroize(&sec, sizeof(sec));
+}
+#endif
 
 /* ====================================================================== *
  *  highbits / hint (alg:makehint, alg:usehint LIVE mod-q) *

@@ -2,11 +2,13 @@
 #define SHUTTLE_CONFIG_H
 
 /*
- * Compile-time configuration for the SHUTTLE signature scheme (AVX2 backend).
+ * Compile-time configuration for the SHUTTLE signature scheme (AVX2
+ * backend).
  *
- * Byte-identical to ref/config.h except the namespace tail _ref -> _avx2, so
- * the AVX2 libraries co-link with the reference and AVX-512 ones without symbol
- * clash.  See ref/config.h for the SHUTTLE_MODE documentation.
+ * Byte-identical to ref/config.h except the namespace tail _ref -> _avx2,
+ * so the AVX2 libraries co-link with the reference and AVX-512 ones
+ * without symbol clash.  See ref/config.h for the SHUTTLE_MODE
+ * documentation.
  *
  * Override at build time with: -DSHUTTLE_MODE=128|256|512.
  */
@@ -32,5 +34,14 @@
 #endif
 
 #include "namespace.h"
+
+#if !DISABLE_NAMESPACE
+#    define reject_sample_sign_blk \
+        SHUTTLE_NAMESPACE(reject_sample_sign_blk)
+#    define key_relation_and_corr_ntt \
+        SHUTTLE_NAMESPACE(key_relation_and_corr_ntt)
+#    define reject_sample_sign_ev SHUTTLE_NAMESPACE(reject_sample_sign_ev)
+#    define irs_finish_z_ntt SHUTTLE_NAMESPACE(irs_finish_z_ntt)
+#endif
 
 #endif /* SHUTTLE_CONFIG_H */

@@ -92,17 +92,19 @@ void poly_ntt_import(poly16 *a)
  * ===================================================================== */
 
 #if SHUTTLE_NTT_SIGNED
+#    include <immintrin.h>
 /* Map the centered red16 output of s256_reduce_avx into [0,q): add q to
  * every negative int16 lane (constant-time sign-mask).  Operates in place
  * on the poly16 viewed as signed int16. */
 static void canon_signed_to_unsigned(poly16 *a)
 {
-    int16_t *p = (int16_t *)a->coeffs;
+    const __m256i vq = _mm256_set1_epi16((short)Q);
     int i;
-    for (i = 0; i < N; i++) {
-        int16_t x = p[i];
-        x = (int16_t)(x + ((x >> 15) & (int16_t)Q)); /* x<0 ? x+q : x */
-        p[i] = x;
+    for (i = 0; i < N; i += 16) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)&a->coeffs[i]);
+        x = _mm256_add_epi16(
+            x, _mm256_and_si256(_mm256_srai_epi16(x, 15), vq));
+        _mm256_storeu_si256((__m256i *)&a->coeffs[i], x);
     }
 }
 #endif
