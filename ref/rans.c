@@ -18,6 +18,9 @@
 
 #include <stdint.h>
 #include <string.h>
+#if defined(__AVX2__)
+#    include <immintrin.h>
+#endif
 
 #define PB RANS_PROB_BITS
 #define PSCALE (1u << PB)
@@ -707,106 +710,203 @@ static inline int enc_put_safe(uint32_t *xp, uint8_t *out, size_t *posp,
 #if RANS_INTERLEAVED_STREAMS == 2
 #    if defined(__x86_64__) && \
         (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
-/* q-lookahead encode step for x86-64 BMI2.
- *
- * Since x = (q << 12) + r with 0 <= r < 2^12 and x_max = freq << 19,
- * x >= x_max iff q > f7m1 = (freq << 7) - 1, and a second renorm byte
- * (x >= freq << 27) is only possible when freq < 16 (f7m1 <= 2046) and
- * (q >> 8) > f7m1.  Because q finishes 4 cycles before x, computing the
- * renorm shift count from q hides the compare/shift-count latency in the
- * shadow of q * m_freq + add, reducing the loop-carried x chain to 9
- * cycles. Using xor+setc (rather than sbb) breaks false register
- * dependencies. */
-static inline void enc_step_q(uint64_t *xp, uint32_t *qp, uint8_t **opp,
-                              const rans_esym *e)
+/* Convert src[0..cnt-1] to byte offsets (s + tbl_off) << 4 into
+ * rans_all_esym, checking 0 <= src[i] - lo < nn in SIMD when available.
+ * Returns 0 on success, -2 if any symbol is out of support. */
+static inline int rans_prep_offs(uint16_t *dst, const int32_t *src,
+                                 size_t cnt, int32_t lo, uint32_t nn,
+                                 uint32_t tbl_off)
 {
-    uint64_t x = *xp;
-    uint32_t q = *qp;
-    uint8_t *op = *opp;
-    uint64_t t0, t1, t2;
-    __asm__(
-        "mov (%[e]), %k[t0]\n\t"
-        "mov %b[x], -1(%[op])\n\t"
-        "xor %k[t1], %k[t1]\n\t"
-        "cmp %[q], %k[t0]\n\t"
-        "setc %b[t1]\n\t"
-        "sub %[t1], %[op]\n\t"
-        "lea (,%[t1],8), %k[t2]\n\t"
-        "shrx %k[t2], %k[x], %k[x]\n\t"
-        "cmp $2046, %k[t0]\n\t"
-        "jbe 1f\n\t"
-        "2:\n\t"
-        "mov 4(%[e]), %k[t1]\n\t"
-        "imul %[x], %[t1]\n\t"
-        "movzwl 14(%[e]), %k[t2]\n\t"
-        "shrx %[t2], %[t1], %q[q]\n\t"
-        "add 8(%[e]), %k[x]\n\t"
-        "movzwl 12(%[e]), %k[t2]\n\t"
-        "imul %[q], %k[t2]\n\t"
-        "add %k[t2], %k[x]\n\t"
-        ".subsection 1\n\t"
-        "1:\n\t"
-        "shr $8, %[q]\n\t"
-        "cmp %[q], %k[t0]\n\t"
-        "jae 2b\n\t"
-        "mov %b[x], -1(%[op])\n\t"
-        "dec %[op]\n\t"
-        "shr $8, %k[x]\n\t"
-        "jmp 2b\n\t"
-        ".previous\n\t"
-        : [x] "+Q"(x), [q] "+r"(q), [op] "+r"(op), [t0] "=&r"(t0),
-          [t1] "=&Q"(t1), [t2] "=&r"(t2)
-        : [e] "r"(e)
-        : "cc", "memory");
-    *xp = x;
-    *qp = q;
-    *opp = op;
+    size_t i = 0;
+#        if defined(__AVX2__)
+    if (cnt >= 16) {
+        const __m256i vlo = _mm256_set1_epi32(lo);
+        const __m256i vsign = _mm256_set1_epi32((int)0x80000000u);
+        const __m256i vnmax =
+            _mm256_set1_epi32((int)((nn - 1u) ^ 0x80000000u));
+        const __m256i vbase = _mm256_set1_epi32((int)(tbl_off << 4));
+        __m256i bad = _mm256_setzero_si256();
+        for (; i + 16 <= cnt; i += 16) {
+            __m256i a0 = _mm256_sub_epi32(
+                _mm256_loadu_si256((const __m256i *)(src + i)), vlo);
+            __m256i a1 = _mm256_sub_epi32(
+                _mm256_loadu_si256((const __m256i *)(src + i + 8)), vlo);
+            bad = _mm256_or_si256(
+                bad,
+                _mm256_or_si256(
+                    _mm256_cmpgt_epi32(_mm256_xor_si256(a0, vsign), vnmax),
+                    _mm256_cmpgt_epi32(_mm256_xor_si256(a1, vsign),
+                                       vnmax)));
+            __m256i o0 = _mm256_add_epi32(_mm256_slli_epi32(a0, 4), vbase);
+            __m256i o1 = _mm256_add_epi32(_mm256_slli_epi32(a1, 4), vbase);
+            __m256i pk =
+                _mm256_permute4x64_epi64(_mm256_packs_epi32(o0, o1), 0xD8);
+            _mm256_storeu_si256((__m256i *)(dst + i), pk);
+        }
+        if (RANS_UNLIKELY(!_mm256_testz_si256(bad, bad)))
+            return -2;
+    }
+#        endif
+    for (; i < cnt; i++) {
+        uint32_t s = (uint32_t)src[i] - (uint32_t)lo;
+        if (RANS_UNLIKELY(s >= nn))
+            return -2;
+        dst[i] = (uint16_t)((s + tbl_off) << 4);
+    }
+    return 0;
 }
 
-static int enc_run_pair(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
-                        size_t *posp, const int32_t *src, size_t cnt,
-                        size_t t0, int32_t lo, uint32_t nn,
-                        const rans_esym *tbl)
+/* Fused two-stream shifted-reciprocal pair loop over precomputed uint16_t
+ * byte offsets into rans_all_esym.
+ *
+ * Uses the exact shifted-reciprocal identity:
+ *   ((uint64_t)x * rcp) >> (rsh32 + 8*r) == (x >> (8*r)) / freq
+ * for all freq in [1, 4096], x in [2^23, 2^31), and r in {0, 1, 2},
+ * allowing x * rcp to launch before renormalization completes. */
+static inline uint8_t *enc_pair_loop_off_sr(
+    uint64_t *x0p, uint64_t *x1p, uint64_t *q0p, uint64_t *q1p,
+    uint8_t *op, const uint16_t *sp, size_t pairs, const uint8_t *tbl_b)
+{
+    uint64_t x0 = *x0p;
+    uint64_t x1 = *x1p;
+    uint64_t q0 = *q0p;
+    uint64_t q1 = *q1p;
+    const uint16_t *end = sp - (pairs << 1);
+    uint64_t t0, t1, t2, e;
+    __asm__ __volatile__(
+        ".p2align 4\n\t"
+        "1:\n\t"
+        "movzwl -2(%[sp]), %k[e]\n\t"
+        "mov 4(%[tbl],%[e]), %k[t1]\n\t"
+        "imul %[x1], %[t1]\n\t"
+        "mov (%[tbl],%[e]), %k[t0]\n\t"
+        "mov %b[x1], -1(%[op])\n\t"
+        "xor %k[t2], %k[t2]\n\t"
+        "cmp %k[q1], %k[t0]\n\t"
+        "setb %b[t2]\n\t"
+        "cmp $2046, %k[t0]\n\t"
+        "jbe 3f\n\t"
+        "4:\n\t"
+        "sub %[t2], %[op]\n\t"
+        "movzwl 14(%[tbl],%[e]), %k[t0]\n\t"
+        "shl $3, %k[t2]\n\t"
+        "add %k[t2], %k[t0]\n\t"
+        "shrx %k[t2], %k[x1], %k[x1]\n\t"
+        "shrx %[t0], %[t1], %[q1]\n\t"
+        "add 8(%[tbl],%[e]), %k[x1]\n\t"
+        "movzwl 12(%[tbl],%[e]), %k[t2]\n\t"
+        "imul %k[q1], %k[t2]\n\t"
+        "add %k[t2], %k[x1]\n\t"
+
+        "movzwl -4(%[sp]), %k[e]\n\t"
+        "mov 4(%[tbl],%[e]), %k[t1]\n\t"
+        "imul %[x0], %[t1]\n\t"
+        "mov (%[tbl],%[e]), %k[t0]\n\t"
+        "mov %b[x0], -1(%[op])\n\t"
+        "xor %k[t2], %k[t2]\n\t"
+        "cmp %k[q0], %k[t0]\n\t"
+        "setb %b[t2]\n\t"
+        "cmp $2046, %k[t0]\n\t"
+        "jbe 5f\n\t"
+        "6:\n\t"
+        "sub %[t2], %[op]\n\t"
+        "movzwl 14(%[tbl],%[e]), %k[t0]\n\t"
+        "shl $3, %k[t2]\n\t"
+        "add %k[t2], %k[t0]\n\t"
+        "shrx %k[t2], %k[x0], %k[x0]\n\t"
+        "shrx %[t0], %[t1], %[q0]\n\t"
+        "add 8(%[tbl],%[e]), %k[x0]\n\t"
+        "movzwl 12(%[tbl],%[e]), %k[t2]\n\t"
+        "imul %k[q0], %k[t2]\n\t"
+        "add %k[t2], %k[x0]\n\t"
+
+        "sub $4, %[sp]\n\t"
+        "cmp %[end], %[sp]\n\t"
+        "jne 1b\n\t"
+        ".subsection 1\n\t"
+        "3:\n\t"
+        "shr $8, %k[q1]\n\t"
+        "cmp %k[q1], %k[t0]\n\t"
+        "jae 4b\n\t"
+        "mov %k[x1], %k[t0]\n\t"
+        "shr $8, %k[t0]\n\t"
+        "mov %b[t0], -2(%[op])\n\t"
+        "inc %k[t2]\n\t"
+        "jmp 4b\n\t"
+        "5:\n\t"
+        "shr $8, %k[q0]\n\t"
+        "cmp %k[q0], %k[t0]\n\t"
+        "jae 6b\n\t"
+        "mov %k[x0], %k[t0]\n\t"
+        "shr $8, %k[t0]\n\t"
+        "mov %b[t0], -2(%[op])\n\t"
+        "inc %k[t2]\n\t"
+        "jmp 6b\n\t"
+        ".previous\n\t"
+        : [x0] "+Q"(x0), [x1] "+Q"(x1), [q0] "+r"(q0), [q1] "+r"(q1),
+          [op] "+r"(op), [sp] "+r"(sp), [t0] "=&Q"(t0), [t1] "=&r"(t1),
+          [t2] "=&Q"(t2), [e] "=&r"(e)
+        : [end] "r"(end), [tbl] "r"(tbl_b)
+        : "cc", "memory");
+    *x0p = x0;
+    *x1p = x1;
+    *q0p = q0;
+    *q1p = q1;
+    return op;
+}
+
+static int enc_run_offs(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
+                        size_t *posp, const uint16_t *offs, size_t cnt,
+                        size_t t0)
 {
     uint64_t x0 = *x0p;
     uint64_t x1 = *x1p;
     size_t pos = *posp;
     size_t j = cnt;
+    const uint8_t *tbl_b = (const uint8_t *)rans_all_esym;
 
-    /* Align top symbol to odd stream (x1) so pairs run in (x1, x0) order
-     * with zero peel/tail for even cnt at even t0. */
     if (j > 0 && ((t0 + j - 1) & 1u) == 0) {
         j--;
-        uint32_t s = (uint32_t)src[j] - (uint32_t)lo;
-        if (RANS_UNLIKELY(s >= nn))
-            return -2;
         uint32_t tmp = (uint32_t)x0;
-        if (enc_put_safe(&tmp, out, &pos, &tbl[s]) != 0)
+        if (enc_put_safe(&tmp, out, &pos,
+                         (const rans_esym *)(tbl_b + offs[j])) != 0)
             return -2;
         x0 = tmp;
     }
-    uint32_t q0 = (uint32_t)(x0 >> PB);
-    uint32_t q1 = (uint32_t)(x1 >> PB);
+
+    uint64_t q0 = x0 >> PB;
+    uint64_t q1 = x1 >> PB;
     uint8_t *op = out + pos;
     uint8_t *floor_p = out + (size_t)(4 * RN);
+
+    while (j >= 2 && op >= floor_p + 4) {
+        size_t pairs = j >> 1;
+        size_t safe_pairs = (size_t)(op - floor_p) >> 2;
+        if (pairs > safe_pairs)
+            pairs = safe_pairs;
+        op = enc_pair_loop_off_sr(&x0, &x1, &q0, &q1, op, offs + j, pairs,
+                                  tbl_b);
+        j -= pairs << 1;
+    }
+
+    pos = (size_t)(op - out);
     while (j >= 2) {
-        uint32_t s1 = (uint32_t)src[j - 1] - (uint32_t)lo;
-        uint32_t s0 = (uint32_t)src[j - 2] - (uint32_t)lo;
-        if (RANS_UNLIKELY((s1 >= nn) | (s0 >= nn)))
+        uint32_t tmp1 = (uint32_t)x1;
+        uint32_t tmp0 = (uint32_t)x0;
+        if (enc_put_safe(&tmp1, out, &pos,
+                         (const rans_esym *)(tbl_b + offs[j - 1])) != 0)
             return -2;
-        enc_step_q(&x1, &q1, &op, &tbl[s1]);
-        enc_step_q(&x0, &q0, &op, &tbl[s0]);
-        if (RANS_UNLIKELY(op < floor_p))
+        if (enc_put_safe(&tmp0, out, &pos,
+                         (const rans_esym *)(tbl_b + offs[j - 2])) != 0)
             return -2;
+        x1 = tmp1;
+        x0 = tmp0;
         j -= 2;
     }
-    pos = (size_t)(op - out);
     if (j > 0) {
-        uint32_t s = (uint32_t)src[0] - (uint32_t)lo;
-        if (RANS_UNLIKELY(s >= nn))
-            return -2;
         uint32_t tmp = (uint32_t)x1;
-        if (enc_put_safe(&tmp, out, &pos, &tbl[s]) != 0)
+        if (enc_put_safe(&tmp, out, &pos,
+                         (const rans_esym *)(tbl_b + offs[0])) != 0)
             return -2;
         x1 = tmp;
     }
@@ -814,6 +914,28 @@ static int enc_run_pair(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
     *x0p = (uint32_t)x0;
     *x1p = (uint32_t)x1;
     *posp = pos;
+    return 0;
+}
+
+static int enc_run_pair(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
+                        size_t *posp, const int32_t *src, size_t cnt,
+                        size_t t0, int32_t lo, uint32_t nn,
+                        const rans_esym *tbl)
+{
+    uint32_t tbl_off = (uint32_t)(tbl - rans_all_esym);
+    uint16_t offs[1024];
+    size_t j = cnt;
+
+    while (j > 0) {
+        size_t chunk = (j > 1024u) ? 1024u : j;
+        size_t base = j - chunk;
+        if (RANS_UNLIKELY(rans_prep_offs(offs, src + base, chunk, lo, nn,
+                                         tbl_off) != 0))
+            return -2;
+        if (enc_run_offs(x0p, x1p, out, posp, offs, chunk, t0 + base) != 0)
+            return -2;
+        j = base;
+    }
     return 0;
 }
 #    else

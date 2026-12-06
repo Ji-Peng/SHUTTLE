@@ -109,6 +109,26 @@
 #    define SHUTTLE_SIGN_SIMD 1
 #    include "simd_red.h"
 void poly_ntt_simd_import(poly16 *a);
+#    if SHUTTLE_MODE == 512
+int key_relation_and_corr_ntt(int32_t sk_corr[N], poly16 shat_out[ELL],
+                              poly16 ehat_out[EM], const poly16 bhat[EM],
+                              const poly16 Ahat_native[EM * ELL],
+                              const poly s[ELL], const poly ep[EM]);
+unsigned int reject_sample_sign_ev(const uint8_t coins[IRS_COIN_BYTES],
+                                   int16_t ev_out[TAU],
+                                   unsigned short jl_out[N],
+                                   const poly y[KVEC], const poly *c,
+                                   const poly sk_full[KVEC],
+                                   const int32_t sk_corr[N]);
+void irs_finish_z_ntt(poly z[KVEC], const poly yp[KVEC],
+                      const unsigned short *jl, const int16_t *ev,
+                      unsigned int cnt, const poly16 shat[ELL],
+                      const poly16 ehat[EM]);
+#    else
+void reject_sample_sign_blk(const uint8_t coins[IRS_COIN_BYTES],
+                            poly z[KVEC], const poly y[KVEC],
+                            const poly *c, const poly sk_full[KVEC]);
+#    endif
 #endif
 
 /* Defensive cap on the retry loops.  IRS is rejection-free, so the only
@@ -556,12 +576,21 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     struct {
         uint8_t masterK[CHALLENGESEEDBYTES];
         poly sk_full[KVEC];
+#ifdef SHUTTLE_SIGN_SIMD
+#    if SHUTTLE_MODE == 512
+        poly16 shat[ELL];
+        poly16 ehat[EM];
+        int32_t sk_corr[N];
+        int16_t irs_ev[TAU];
+#    endif
+#else
         poly sk_tilde[KVEC];
+        poly z_tilde[KVEC];
+#endif
         uint8_t seedY[SECRETSEEDBYTES];
         poly y[KVEC];
         poly yp[KVEC];
         poly comY[EM];
-        poly z_tilde[KVEC];
         poly z[KVEC];
         uint8_t irs_coin[IRS_COIN_BYTES];
         poly comY_h[EM];
@@ -631,11 +660,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_SETUP);
 
     /* Verify exact KeyGen relation b == a_gen + A_gen*s + e' (mod q) in
-     * the NTT domain in constant time, reusing bhat and native hAgen with
-     * no inverse NTT and no second Ahat import. */
+     * the NTT domain and the [BK_LOW_SQ, BK_SQ] norm window in constant
+     * time, precomputing the exact autocorrelation sk_corr for IRS on
+     * SIMD.
+     */
     {
+#if defined(SHUTTLE_SIGN_SIMD) && SHUTTLE_MODE == 512
+        int ok = key_relation_and_corr_ntt(sec.sk_corr, sec.shat, sec.ehat,
+                                           bhat, hAgen, &sec.sk_full[1],
+                                           &sec.sk_full[1 + ELL]);
+#else
         int ok = key_relation_ok_ntt(bhat, hAgen, &sec.sk_full[1],
                                      &sec.sk_full[1 + ELL]);
+#endif
         SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
         if (!ok) {
             ret = -2;
@@ -660,6 +697,29 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
 
+#if defined(SHUTTLE_SIGN_SIMD) && SHUTTLE_MODE != 512
+    /* Verify V = ||StretchS(sk_full)||^2 lies in [BK_LOW_SQ, BK_SQ]
+     * directly from sk_full = [1, s, e'] without materializing
+     * sk_tilde[KVEC]. */
+    {
+        int64_t s_sq, e_sq, V;
+        int ok;
+        PROF_START(t_st);
+        s_sq = poly_array_sqnorm(&sec.sk_full[1], (unsigned)ELL);
+        e_sq = poly_array_sqnorm(&sec.sk_full[1 + ELL], (unsigned)EM);
+        V = (int64_t)ALPHA_1 * ALPHA_1 +
+            (int64_t)(ALPHA_S * ALPHA_S) * s_sq +
+            (int64_t)(ALPHA_E * ALPHA_E) * e_sq;
+        ok = (int)(1u ^ ct_lt_u64((uint64_t)(BK_SQ - BK_LOW_SQ),
+                                  (uint64_t)V - (uint64_t)BK_LOW_SQ));
+        PROF_STOP(PT_SETUP, t_st);
+        SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
+        if (!ok) {
+            ret = -2;
+            goto cleanup;
+        }
+    }
+#elif !defined(SHUTTLE_SIGN_SIMD)
     /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant), and verify
      * V = ||sk_tilde||^2 lies in KeyGen's [BK_LOW_SQ, BK_SQ] window once
      * per signature before running any attempt. */
@@ -676,6 +736,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             goto cleanup;
         }
     }
+#endif
     PROF_CTX(PC_OTHER);
 
     kappa = 0; /* Step 6 */
@@ -774,10 +835,27 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_START(t_irs);
             irs_coins(sec.irs_coin, sec.seedY);
 
+#ifdef SHUTTLE_SIGN_SIMD
+#    if SHUTTLE_MODE == 512
+            {
+                unsigned short jl[N];
+                unsigned int cnt = reject_sample_sign_ev(
+                    sec.irs_coin, sec.irs_ev, jl, sec.y, &sec.c,
+                    sec.sk_full, sec.sk_corr);
+                irs_finish_z_ntt(sec.z, sec.yp, jl, sec.irs_ev, cnt,
+                                 sec.shat, sec.ehat);
+            }
+#    else
+            reject_sample_sign_blk(sec.irs_coin, sec.z, sec.y, &sec.c,
+                                   sec.sk_full);
+            compress_y(sec.z, sec.z);
+#    endif
+#else
             /* NOTE: passes y (uncompressed), NOT y'. */
             reject_sample(sec.irs_coin, sec.z_tilde, sec.y, &sec.c,
                           sec.sk_tilde);
             compress_y(sec.z, sec.z_tilde);
+#endif
             PROF_STOP(PT_IRS, t_irs);
         }
         PROF_CTX(PC_OTHER);
