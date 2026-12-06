@@ -59,6 +59,6 @@ TIMECOP is an **optional, integrated** audit workflow:
 
 The patched Valgrind needs `build-essential`, `automake`, `autoconf`, `libtool`, `libc6-dbg` and `pkg-config`. SHUTTLE has no floating-point exp variant, so there is no optional build to cover beyond the default one.
 
-## Result Report
+## Run Results
 
-(Populated by `tools/timecop/{prove_varlat.sh,run_sign_smoke.sh}` on each run; the patched-Valgrind build is one-time and local. Until built, the variable-latency property is owned by `ct_scan_matrix.sh` + `run_dudect_all.sh`.)
+Each run of `tools/timecop/{build_valgrind_varlat.sh,prove_varlat.sh,run_sign_smoke.sh}` appends its result to `test/timecop_report.txt` (override with `TIMECOP_REPORT`; the file is not tracked). Until the patched Valgrind is built, the variable-latency property is owned by `ct_scan_matrix.sh` and `run_dudect_all.sh`.

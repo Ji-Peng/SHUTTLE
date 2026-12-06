@@ -14,6 +14,8 @@
 #           variable-latency covered statically by ct_scan + dudect-sign.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+REPORT=${TIMECOP_REPORT:-$ROOT/test/timecop_report.txt}
+mkdir -p "$(dirname "$REPORT")"
 . "$ROOT/tools/audit_lib.sh"
 SUPP=${TIMECOP_SUPP:-$ROOT/tools/timecop/shuttle-ct.supp}
 HARNESS=$ROOT/tools/dudect/timecop_smoke.c
@@ -82,5 +84,5 @@ fi
   echo "- Flags: \`--variable-latency-errors=yes --suppressions=tools/timecop/shuttle-ct.supp\`"
   echo "- Variable-latency secret operands: **$varlat** (gate: must be 0) -> PASS"
   echo "- Out-of-scope intentional-CT reports (unsuppressed): $cond_full \`Memcheck:Cond\`, $value_full \`Memcheck:Value\` (declassified output + branchless CT idioms; owned by ct_scan + dudect-sign)."
-} >> "$ROOT/docs/design-notes/TIMECOP.md"
+} >> "$REPORT"
 echo "timecop $BACKEND mode-$MODE smoke: PASS (variable-latency operands=$varlat; out-of-scope cond=$cond_full value=$value_full)"

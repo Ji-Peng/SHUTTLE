@@ -21,6 +21,7 @@ test/.ct_scan*.log
 test/diff_fuzz_matrix.txt
 test/integration_audit_matrix.txt
 test/leak_audit.txt
+test/timecop_report.txt
 test/perf_review_checklist_status.txt
 
 # bulk-K derivation intermediates; the script + bulk_k.log are committed.
@@ -29,3 +30,6 @@ tools/gen_bulk_k/hist_*.txt
 # Benchmark snapshots (regenerable via `make speed_txt` / `make profile_txt`).
 */test/speed.txt
 */test/profiling.txt
+
+# TIMECOP patched-Valgrind build and probe work trees.
+external/

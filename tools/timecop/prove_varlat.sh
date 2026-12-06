@@ -4,6 +4,8 @@
 # variable-latency detector is live before the SHUTTLE signing smoke trusts it.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+REPORT=${TIMECOP_REPORT:-$ROOT/test/timecop_report.txt}
+mkdir -p "$(dirname "$REPORT")"
 VG=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -13,7 +15,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$VG" ] || { echo "usage: $0 --valgrind PATH" >&2; exit 2; }
 WORK=${TIMECOP_PROBE_DIR:-$ROOT/external/timecop/probes}
-mkdir -p "$WORK" "$ROOT/docs/design-notes"
+mkdir -p "$WORK"
 cat > "$WORK/secret_div.c" <<'C'
 #include <stdlib.h>
 volatile int storage;
@@ -56,5 +58,5 @@ fi
   echo "- Valgrind: \`$VG\`"
   echo "- Positive rc: \`$pos_rc\`; reported variable-latency operand."
   echo "- Negative rc: \`$neg_rc\`; no variable-latency report."
-} >> "$ROOT/docs/design-notes/TIMECOP.md"
+} >> "$REPORT"
 echo "prove_varlat: PASS"

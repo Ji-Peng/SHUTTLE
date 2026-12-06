@@ -9,12 +9,14 @@
 # a working build) rather than by patch's raw exit code.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+REPORT=${TIMECOP_REPORT:-$ROOT/test/timecop_report.txt}
+mkdir -p "$(dirname "$REPORT")"
 WORK=${TIMECOP_WORKDIR:-$ROOT/external/timecop/valgrind-varlat}
 PATCH_20240808=${PATCH_20240808:-https://kyberslash.cr.yp.to/valgrind-varlat-patch-20240808.txt}
 PATCH_20250805=${PATCH_20250805:-https://kyberslash.cr.yp.to/valgrind-varlat-patch-20250805.txt}
 # 3.23.0 is the native target of the 20240808 patch (smallest hunk offsets).
 VERSIONS=${VALGRIND_VERSIONS:-3.23.0 3.22.0}
-mkdir -p "$WORK/src" "$WORK/downloads" "$WORK/install" "$ROOT/docs/design-notes"
+mkdir -p "$WORK/src" "$WORK/downloads" "$WORK/install"
 LOG="$WORK/build.log"
 : > "$LOG"
 log() { printf '%s\n' "$*" | tee -a "$LOG"; }
@@ -103,7 +105,7 @@ for ver in $VERSIONS; do
       echo '```'
       printf '%s\n' "$info"
       echo '```'
-    } >> "$ROOT/docs/design-notes/TIMECOP.md"
+    } >> "$REPORT"
     exit 0
   fi
   log "FAIL Valgrind $ver"
