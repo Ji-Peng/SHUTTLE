@@ -974,8 +974,11 @@ static inline int finalize_compact_avx512(
     res_hi = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(res, 1));
     _mm512_mask_storeu_epi32(r + *coefcnt,
                              (__mmask16)_bzhi_u32(0xFFFFu, nlo), res_lo);
-    _mm512_mask_storeu_epi32(r + *coefcnt + 16,
-                             (__mmask16)_bzhi_u32(0xFFFFu, nhi), res_hi);
+    {
+        size_t hi_off = (*coefcnt + 16u <= len) ? (*coefcnt + 16u) : len;
+        _mm512_mask_storeu_epi32(
+            r + hi_off, (__mmask16)_bzhi_u32(0xFFFFu, nhi), res_hi);
+    }
     *coefcnt += (size_t)nwritten;
     return consumed;
 }
