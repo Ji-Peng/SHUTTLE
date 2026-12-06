@@ -23,13 +23,27 @@
  * Exit 0 + "test_xof: PASS" on success; nonzero + a FAIL line otherwise.
  */
 
+#if defined(__linux__)
+#    define _DEFAULT_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__linux__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
 
 #include "xof.h"
 
 #if defined(SHA3_MODE)
+#    if defined(USE_AVX2_XOF_NWAY)
+#        define SHUTTLE_XOF_DECLARE_AVX2 1
+#    endif
+#    if defined(USE_AVX512_XOF_NWAY)
+#        define SHUTTLE_XOF_DECLARE_AVX512 1
+#    endif
 #    include "fips202.h"
 #    include "symmetric.h"
 #else
@@ -222,6 +236,103 @@ int main(void)
                 "shake256_lanes4 == 4 x one-shot shake256 (all lengths)",
                 ok);
         }
+
+#    if defined(__linux__)
+        /* Guard-page regression test: place exact-length input buffers
+         * flush against a PROT_NONE guard page (0 trailing slack bytes)
+         * so any over-read past inlen traps immediately with SIGSEGV. */
+        {
+            long pg_raw = sysconf(_SC_PAGESIZE);
+            size_t pg = (pg_raw > 0) ? (size_t)pg_raw : 4096u;
+            uint8_t *area =
+                (uint8_t *)mmap(NULL, 2u * pg, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            int gok = (area != MAP_FAILED &&
+                       mprotect(area + pg, pg, PROT_NONE) == 0);
+            if (gok) {
+                static const size_t glens[] = {1,   2,   3,   5,  7,  8,
+                                               9,   19,  34,  35, 67, 131,
+                                               135, 136, 137, 294};
+                uint8_t want128[64], want256[64];
+                for (size_t li = 0;
+                     li < sizeof glens / sizeof glens[0] && gok; ++li) {
+                    size_t n = glens[li];
+                    uint8_t *endp = area + pg - n;
+                    for (size_t j = 0; j < n; ++j)
+                        endp[j] =
+                            (uint8_t)(0x3Du ^ (uint8_t)(j * 17u + n));
+                    shake128(want128, sizeof want128, endp, n);
+                    shake256(want256, sizeof want256, endp, n);
+
+                    /* 4-lane helper (all backends: ref / avx2 / avx512).
+                     */
+                    {
+                        uint8_t out4[SHAKE256_LANES][64];
+                        uint8_t *outp[SHAKE256_LANES];
+                        const uint8_t *inp[SHAKE256_LANES];
+                        for (unsigned k = 0; k < SHAKE256_LANES; ++k) {
+                            inp[k] = endp;
+                            outp[k] = out4[k];
+                        }
+                        shake256_lanes4(outp, 64, inp, n);
+                        for (unsigned k = 0; k < SHAKE256_LANES; ++k)
+                            if (memcmp(out4[k], want256, 64) != 0)
+                                gok = 0;
+                    }
+#        if defined(USE_AVX2_XOF_NWAY)
+                    {
+                        xof_ctx_avx2 c4;
+                        uint8_t out4[XOF_LANES_AVX2][64];
+                        uint8_t *outp[XOF_LANES_AVX2];
+                        const uint8_t *inp[XOF_LANES_AVX2];
+                        for (unsigned k = 0; k < XOF_LANES_AVX2; ++k) {
+                            inp[k] = endp;
+                            outp[k] = out4[k];
+                        }
+                        xof128_avx2_init(&c4, inp, n);
+                        xof128_avx2_squeeze(&c4, outp, 64);
+                        for (unsigned k = 0; k < XOF_LANES_AVX2; ++k)
+                            if (memcmp(out4[k], want128, 64) != 0)
+                                gok = 0;
+                        xof256_avx2_init(&c4, inp, n);
+                        xof256_avx2_squeeze(&c4, outp, 64);
+                        for (unsigned k = 0; k < XOF_LANES_AVX2; ++k)
+                            if (memcmp(out4[k], want256, 64) != 0)
+                                gok = 0;
+                    }
+#        endif
+#        if defined(USE_AVX512_XOF_NWAY)
+                    {
+                        xof_ctx_avx512 c8;
+                        uint8_t out8[XOF_LANES_AVX512][64];
+                        uint8_t *outp[XOF_LANES_AVX512];
+                        const uint8_t *inp[XOF_LANES_AVX512];
+                        for (unsigned k = 0; k < XOF_LANES_AVX512; ++k) {
+                            inp[k] = endp;
+                            outp[k] = out8[k];
+                        }
+                        xof128_avx512_init(&c8, inp, n);
+                        xof128_avx512_squeeze(&c8, outp, 64);
+                        for (unsigned k = 0; k < XOF_LANES_AVX512; ++k)
+                            if (memcmp(out8[k], want128, 64) != 0)
+                                gok = 0;
+                        xof256_avx512_init(&c8, inp, n);
+                        xof256_avx512_squeeze(&c8, outp, 64);
+                        for (unsigned k = 0; k < XOF_LANES_AVX512; ++k)
+                            if (memcmp(out8[k], want256, 64) != 0)
+                                gok = 0;
+                    }
+#        endif
+                }
+            }
+            if (area != MAP_FAILED)
+                munmap(area, 2u * pg);
+            report(
+                "multi-way SHAKE guard-page boundary (0-byte slack, no "
+                "over-read)",
+                gok);
+        }
+#    endif
 
         hexpfx("xof128[0..15] =", w_128, 16);
         hexpfx("xof256[0..15] =", w_256, 16);

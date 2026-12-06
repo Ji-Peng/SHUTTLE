@@ -32,6 +32,38 @@ extern void KeccakF1600_StatePermute8x(__m512i *s);
 extern void KeccakF1600_StatePermute8x_and_1x(__m512i *s, uint64_t *g,
                                               uint64_t *tmp);
 
+static inline uint64_t load_u64_le(const uint8_t *p)
+{
+    uint64_t w;
+    memcpy(&w, p, sizeof w);
+    return w;
+}
+
+static inline uint64_t load_tail_le(const uint8_t *p, size_t n)
+{
+    uint64_t w = 0;
+    size_t b;
+    for (b = 0; b < n; ++b)
+        w |= (uint64_t)p[b] << (8 * b);
+    return w;
+}
+
+static inline __m512i load8_u64(const uint8_t *in0, const uint8_t *in1,
+                                const uint8_t *in2, const uint8_t *in3,
+                                const uint8_t *in4, const uint8_t *in5,
+                                const uint8_t *in6, const uint8_t *in7,
+                                size_t pos)
+{
+    return _mm512_set_epi64((long long)load_u64_le(in7 + pos),
+                            (long long)load_u64_le(in6 + pos),
+                            (long long)load_u64_le(in5 + pos),
+                            (long long)load_u64_le(in4 + pos),
+                            (long long)load_u64_le(in3 + pos),
+                            (long long)load_u64_le(in2 + pos),
+                            (long long)load_u64_le(in1 + pos),
+                            (long long)load_u64_le(in0 + pos));
+}
+
 static void keccakx8_absorb_once(__m512i s[25], unsigned int r,
                                  const uint8_t *in0, const uint8_t *in1,
                                  const uint8_t *in2, const uint8_t *in3,
@@ -40,20 +72,15 @@ static void keccakx8_absorb_once(__m512i s[25], unsigned int r,
                                  size_t inlen, uint8_t p)
 {
     size_t i;
-    uint64_t pos = 0;
-    __m512i t, idx;
+    size_t pos = 0;
+    __m512i t;
 
     for (i = 0; i < 25; ++i)
         s[i] = _mm512_setzero_si512();
 
-    /* idx holds the 8 base pointers; the gather reads 8 bytes from each
-     * stream at byte offset `pos` (scale 1). */
-    idx = _mm512_set_epi64((long long)in7, (long long)in6, (long long)in5,
-                           (long long)in4, (long long)in3, (long long)in2,
-                           (long long)in1, (long long)in0);
     while (inlen >= r) {
         for (i = 0; i < r / 8; ++i) {
-            t = _mm512_i64gather_epi64(idx, (long long *)pos, 1);
+            t = load8_u64(in0, in1, in2, in3, in4, in5, in6, in7, pos);
             s[i] = _mm512_xor_si512(s[i], t);
             pos += 8;
         }
@@ -62,22 +89,27 @@ static void keccakx8_absorb_once(__m512i s[25], unsigned int r,
     }
 
     for (i = 0; i < inlen / 8; ++i) {
-        t = _mm512_i64gather_epi64(idx, (long long *)pos, 1);
+        t = load8_u64(in0, in1, in2, in3, in4, in5, in6, in7, pos);
         s[i] = _mm512_xor_si512(s[i], t);
         pos += 8;
     }
     inlen -= 8 * i;
 
     if (inlen) {
-        t = _mm512_i64gather_epi64(idx, (long long *)pos, 1);
-        idx = _mm512_set1_epi64((1ULL << (8 * inlen)) - 1);
-        t = _mm512_and_si512(t, idx);
+        t = _mm512_set_epi64((long long)load_tail_le(in7 + pos, inlen),
+                             (long long)load_tail_le(in6 + pos, inlen),
+                             (long long)load_tail_le(in5 + pos, inlen),
+                             (long long)load_tail_le(in4 + pos, inlen),
+                             (long long)load_tail_le(in3 + pos, inlen),
+                             (long long)load_tail_le(in2 + pos, inlen),
+                             (long long)load_tail_le(in1 + pos, inlen),
+                             (long long)load_tail_le(in0 + pos, inlen));
         s[i] = _mm512_xor_si512(s[i], t);
     }
 
-    t = _mm512_set1_epi64((uint64_t)p << 8 * inlen);
+    t = _mm512_set1_epi64((long long)((uint64_t)p << (8 * inlen)));
     s[i] = _mm512_xor_si512(s[i], t);
-    t = _mm512_set1_epi64(1ULL << 63);
+    t = _mm512_set1_epi64((long long)(1ULL << 63));
     s[r / 8 - 1] = _mm512_xor_si512(s[r / 8 - 1], t);
 }
 

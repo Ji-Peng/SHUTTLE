@@ -7,23 +7,47 @@
 
 #include "fips202.h"
 
+static inline uint64_t load_u64_le(const uint8_t *p)
+{
+    uint64_t w;
+    memcpy(&w, p, sizeof w);
+    return w;
+}
+
+static inline uint64_t load_tail_le(const uint8_t *p, size_t n)
+{
+    uint64_t w = 0;
+    size_t b;
+    for (b = 0; b < n; ++b)
+        w |= (uint64_t)p[b] << (8 * b);
+    return w;
+}
+
+static inline __m256i load4_u64(const uint8_t *in0, const uint8_t *in1,
+                                const uint8_t *in2, const uint8_t *in3,
+                                size_t pos)
+{
+    return _mm256_set_epi64x((long long)load_u64_le(in3 + pos),
+                             (long long)load_u64_le(in2 + pos),
+                             (long long)load_u64_le(in1 + pos),
+                             (long long)load_u64_le(in0 + pos));
+}
+
 static void keccakx4_absorb_once(__m256i s[25], unsigned int r,
                                  const uint8_t *in0, const uint8_t *in1,
                                  const uint8_t *in2, const uint8_t *in3,
                                  size_t inlen, uint8_t p)
 {
     size_t i;
-    uint64_t pos = 0;
-    __m256i t, idx;
+    size_t pos = 0;
+    __m256i t;
 
     for (i = 0; i < 25; ++i)
         s[i] = _mm256_setzero_si256();
 
-    idx = _mm256_set_epi64x((long long)in3, (long long)in2, (long long)in1,
-                            (long long)in0);
     while (inlen >= r) {
         for (i = 0; i < r / 8; ++i) {
-            t = _mm256_i64gather_epi64((long long *)pos, idx, 1);
+            t = load4_u64(in0, in1, in2, in3, pos);
             s[i] = _mm256_xor_si256(s[i], t);
             pos += 8;
         }
@@ -33,22 +57,23 @@ static void keccakx4_absorb_once(__m256i s[25], unsigned int r,
     }
 
     for (i = 0; i < inlen / 8; ++i) {
-        t = _mm256_i64gather_epi64((long long *)pos, idx, 1);
+        t = load4_u64(in0, in1, in2, in3, pos);
         s[i] = _mm256_xor_si256(s[i], t);
         pos += 8;
     }
     inlen -= 8 * i;
 
     if (inlen) {
-        t = _mm256_i64gather_epi64((long long *)pos, idx, 1);
-        idx = _mm256_set1_epi64x((1ULL << (8 * inlen)) - 1);
-        t = _mm256_and_si256(t, idx);
+        t = _mm256_set_epi64x((long long)load_tail_le(in3 + pos, inlen),
+                              (long long)load_tail_le(in2 + pos, inlen),
+                              (long long)load_tail_le(in1 + pos, inlen),
+                              (long long)load_tail_le(in0 + pos, inlen));
         s[i] = _mm256_xor_si256(s[i], t);
     }
 
-    t = _mm256_set1_epi64x((uint64_t)p << 8 * inlen);
+    t = _mm256_set1_epi64x((long long)((uint64_t)p << (8 * inlen)));
     s[i] = _mm256_xor_si256(s[i], t);
-    t = _mm256_set1_epi64x(1ULL << 63);
+    t = _mm256_set1_epi64x((long long)(1ULL << 63));
     s[r / 8 - 1] = _mm256_xor_si256(s[r / 8 - 1], t);
 }
 
