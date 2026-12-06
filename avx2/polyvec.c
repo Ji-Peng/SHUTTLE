@@ -111,6 +111,35 @@ _Static_assert(
     (XOF_STREAMS % XOF_LANES_AVX2) == 0,
     "16 logical streams must tile the N-way lane count exactly");
 
+#    if defined(SHA3_MODE) && !defined(EXPAND_A_FIRST_DRAW)
+/* Initial ExpandA fill per lane under SHAKE128: 1.1x the expected number
+ * of bytes for UNIFORM_LANE_COEFFS accepted candidates, rounded up to
+ * whole rate blocks (3 / 4 / 8 blocks for the three sets).  The lane
+ * shortfall probability stays below 2^-60 for every set; a short lane
+ * continues on the scalar path, which re-derives the SAME SHAKE128 byte
+ * stream past the bytes already drawn, so the output never depends on this
+ * size.  It only avoids squeezing the margin blocks of UNIFORM_DRAW (9
+ * blocks at the 512 set) that are almost never read. */
+#        define EXPAND_A_FIRST_DRAW_RAW                \
+            ((11u * UNIFORM_LANE_COEFFS * (size_t)BQ * \
+                  (size_t)(1u << DQ_BITS) +            \
+              10u * (size_t)Q - 1u) /                  \
+             (10u * (size_t)Q))
+#        define EXPAND_A_FIRST_DRAW_BLK                        \
+            (((EXPAND_A_FIRST_DRAW_RAW + SHAKE128_RATE - 1u) / \
+              SHAKE128_RATE) *                                 \
+             SHAKE128_RATE)
+/* Never more than one lane buffer (tests shrink UNIFORM_DRAW). */
+#        define EXPAND_A_FIRST_DRAW                         \
+            (EXPAND_A_FIRST_DRAW_BLK < (size_t)UNIFORM_DRAW \
+                 ? EXPAND_A_FIRST_DRAW_BLK                  \
+                 : (size_t)UNIFORM_DRAW)
+#    elif !defined(EXPAND_A_FIRST_DRAW)
+#        define EXPAND_A_FIRST_DRAW UNIFORM_DRAW
+#    endif
+_Static_assert(EXPAND_A_FIRST_DRAW <= UNIFORM_DRAW,
+               "initial ExpandA fill fits the lane buffer");
+
 /* Batch-fill the refill==0 block of the leading `nfill` lanes (slots
  * 0..nfill-1) with the N-way XOF.  `nonces[t]` is the fully-built absorbed
  * nonce for stream t (tag||seed||LE16(t)||LE16(0)); `nonce_len` is shared
@@ -508,15 +537,16 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 dst[t] = us[t].buf;
             }
             /* ExpandA uses xof128 (public material, tag 0x02). */
-            xof_nway_fill16(dst, nonces, us[0].nonce_len, UNIFORM_DRAW,
-                            /*use_xof128=*/1, /*nfill=*/XOF_STREAMS);
+            xof_nway_fill16(dst, nonces, us[0].nonce_len,
+                            EXPAND_A_FIRST_DRAW, /*use_xof128=*/1,
+                            /*nfill=*/XOF_STREAMS);
             for (t = 0; t < XOF_STREAMS; t++) {
                 /* First slice resident; ctx not yet live -- a continuation
                  * slice (rare) lazily inits the scalar ctx and skips
                  * drawn. */
                 us[t].pos = 0;
-                us[t].avail = UNIFORM_DRAW;
-                us[t].drawn = UNIFORM_DRAW;
+                us[t].avail = EXPAND_A_FIRST_DRAW;
+                us[t].drawn = EXPAND_A_FIRST_DRAW;
                 us[t].ctx_ready = 0;
                 uniform_reject_chunk(&us[t], abar + (size_t)t * wa, wa);
                 uniform_reject_chunk(&us[t], hbar + (size_t)t * wh, wh);
