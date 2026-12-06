@@ -43,15 +43,28 @@ audit_sign_srcs() {
         xof_srcs="sm3xof.c"
     fi
     # Per-backend NTT vendoring.
+    # Per-backend NTT vendoring and the N-way XOF kernels (NWAY_XOF in each
+    # backend Makefile), so audits build the production configuration.
+    nway=""
     case "$backend" in
         ref)
             ntt="ntt/$qs/ntt_ref.c" ;;
         avx2)
-            ntt="$qs/ntt.S $qs/ntt_consts.c ../ref/ntt/$qs/ntt_ref.c" ;;
+            ntt="$qs/ntt.S $qs/ntt_consts.c ../ref/ntt/$qs/ntt_ref.c"
+            if [ "$xof" = sha3 ]; then
+                nway="symmetric_avx2.c fips202x4.c f1600x4.S"
+            else
+                nway="symmetric_avx2.c drng_avx2.c auxfunc_avx2.c"
+            fi ;;
         avx512)
-            ntt="$qs/ntt_avx512.S $qs/ntt_consts_avx512.c ../ref/ntt/$qs/ntt_ref.c" ;;
+            ntt="$qs/ntt_avx512.S $qs/ntt_consts_avx512.c ../ref/ntt/$qs/ntt_ref.c"
+            if [ "$xof" = sha3 ]; then
+                nway="symmetric_avx512.c fips202x8.c keccakf1600x8.c"
+            else
+                nway="symmetric_avx512.c drng_avx512.c auxfunc_avx512.c"
+            fi ;;
     esac
-    echo "$spine $xof_srcs $ntt"
+    echo "$spine $xof_srcs $ntt $nway"
 }
 
 audit_cflags() {
@@ -63,9 +76,9 @@ audit_cflags() {
         ref)
             echo "$common -I. -Itest -Intt/$qs" ;;
         avx2)
-            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mno-avx512f -DUSE_AVX2_NTT -DUSE_AVX2_SAMPLER -DUSE_AVX2_SHAKE4X" ;;
+            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mno-avx512f -DUSE_AVX2_NTT -DUSE_AVX2_SAMPLER -DUSE_AVX2_SHAKE4X -DUSE_AVX2_XOF_NWAY" ;;
         avx512)
-            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER" ;;
+            echo "$common -I. -I../ref -I../ref/test -I../ref/ntt/$qs -mavx2 -mbmi2 -mpopcnt -march=x86-64 -mtune=native -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_XOF_NWAY" ;;
     esac
 }
 
