@@ -405,9 +405,22 @@ int main(void)
                     "round-trip/cross-key\n");
                 fails++;
             } else {
-                printf(
-                    "[i] crypto_sign_keypair fresh randomness + verify "
-                    "OK\n");
+                size_t sl2 = 0;
+                if (crypto_sign_signature(sig2, &sl2, msg, sizeof msg,
+                                          sk) != 0 ||
+                    sl2 != sl ||
+                    crypto_sign_verify(sig2, sl2, msg, sizeof msg, pk) !=
+                        0 ||
+                    memcmp(sig, sig2, sl) == 0) {
+                    printf(
+                        "[i] FAIL: crypto_sign_signature not hedged by "
+                        "default\n");
+                    fails++;
+                } else {
+                    printf(
+                        "[i] crypto_sign_keypair + hedged "
+                        "crypto_sign_signature OK\n");
+                }
             }
         }
         shuttle_zeroize(sk_zero, CRYPTO_SECRETKEYBYTES);

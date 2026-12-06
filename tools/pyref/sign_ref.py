@@ -269,8 +269,10 @@ class Shuttle:
     # ================================================================ #
     #  Sign (sign.c sign_internal)                                     #
     # ================================================================ #
-    def sign(self, sk, msg, rnd):
+    def sign(self, sk, msg, rnd=None):
         p = self.p
+        if rnd is None:
+            rnd = _os.urandom(p["SEEDBYTES"])
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
         KVEC, Z1LEN = p["KVEC"], p["Z1LEN"]
         seedA, b, masterK, tr, s, ep, fail = self.pack.unpack_sk(sk)

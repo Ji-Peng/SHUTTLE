@@ -898,12 +898,19 @@ cleanup:
 int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
                           size_t mlen, const uint8_t *sk)
 {
-    /* In-tree NIST entry: deterministic signing (rnd = 0), KAT convention.
-     * The NGCC adapter draws rnd from drng_algorithm (hedged) and calls
-     * crypto_sign_signature_rnd directly. */
+    /* Hedged signing by default: draw fresh rnd (RNDBYTES) from the same
+     * CSPRNG used by crypto_sign_keypair, failing closed (-10) if the RBG
+     * fails.  Use crypto_sign_signature_rnd for explicit deterministic or
+     * externally seeded signing. */
     uint8_t rnd[RNDBYTES];
     int rc;
-    memset(rnd, 0, sizeof rnd);
+    if (sig == NULL || siglen == NULL || sk == NULL ||
+        (mlen != 0 && m == NULL))
+        return -2;
+    if (shuttle_randombytes(rnd, sizeof rnd) != 0) {
+        shuttle_zeroize(rnd, sizeof rnd);
+        return -10;
+    }
     rc = sign_internal(sig, siglen, m, mlen, sk, rnd);
     shuttle_zeroize(rnd, sizeof rnd);
     return rc;
