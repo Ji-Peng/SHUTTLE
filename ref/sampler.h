@@ -8,11 +8,11 @@
  * (`SHUTTLE_RCDT_NOISE_*`).
  *   2. Signing wide-Gaussian candidate sampling (`SampleY`, `r = 825`,
  *      `k = 256`, `sigma_s = 825/256`) over `SHUTTLE_RCDT_Z` using lazy
- * pool resolution: each candidate reads 24 fresh CDT bits, an 8-bit
- * uniform `y`, and a 16-bit tail word (`bit 0 = fold`, `bits 1..15 =
- * u_h`), drawing low bits from per-attempt CDT and Bernoulli pools only on
- * top- bit ties, and comparing the 63-bit uniform word `U` against the Q63
- *      threshold `shuttle_exp63_thr(x, y)`.
+ * pool resolution: each candidate reads 16 fresh CDT bits, an 8-bit
+ * uniform `y`, and an 8-bit fresh Bernoulli byte `u_h`, drawing low bits
+ * from per-attempt CDT, Bernoulli, and zero-fold pools only on ties /
+ * zero candidates, and comparing the 63-bit uniform word `U` against the
+ * Q63 threshold `shuttle_exp63_thr(x, y)`.
  *
  * INV-NOMAX table invariant (asserted offline in tools/gen_rcdt.py): every
  * RCDT row has mid and high 32-bit limbs != 0xFFFFFFFF, so folding the
@@ -61,8 +61,11 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
  * SAMPLE_Y_LANE_UNIT_BYTES bytes (lane 0's U bytes, then lane 1's U bytes,
  * ...):
  *
- *   - SHA3_MODE: L = 8 SHAKE256 lanes, U = 136 B (one SHAKE256 rate block
- *     per lane, matching 8-way Keccak-f[1600] without block splitting).
+ *   - SHA3_MODE: L = 8 lanes; at SHUTTLE_MODE == 128, SHAKE128 with
+ *     U = 168 B (one SHAKE128 rate block per lane, 1344 B unit); at
+ *     SHUTTLE_MODE in {256, 512}, SHAKE256 with U = 136 B (one SHAKE256
+ *     rate block per lane, 1088 B unit), matching 8-way Keccak-f[1600]
+ *     without block splitting.
  *   - NGCC default mode: L = 16 SM3 Hash_DRBG XOF lanes, U = 128 B
  *     (4 * SM3XOF_OUTLEN = XOF_SQUEEZE_GRANULARITY_BYTES).  Under SM3
  *     Hash_DRBG each squeeze call hashes U/32 counter blocks SM3(V + i)
@@ -75,30 +78,38 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
  * Per-attempt stream layout:
  *   1. Sign block: SAMPLE_Y_SIGN_BYTES = ceil(KVEC * N / 8) bytes; bit k
  *      (signs[k >> 3] >> (k & 7)) & 1 signs the k-th accepted output.
- *   2. Pool block (336 B):
- *        - SAMPLE_Y_POOL_S_WORDS = 16 CDT words of 9 B LE (72 bits each),
- *        - SAMPLE_Y_POOL_T_WORDS = 32 Bernoulli words of 6 B LE (48 bits
- * each).
- *   3. Up to SAMPLE_Y_BATCH_CAP mini-batches of 192 B (32 candidates
- * each):
- *        - [0..95]   : 32 x 3 B LE24 fresh CDT top word f (24 bits)
- *        - [96..127] : 32 x 1 B uniform low Gaussian part y in {0..255}
- *        - [128..191]: 32 x 2 B LE16 tail word w (bit 0 = zero-fold bit,
- *                      bits 1..15 = u_h, 15 fresh Bernoulli bits)
+ *   2. Pool block (898 / 1071 / 1418 B for modes 128 / 256 / 512):
+ *        - SAMPLE_Y_POOL_S_WORDS = 33 / 37 / 45 CDT words of 10 B LE
+ *          (80 bits each),
+ *        - SAMPLE_Y_POOL_T_WORDS = 80 / 99 / 136 Bernoulli words of 7 B LE
+ *          (low 55 bits used; bit 55 ignored),
+ *        - SAMPLE_Y_POOL_F_WORDS = 1 / 1 / 2 zero-fold words of 8 B LE
+ *          (64 / 64 / 128 bits total).
+ *   3. Up to SAMPLE_Y_BATCH_CAP mini-batches of 128 B (32 candidates
+ *      each):
+ *        - [0..63]   : 32 x 2 B LE16 fresh CDT top word f (16 bits)
+ *        - [64..95]  : 32 x 1 B uniform low Gaussian part y in {0..255}
+ *        - [96..127] : 32 x 1 B fresh Bernoulli top byte u_h (8 bits)
  *
- * CDT draw: 96-bit word V = f * 2^72 + w_s; ambiguous iff f == 0 or f
- * equals the top 24 bits (row[2] >> 8) of a SHUTTLE_RCDT_Z row, in which
- * case w_s is the next 72-bit word from the CDT pool. Bernoulli draw:
- * 63-bit word U = u_h * 2^48 + w_t compared against Q63 thr; ambiguous iff
- * u_h == (thr >> 48), in which case w_t is the next 48-bit word from the
- * Bernoulli pool (advanced over consumed candidates up to KVEC * N).
- * Candidate magnitude z = 256 * x + y is accepted iff U <_u thr and not
- * (z == 0 and fold == 1).  If either pool overflows or KVEC * N outputs
- * are not produced within SAMPLE_Y_BATCH_CAP mini-batches, SampleY returns
- * 1 and Sign restarts the attempt under the next kappa. */
+ * CDT draw: 96-bit word V = f * 2^80 + w_s; ambiguous iff f == 0 or f
+ * equals the top 16 bits (row[2] >> 16) of a SHUTTLE_RCDT_Z row, in which
+ * case w_s is the next 80-bit word from the CDT pool. Zero-fold draw (over
+ * consumed candidates up to KVEC * N): when z = 256 * x + y == 0, `fold`
+ * is the next bit from the zero-fold pool. Bernoulli draw (over consumed
+ * candidates up to KVEC * N): 63-bit word U = u_h * 2^55 + w_t compared
+ * against Q63 thr; ambiguous iff u_h == (thr >> 55), in which case w_t is
+ * the next 55-bit word from the Bernoulli pool. Candidate z is accepted
+ * iff U <_u thr and not (z == 0 and fold == 1). If any pool overflows or
+ * KVEC * N outputs are not produced within SAMPLE_Y_BATCH_CAP
+ * mini-batches, SampleY returns 1 and Sign restarts under the next kappa.
+ */
 #if defined(SHA3_MODE)
 #    define SAMPLE_Y_LANES 8
-#    define SAMPLE_Y_LANE_UNIT_BYTES 136
+#    if SHUTTLE_MODE == 128
+#        define SAMPLE_Y_LANE_UNIT_BYTES 168
+#    else
+#        define SAMPLE_Y_LANE_UNIT_BYTES 136
+#    endif
 #else
 #    define SAMPLE_Y_LANES 16
 #    define SAMPLE_Y_LANE_UNIT_BYTES 128
@@ -110,38 +121,64 @@ _Static_assert((SAMPLE_Y_LANES & (SAMPLE_Y_LANES - 1)) == 0,
 #define SAMPLE_Y_SIGN_BYTES ((KVEC * N + 7) / 8)
 #define SAMPLE_Y_SIGN_PAD 8
 
-#define SAMPLE_Y_CDT_FRESH_BYTES 3
-#define SAMPLE_Y_CDT_FRESH_BITS 24
-#define SAMPLE_Y_CDT_POOL_BITS (THETA - SAMPLE_Y_CDT_FRESH_BITS) /* 72 */
+#define SAMPLE_Y_CDT_FRESH_BYTES 2
+#define SAMPLE_Y_CDT_FRESH_BITS 16
+#define SAMPLE_Y_CDT_POOL_BITS (THETA - SAMPLE_Y_CDT_FRESH_BITS) /* 80 */
 #define SAMPLE_Y_CDT_RAND_BYTES \
-    (GAUSS_BATCH * SAMPLE_Y_CDT_FRESH_BYTES) /* 96 */
+    (GAUSS_BATCH * SAMPLE_Y_CDT_FRESH_BYTES) /* 64 */
 
 #define SAMPLE_Y_Y_RAND_BYTES GAUSS_BATCH /* 32 */
 
-#define SAMPLE_Y_TAIL_FRESH_BYTES 2
-#define SAMPLE_Y_TAIL_FRESH_BITS 15
-#define SAMPLE_Y_TAIL_POOL_BITS 48
+#define SAMPLE_Y_TAIL_FRESH_BYTES 1
+#define SAMPLE_Y_TAIL_FRESH_BITS 8
+#define SAMPLE_Y_TAIL_POOL_BITS 55
 #define SAMPLE_Y_TAIL_BITS \
     (SAMPLE_Y_TAIL_FRESH_BITS + SAMPLE_Y_TAIL_POOL_BITS) /* 63 */
 #define SAMPLE_Y_TAIL_RAND_BYTES \
-    (GAUSS_BATCH * SAMPLE_Y_TAIL_FRESH_BYTES) /* 64 */
+    (GAUSS_BATCH * SAMPLE_Y_TAIL_FRESH_BYTES) /* 32 */
 
 #define SAMPLE_Y_BATCH_BYTES                           \
     (SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + \
-     SAMPLE_Y_TAIL_RAND_BYTES) /* 192 */
+     SAMPLE_Y_TAIL_RAND_BYTES) /* 128 */
 
-#define SAMPLE_Y_POOL_S_WORDS 16
-#define SAMPLE_Y_POOL_S_WORD_BYTES 9
+#if SHUTTLE_MODE == 128
+#    define SAMPLE_Y_POOL_S_WORDS 33
+#    define SAMPLE_Y_POOL_T_WORDS 80
+#    define SAMPLE_Y_POOL_T_STRIDE 80
+#    define SAMPLE_Y_POOL_T_ALLOC 96
+#    define SAMPLE_Y_POOL_F_WORDS 1
+#elif SHUTTLE_MODE == 256
+#    define SAMPLE_Y_POOL_S_WORDS 37
+#    define SAMPLE_Y_POOL_T_WORDS 99
+#    define SAMPLE_Y_POOL_T_STRIDE 112
+#    define SAMPLE_Y_POOL_T_ALLOC 128
+#    define SAMPLE_Y_POOL_F_WORDS 1
+#elif SHUTTLE_MODE == 512
+#    define SAMPLE_Y_POOL_S_WORDS 45
+#    define SAMPLE_Y_POOL_T_WORDS 136
+#    define SAMPLE_Y_POOL_T_STRIDE 144
+#    define SAMPLE_Y_POOL_T_ALLOC 160
+#    define SAMPLE_Y_POOL_F_WORDS 2
+#else
+#    error "Unsupported SHUTTLE_MODE (expected 128, 256, or 512)"
+#endif
+#define SAMPLE_Y_POOL_S_STRIDE 48
+#define SAMPLE_Y_POOL_S_WORD_BYTES 10
 #define SAMPLE_Y_POOL_S_BYTES \
-    (SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES) /* 144 */
+    (SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES)
 
-#define SAMPLE_Y_POOL_T_WORDS 32
-#define SAMPLE_Y_POOL_T_WORD_BYTES 6
+#define SAMPLE_Y_POOL_T_WORD_BYTES 7
 #define SAMPLE_Y_POOL_T_BYTES \
-    (SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES) /* 192 */
+    (SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES)
 
-#define SAMPLE_Y_POOL_BYTES \
-    (SAMPLE_Y_POOL_S_BYTES + SAMPLE_Y_POOL_T_BYTES) /* 336 */
+#define SAMPLE_Y_POOL_F_WORD_BYTES 8
+#define SAMPLE_Y_POOL_F_BYTES \
+    (SAMPLE_Y_POOL_F_WORDS * SAMPLE_Y_POOL_F_WORD_BYTES)
+#define SAMPLE_Y_POOL_F_BITS (64 * SAMPLE_Y_POOL_F_WORDS)
+
+#define SAMPLE_Y_POOL_BYTES                          \
+    (SAMPLE_Y_POOL_S_BYTES + SAMPLE_Y_POOL_T_BYTES + \
+     SAMPLE_Y_POOL_F_BYTES) /* 898 / 1071 / 1418 B */
 
 #if SHUTTLE_MODE == 128
 #    define SAMPLE_Y_BATCH_CAP 73
@@ -154,20 +191,31 @@ _Static_assert((SAMPLE_Y_LANES & (SAMPLE_Y_LANES - 1)) == 0,
 #endif
 
 _Static_assert(SAMPLE_Y_CDT_FRESH_BITS == 8 * SAMPLE_Y_CDT_FRESH_BYTES,
-               "CDT fresh width is 3 whole bytes (24 bits)");
+               "CDT fresh width is 2 whole bytes (16 bits)");
 _Static_assert(SAMPLE_Y_CDT_POOL_BITS == 8 * SAMPLE_Y_POOL_S_WORD_BYTES,
-               "CDT pool word is 9 whole bytes (72 bits)");
-_Static_assert(SAMPLE_Y_TAIL_FRESH_BITS + 1 ==
-                   8 * SAMPLE_Y_TAIL_FRESH_BYTES,
-               "tail fresh word = fold bit || 15-bit u_h");
-_Static_assert(SAMPLE_Y_TAIL_POOL_BITS == 8 * SAMPLE_Y_POOL_T_WORD_BYTES,
-               "Bernoulli pool word is 6 whole bytes (48 bits)");
+               "CDT pool word is 10 whole bytes (80 bits)");
+_Static_assert(
+    SAMPLE_Y_POOL_S_WORDS <= SAMPLE_Y_POOL_S_STRIDE &&
+        (SAMPLE_Y_POOL_S_STRIDE % 16) == 0,
+    "CDT pool stride covers SAMPLE_Y_POOL_S_WORDS in 16-lane blocks");
+_Static_assert(SAMPLE_Y_TAIL_FRESH_BITS == 8 * SAMPLE_Y_TAIL_FRESH_BYTES,
+               "tail fresh byte is 8-bit u_h");
+_Static_assert(SAMPLE_Y_TAIL_POOL_BITS ==
+                   8 * SAMPLE_Y_POOL_T_WORD_BYTES - 1,
+               "Bernoulli pool word uses low 55 bits of 7 bytes");
+_Static_assert(
+    SAMPLE_Y_POOL_T_WORDS <= SAMPLE_Y_POOL_T_STRIDE &&
+        (SAMPLE_Y_POOL_T_STRIDE % 16) == 0 &&
+        SAMPLE_Y_POOL_T_STRIDE <= SAMPLE_Y_POOL_T_ALLOC &&
+        (SAMPLE_Y_POOL_T_ALLOC % 32) == 0,
+    "Bernoulli pool stride/alloc cover SAMPLE_Y_POOL_T_WORDS cleanly");
+_Static_assert(SAMPLE_Y_POOL_F_BITS == 8 * SAMPLE_Y_POOL_F_BYTES &&
+                   SAMPLE_Y_POOL_F_WORDS <= 2,
+               "Zero-fold pool consists of 1 or 2 64-bit words");
 _Static_assert(SAMPLE_Y_TAIL_BITS == 63,
                "Bernoulli threshold comparison is Q63");
-_Static_assert(SAMPLE_Y_BATCH_BYTES == 192,
-               "SampleY mini-batch is 192 bytes");
-_Static_assert(SAMPLE_Y_POOL_BYTES == 336,
-               "SampleY pool block is 336 bytes");
+_Static_assert(SAMPLE_Y_BATCH_BYTES == 128,
+               "SampleY mini-batch is 128 bytes");
 
 /* ===================================================================== *
  *  Per-set RCDT table selection (noise tables for ExpandS; wide table)   *
@@ -240,28 +288,27 @@ static inline int32_t ct_sel_i32(uint32_t bit, int32_t a, int32_t b)
     return ct_select_i32(bit, a, b);
 }
 
-/* 1u iff the 24-bit fresh CDT word f is 0 or matches Z[i][2] >> 8 for some
- * row i in [0, entries) (in which case the low 72 bits from the pool
+/* 1u iff the 16-bit fresh CDT word f is 0 or matches Z[i][2] >> 16 for
+ * some row i in [0, entries) (in which case the low 80 bits from the pool
  * decide). */
-static inline uint32_t cdt_top24_ambiguous(uint32_t f,
+static inline uint32_t cdt_top16_ambiguous(uint32_t f,
                                            const uint32_t Z[][3],
                                            int entries)
 {
     uint32_t a = ct_is_zero_u32(f);
     int i;
     for (i = 0; i < entries; i++) {
-        a |= ct_is_zero_u32(f ^ (Z[i][2] >> 8)); /* ct: no branch */
+        a |= ct_is_zero_u32(f ^ (Z[i][2] >> 16)); /* ct: no branch */
     }
     return a;
 }
 
-/* 1u iff the 15-bit fresh Bernoulli top part w16 >> 1 equals thr63 >> 48.
- * When thr63 >= 2^63 (at y == 0), thr63 >> 48 >= 0x8000 > (w16 >> 1), so
+/* 1u iff the 8-bit fresh Bernoulli top byte u_h equals thr63 >> 55.
+ * When thr63 >= 2^63 (at y == 0), thr63 >> 55 >= 0x100 > u_h, so
  * tail_ambiguous is 0 without consuming a pool word. */
-static inline uint32_t tail_ambiguous(uint32_t w16, uint64_t thr63)
+static inline uint32_t tail_ambiguous(uint32_t u_h, uint64_t thr63)
 {
-    uint32_t uh = (w16 >> 1) & 0x7FFFu;
-    return ct_is_zero_u32(uh ^
+    return ct_is_zero_u32((u_h & 0xFFu) ^
                           (uint32_t)(thr63 >> SAMPLE_Y_TAIL_POOL_BITS));
 }
 
@@ -303,24 +350,39 @@ static inline uint64_t pool_select_u64(const uint64_t *w, uint32_t words,
     return r;
 }
 
+/* Constant-time bit read from `fwords` 64-bit zero-fold words (0 when
+ * idx >= 64 * fwords). */
+static inline uint32_t pool_select_bit(const uint64_t *fw, uint32_t fwords,
+                                       uint32_t idx)
+{
+    uint64_t w = pool_select_u64(fw, fwords, idx >> 6);
+    return (uint32_t)(ct_shr_u64(w, idx & 63u) & 1u);
+}
+
 /* ===================================================================== *
  *  SampleY per-attempt pool state                                        *
  * ===================================================================== */
 typedef struct {
     uint32_t
-        s_lo[SAMPLE_Y_POOL_S_WORDS]; /* bits 0..31 of 72-bit CDT word  */
+        s_lo[SAMPLE_Y_POOL_S_STRIDE]; /* bits 0..31 of 80-bit CDT word  */
     uint32_t
-        s_mid[SAMPLE_Y_POOL_S_WORDS]; /* bits 32..63 of 72-bit CDT word */
+        s_mid[SAMPLE_Y_POOL_S_STRIDE]; /* bits 32..63 of 80-bit CDT word */
     uint32_t
-        s_hi[SAMPLE_Y_POOL_S_WORDS];   /* bits 64..71 of 72-bit CDT word */
-    uint64_t t[SAMPLE_Y_POOL_T_WORDS]; /* 48-bit Bernoulli tail word     */
+        s_hi[SAMPLE_Y_POOL_S_STRIDE];  /* bits 64..79 of 80-bit CDT word */
+    uint64_t t[SAMPLE_Y_POOL_T_ALLOC]; /* 55-bit Bernoulli tail word    */
+    uint64_t f[SAMPLE_Y_POOL_F_WORDS]; /* 64-bit zero-fold bit words    */
 #if defined(USE_AVX512_SAMPLER) || defined(USE_AVX2_SAMPLER)
-    uint32_t cb[SAMPLE_Y_POOL_S_WORDS];
-    uint32_t ctc[SAMPLE_Y_POOL_S_WORDS];
-    uint32_t t_lo[SAMPLE_Y_POOL_T_WORDS];
-    uint32_t t_hi[SAMPLE_Y_POOL_T_WORDS];
+    uint32_t cb[SAMPLE_Y_POOL_S_STRIDE];
+    uint32_t fw32[8];
 #endif
-    uint32_t cnt_s, cnt_t, exhausted;
+#if defined(USE_AVX2_SAMPLER)
+    uint8_t t_plane[7][SAMPLE_Y_POOL_T_ALLOC];
+#endif
+#if defined(USE_AVX512_SAMPLER)
+    uint32_t t_lo[SAMPLE_Y_POOL_T_ALLOC];
+    uint32_t t_hi[SAMPLE_Y_POOL_T_ALLOC];
+#endif
+    uint32_t cnt_s, cnt_t, cnt_f, exhausted;
 } gauss_pool;
 
 /* Precompute per-pool-word correction masks for SIMD prescan/resolve
@@ -343,12 +405,12 @@ void cdt_scan96(int32_t *out, const uint8_t *rand, const uint32_t Z[][3],
 void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
                            const uint32_t Z[][3], int entries);
 
-/* Load the 336-byte SampleY pool block at `rand` and reset pool counters.
- */
+/* Load the SAMPLE_Y_POOL_BYTES SampleY pool block at `rand` and reset pool
+ * counters. */
 void gauss_pool_load(gauss_pool *p, const uint8_t *rand);
 
-/* Base sampler over one 32-candidate mini-batch of 3-byte LE24 fresh CDT
- * words at `cdt_rand` (96 B), resolving ties from `pool`. */
+/* Base sampler over one 32-candidate mini-batch of 2-byte LE16 fresh CDT
+ * words at `cdt_rand` (64 B), resolving ties from `pool`. */
 void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
                     gauss_pool *pool);
 
@@ -357,15 +419,16 @@ void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
                             const uint8_t *y);
 
 /* Single-candidate SampleY accept / zero-fold / output-sign finalize.
- * Accepts iff ((u_h << 48) | tail_lo) <_u thr63 and not (256*x + y == 0
- * and (w16 & 1) == 1); writes (-1)^sign_bit * (256*x + y) to *out. */
+ * Accepts iff ((u_h << 55) | tail_lo) <_u thr63 and not (256*x + y == 0
+ * and (fold_bit & 1) == 1); writes (-1)^sign_bit * (256*x + y) to *out. */
 int gauss_finalize(int32_t *out, uint32_t x, uint32_t y, uint64_t thr63,
-                   uint32_t w16, uint64_t tail_lo, uint32_t sign_bit);
+                   uint32_t u_h, uint64_t tail_lo, uint32_t fold_bit,
+                   uint32_t sign_bit);
 
 /* Mini-batch finalize stopped when *coefcnt reaches `len`.  Advances
- * pool->cnt_t / pool->exhausted over the consumed candidates and returns
- * the number of candidates consumed (0..GAUSS_BATCH).  `signs` must be
- * readable 8 bytes past `(len + 7) / 8`. */
+ * pool->cnt_f / pool->cnt_t / pool->exhausted over consumed candidates and
+ * returns the number of candidates consumed (0..GAUSS_BATCH).  `signs`
+ * must be readable 8 bytes past `(len + 7) / 8`. */
 int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
                          const int32_t *x, const uint8_t *y,
                          const uint64_t *thr, const uint8_t *rej,

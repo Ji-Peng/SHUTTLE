@@ -409,9 +409,10 @@ static int oracle_sample_y(int32_t *out,
     uint32_t s_lo[SAMPLE_Y_POOL_S_WORDS], s_mid[SAMPLE_Y_POOL_S_WORDS];
     uint32_t s_hi[SAMPLE_Y_POOL_S_WORDS];
     uint64_t t_low[SAMPLE_Y_POOL_T_WORDS];
+    uint64_t f_words[SAMPLE_Y_POOL_F_WORDS];
     const uint8_t *signs, *pb;
     size_t pos = 0, coefcnt = 0, batches = 0, u;
-    unsigned j, cs = 0, ct = 0;
+    unsigned j, cs = 0, ct = 0, cf = 0;
     int exhausted = 0;
 
     if (!stream)
@@ -421,13 +422,13 @@ static int oracle_sample_y(int32_t *out,
     memcpy(in + 1, seedY, SECRETSEEDBYTES);
     for (j = 0; j < SAMPLE_Y_LANES; j++) {
         in[1 + SECRETSEEDBYTES] = (uint8_t)j;
-        xof256_init(&ctx[j], in, sizeof(in));
+        sample_y_xof_init(&ctx[j], in, sizeof(in));
     }
     /* Squeeze whole L x U lane-major units up front. */
     for (u = 0; u < nunits; u++) {
         uint8_t *unit = stream + u * (size_t)SAMPLE_Y_UNIT_BYTES;
         for (j = 0; j < SAMPLE_Y_LANES; j++)
-            xof256_squeeze(
+            sample_y_xof_squeeze(
                 &ctx[j],
                 unit + (size_t)j * (size_t)SAMPLE_Y_LANE_UNIT_BYTES,
                 SAMPLE_Y_LANE_UNIT_BYTES);
@@ -439,15 +440,19 @@ static int oracle_sample_y(int32_t *out,
     pos += SAMPLE_Y_POOL_BYTES;
 
     for (j = 0; j < SAMPLE_Y_POOL_S_WORDS; j++) {
-        const uint8_t *sp = pb + 9u * j;
+        const uint8_t *sp = pb + 10u * j;
         s_lo[j] = load_le32(sp);
         s_mid[j] = load_le32(sp + 4);
-        s_hi[j] = (uint32_t)sp[8];
+        s_hi[j] = load_le16(sp + 8);
     }
     for (j = 0; j < SAMPLE_Y_POOL_T_WORDS; j++) {
-        const uint8_t *wp = pb + SAMPLE_Y_POOL_S_BYTES + 6u * j;
-        t_low[j] =
-            (uint64_t)load_le32(wp) | ((uint64_t)load_le16(wp + 4) << 32);
+        const uint8_t *wp = pb + SAMPLE_Y_POOL_S_BYTES + 7u * j;
+        t_low[j] = (uint64_t)load_le32(wp) |
+                   ((uint64_t)(load_le24(wp + 4) & 0x7FFFFFu) << 32);
+    }
+    for (j = 0; j < SAMPLE_Y_POOL_F_WORDS; j++) {
+        f_words[j] = load_le64(pb + SAMPLE_Y_POOL_S_BYTES +
+                               SAMPLE_Y_POOL_T_BYTES + 8u * j);
     }
 
     while (coefcnt < total && batches < SAMPLE_Y_BATCH_CAP) {
@@ -455,12 +460,12 @@ static int oracle_sample_y(int32_t *out,
         int32_t xs[GAUSS_BATCH];
         int s;
         for (s = 0; s < GAUSS_BATCH; s++) {
-            uint32_t f = load_le24(batch + 3 * s);
+            uint32_t f = load_le16(batch + 2 * s);
             int i, amb = (f == 0);
-            uint32_t v0 = 0, v1 = 0, v2 = f << 8;
+            uint32_t v0 = 0, v1 = 0, v2 = f << 16;
             uint8_t one[96];
             for (i = 0; i < RCDT_Z_ENTRIES; i++)
-                amb |= (f == (SHUTTLE_RCDT_Z[i][2] >> 8));
+                amb |= (f == (SHUTTLE_RCDT_Z[i][2] >> 16));
             if (cs < SAMPLE_Y_POOL_S_WORDS) {
                 v0 = s_lo[cs];
                 v1 = s_mid[cs];
@@ -479,21 +484,29 @@ static int oracle_sample_y(int32_t *out,
             cdt_scan96(&xs[s], one, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES, 1);
         }
         for (s = 0; s < GAUSS_BATCH && coefcnt < total; s++) {
-            uint8_t yv = batch[96 + s];
-            uint32_t w16 = load_le16(batch + 128 + 2 * s);
+            uint8_t yv = batch[64 + s];
+            uint32_t uh = batch[96 + s];
             uint64_t thr =
                 shuttle_exp63_thr((uint32_t)xs[s], (uint32_t)yv);
-            uint32_t uh = (w16 >> 1) & 0x7FFFu;
             uint64_t tl = (ct < SAMPLE_Y_POOL_T_WORDS) ? t_low[ct] : 0;
-            uint64_t u63 = ((uint64_t)uh << 48) | tl;
+            uint64_t u63 = ((uint64_t)uh << 55) | tl;
             int cand = ((int)xs[s] << 8) | (int)yv;
+            uint32_t fold = 0;
             int accept, keep;
-            if (uh == (uint32_t)(thr >> 48)) {
+            if (cand == 0) {
+                if (cf < SAMPLE_Y_POOL_F_BITS)
+                    fold =
+                        (uint32_t)((f_words[cf >> 6] >> (cf & 63u)) & 1u);
+                else
+                    exhausted = 1;
+                cf++;
+            }
+            if (uh == (uint32_t)(thr >> 55)) {
                 exhausted |= (ct >= SAMPLE_Y_POOL_T_WORDS);
                 ct++;
             }
             accept = (u63 < thr) ? 1 : 0;
-            keep = accept & !(cand == 0 && (w16 & 1u) != 0);
+            keep = accept & !(cand == 0 && fold != 0);
             if (keep) {
                 uint32_t sgn =
                     (uint32_t)(signs[coefcnt >> 3] >> (coefcnt & 7u)) & 1u;
@@ -570,7 +583,7 @@ static int test_resolve_u_pool(void)
         gauss_pool pool;
         size_t cnt_got = 0, cnt_ref = 0;
         size_t len = (size_t)(round % GAUSS_BATCH) + 1u;
-        unsigned ct_ref = 0, ex_ref = 0;
+        unsigned ct_ref = 0, cf_ref = 0, ex_ref = 0;
         int j, k, consumed;
         const int32_t canary = (int32_t)0x5A5A5A5A;
 
@@ -585,42 +598,53 @@ static int test_resolve_u_pool(void)
         gauss_pool_load(&pool, poolb);
         if (round % 4 == 3)
             pool.cnt_t = SAMPLE_Y_POOL_T_WORDS - 4u;
+        if (round % 5 == 4)
+            pool.cnt_f = SAMPLE_Y_POOL_F_BITS - 2u;
         ct_ref = pool.cnt_t;
+        cf_ref = pool.cnt_f;
 
         for (j = 0; j < GAUSS_BATCH; j++) {
             uint64_t r = xs_next();
-            uint32_t w16;
-            x[j] = (int32_t)(r % 37u);
-            yv[j] = (j % 7 == 0) ? 0u : (uint8_t)(1u + ((r >> 8) % 255u));
+            uint32_t uh;
+            x[j] = (j % 9 == 0) ? 0 : (int32_t)(r % 37u);
+            yv[j] = (j % 7 == 0 || j % 9 == 0)
+                        ? 0u
+                        : (uint8_t)(1u + ((r >> 8) % 255u));
             thr[j] = shuttle_exp63_thr((uint32_t)x[j], (uint32_t)yv[j]);
-            w16 = (uint32_t)(r >> 16) & 0xFFFFu;
+            uh = (uint32_t)(r >> 16) & 0xFFu;
             if (yv[j] != 0 && (j % 2 == 0)) {
-                w16 =
-                    ((uint32_t)(thr[j] >> SAMPLE_Y_TAIL_POOL_BITS) << 1) |
-                    (w16 & 1u);
+                uh = (uint32_t)(thr[j] >> SAMPLE_Y_TAIL_POOL_BITS);
             }
-            rej[2 * j + 0] = (uint8_t)(w16 & 0xFFu);
-            rej[2 * j + 1] = (uint8_t)((w16 >> 8) & 0xFFu);
+            rej[j] = (uint8_t)uh;
         }
 
         consumed = gauss_finalize_batch(out_got, &cnt_got, len, x, yv, thr,
                                         rej, signs, &pool);
 
         for (j = 0; j < GAUSS_BATCH && cnt_ref < len; j++) {
-            uint32_t w16 = load_le16(rej + 2 * j);
-            uint32_t uh = (w16 >> 1) & 0x7FFFu;
+            uint32_t uh = rej[j];
             uint64_t tl =
                 (ct_ref < SAMPLE_Y_POOL_T_WORDS) ? pool.t[ct_ref] : 0;
-            uint64_t u63 = ((uint64_t)uh << 48) | tl;
+            uint64_t u63 = ((uint64_t)uh << 55) | tl;
             int cand = (x[j] << 8) | (int)yv[j];
+            uint32_t fold = 0;
             int keep;
-            if (yv[j] == 0 && uh == (uint32_t)(thr[j] >> 48))
-                fail = 1; /* y==0 has thr >> 48 == 0x8000 > uh always */
-            if (uh == (uint32_t)(thr[j] >> 48)) {
+            if (cand == 0) {
+                if (cf_ref < SAMPLE_Y_POOL_F_BITS)
+                    fold = (uint32_t)((pool.f[cf_ref >> 6] >>
+                                       (cf_ref & 63u)) &
+                                      1u);
+                else
+                    ex_ref = 1;
+                cf_ref++;
+            }
+            if (yv[j] == 0 && uh == (uint32_t)(thr[j] >> 55))
+                fail = 1; /* y==0 has thr >> 55 == 0x100 > uh always */
+            if (uh == (uint32_t)(thr[j] >> 55)) {
                 ex_ref |= (ct_ref >= SAMPLE_Y_POOL_T_WORDS);
                 ct_ref++;
             }
-            keep = (u63 < thr[j]) && !(cand == 0 && (w16 & 1u));
+            keep = (u63 < thr[j]) && !(cand == 0 && fold);
             if (keep) {
                 uint32_t sgn =
                     (uint32_t)(signs[cnt_ref >> 3] >> (cnt_ref & 7u)) & 1u;
@@ -628,7 +652,7 @@ static int test_resolve_u_pool(void)
             }
         }
         if (consumed != j || cnt_got != cnt_ref || pool.cnt_t != ct_ref ||
-            pool.exhausted != ex_ref ||
+            pool.cnt_f != cf_ref || pool.exhausted != ex_ref ||
             memcmp(out_got, out_ref, cnt_ref * sizeof(int32_t)) != 0) {
             fail = 1;
         }
@@ -667,11 +691,11 @@ static int test_resolve_u_pool(void)
         mb0 = ys.buf + 8u + SAMPLE_Y_POOL_BYTES;
         mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
         for (j = 0; j < GAUSS_BATCH; j++) {
-            mb0[3 * j + 0] = 1u;          /* non-ambiguous f = 1 */
-            mb0[96 + j] = 255u;           /* y = 255 */
-            mb0[128 + 2 * j + 0] = 0xFEu; /* u_h = 0x7FFF -> rejects */
-            mb0[128 + 2 * j + 1] = 0xFFu;
-            mb1[3 * j + 0] = 1u; /* non-ambiguous f = 1, y = 0, fold = 0 */
+            mb0[2 * j + 0] = 2u; /* non-ambiguous f = 2 */
+            mb0[64 + j] = 255u;  /* y = 255 */
+            mb0[96 + j] = 0xFFu; /* u_h = 0xFF -> rejects */
+            mb1[2 * j + 0] =
+                2u; /* non-ambiguous f = 2, y = 0 -> accepts */
         }
         ys.pos = 0;
         ys.avail = pre_bytes;
@@ -686,11 +710,10 @@ static int test_resolve_u_pool(void)
         mb0 = ys.buf + 4u + SAMPLE_Y_POOL_BYTES;
         mb1 = mb0 + SAMPLE_Y_BATCH_BYTES;
         for (j = 0; j < GAUSS_BATCH; j++) {
-            mb0[3 * j + 0] = 1u;
-            mb0[96 + j] = 255u;
-            mb0[128 + 2 * j + 0] = 0xFEu;
-            mb0[128 + 2 * j + 1] = 0xFFu;
-            mb1[3 * j + 0] = 1u;
+            mb0[2 * j + 0] = 2u;
+            mb0[64 + j] = 255u;
+            mb0[96 + j] = 0xFFu;
+            mb1[2 * j + 0] = 2u;
         }
         ys.pos = 0;
         ys.avail =
@@ -700,10 +723,10 @@ static int test_resolve_u_pool(void)
             fail = 1;
 
         sample_y_stream_init(&ys, seedY);
-        memset(ys.buf, 0, 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES);
+        memset(ys.buf, 0, pre_bytes);
         ys.pos = 0;
-        ys.avail = 4u + SAMPLE_Y_POOL_BYTES + SAMPLE_Y_BATCH_BYTES;
-        ex = sample_y_stream_vec(&ys, dst64, 32u, SAMPLE_Y_BATCH_CAP);
+        ys.avail = pre_bytes;
+        ex = sample_y_stream_vec(&ys, dst64, 64u, SAMPLE_Y_BATCH_CAP);
         if (ex != 1)
             fail = 1;
     }
@@ -749,9 +772,10 @@ static int test_cursor_determinism(void)
         printf("    NOISE_MINIBATCH_RAND_BYTES macro inconsistent\n");
         fail = 1;
     }
-    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 6 ||
-        SAMPLE_Y_POOL_BYTES !=
-            9 * SAMPLE_Y_POOL_S_WORDS + 6 * SAMPLE_Y_POOL_T_WORDS) {
+    if (SAMPLE_Y_BATCH_BYTES != GAUSS_BATCH * 4 ||
+        SAMPLE_Y_POOL_BYTES != 10 * SAMPLE_Y_POOL_S_WORDS +
+                                   7 * SAMPLE_Y_POOL_T_WORDS +
+                                   8 * SAMPLE_Y_POOL_F_WORDS) {
         printf("    SampleY batch / pool byte budget inconsistent\n");
         fail = 1;
     }

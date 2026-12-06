@@ -16,10 +16,11 @@
  * chunk then e chunk. SampleC            : absorb 0x07 || seedC ||
  * LE16(0); SAMPLEC_DRAW-byte squeezes; Fisher-Yates over TAU positions.
  *   SampleY            : L sub-streams XOF(0x08 || seedY || LE8(j)), 0 <=
- * j < L (SHA3: L=8, U=136 B; NGCC: L=16, U=128 B), concatenated in
- * lane-major L x U units into one continuous stream: sign block
- * (ceil(KVEC*N/8) B) || pool block (336 B) || up to SAMPLE_Y_BATCH_CAP
- * 192-byte mini-batches.
+ * j < L (SHA3-128: SHAKE128, L=8, U=168 B; SHA3-256/512: SHAKE256, L=8,
+ * U=136 B; NGCC: L=16, U=128 B), concatenated in lane-major L x U units
+ * into one continuous stream: sign block (ceil(KVEC*N/8) B) || pool block
+ * (SAMPLE_Y_POOL_BYTES B) || up to SAMPLE_Y_BATCH_CAP 128-byte
+ * mini-batches.
  */
 #include "polyvec.h"
 
@@ -375,12 +376,14 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 }
 
 /* ===================================================================== *
- *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
+ *  SampleY (DS 0x08, single combined lane-major stream)                 *
  * ===================================================================== *
- * Sub-stream j (0 <= j < SAMPLE_Y_LANES) absorbs 0x08 || seedY || LE8(j).
- * Because units are lane-major (lane 0's U bytes, lane 1's U bytes, ...),
- * squeezing one lane (U = SAMPLE_Y_LANE_UNIT_BYTES bytes: 136 in
- * SHA3_MODE, 128 in NGCC default mode) per refill in cycling lane order
+ * Sub-stream j (0 <= j < SAMPLE_Y_LANES) absorbs 0x08 || seedY || LE8(j)
+ * via sample_y_xof_init (SHAKE128 at SHA3-128, SHAKE256 at SHA3-256/512,
+ * SM3 Hash_DRBG XOF in NGCC default mode).  Because units are lane-major
+ * (lane 0's U bytes, lane 1's U bytes, ...), squeezing one lane
+ * (U = SAMPLE_Y_LANE_UNIT_BYTES bytes: 168 in SHA3-128, 136 in
+ * SHA3-256/512, 128 in NGCC default mode) per refill in cycling lane order
  * produces the exact same byte stream as squeezing all L lanes per unit in
  * SIMD while avoiding unused trailing-lane work on the final unit in
  * scalar builds. */
@@ -393,7 +396,7 @@ void sample_y_stream_init(sample_y_stream *ys,
     memcpy(in + 1, seedY, SECRETSEEDBYTES);
     for (j = 0; j < SAMPLE_Y_LANES; j++) {
         in[1 + SECRETSEEDBYTES] = (uint8_t)j;
-        xof256_init(&ys->lanes[j], in, sizeof(in));
+        sample_y_xof_init(&ys->lanes[j], in, sizeof(in));
     }
     shuttle_zeroize(in, sizeof(in));
     ys->next_lane = 0;
@@ -412,9 +415,9 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         }
         {
             PROF_START(ts);
-            xof256_squeeze(&ys->lanes[ys->next_lane],
-                           ys->buf + ys->pos + ys->avail,
-                           SAMPLE_Y_LANE_UNIT_BYTES);
+            sample_y_xof_squeeze(&ys->lanes[ys->next_lane],
+                                 ys->buf + ys->pos + ys->avail,
+                                 SAMPLE_Y_LANE_UNIT_BYTES);
             PROF_STOP(PT_G_SHAKE, ts);
         }
 #ifdef MEASURE_JK

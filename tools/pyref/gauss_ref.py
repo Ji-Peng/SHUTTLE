@@ -94,15 +94,13 @@ def _ct_lt_u64(a, b):
     return 1 if (a & _M64) < (b & _M64) else 0
 
 
-def gauss_finalize(x, y, thr63, w16, tail_lo, sign_bit):
+def gauss_finalize(x, y, thr63, u_h, tail_lo, fold_bit, sign_bit):
     """Mirror ref/sampler.c gauss_finalize.  Returns (keep, out_coeff)."""
     cand = (x << 8) | (y & 0xFF)
-    fold = w16 & 1
-    u_h = (w16 >> 1) & 0x7FFF
-    u = (u_h << 48) | (tail_lo & ((1 << 48) - 1))
+    u = ((u_h & 0xFF) << 55) | (tail_lo & ((1 << 55) - 1))
     accept = _ct_lt_u64(u, thr63)
     z0 = 1 if cand == 0 else 0
-    keep = accept & (1 ^ (z0 & fold))
+    keep = accept & (1 ^ (z0 & (fold_bit & 1)))
     out = -cand if (sign_bit & 1) else cand
     return keep, out
 
@@ -136,69 +134,109 @@ def noise_minibatch(gs, dst, want, Z, entries):
 #  SampleY single-stream pool format (ref/sampler.h, polyvec.c)#
 # ============================================================ #
 GAUSS_BATCH = 32
-SAMPLE_Y_CDT_FRESH_BYTES = 3
-SAMPLE_Y_CDT_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_CDT_FRESH_BYTES    # 96
+SAMPLE_Y_CDT_FRESH_BYTES = 2
+SAMPLE_Y_CDT_POOL_BITS = 80
+SAMPLE_Y_CDT_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_CDT_FRESH_BYTES    # 64
 SAMPLE_Y_Y_RAND_BYTES = GAUSS_BATCH                                 # 32
-SAMPLE_Y_TAIL_FRESH_BYTES = 2
-SAMPLE_Y_TAIL_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_TAIL_FRESH_BYTES  # 64
+SAMPLE_Y_TAIL_FRESH_BYTES = 1
+SAMPLE_Y_TAIL_POOL_BITS = 55
+SAMPLE_Y_TAIL_RAND_BYTES = GAUSS_BATCH * SAMPLE_Y_TAIL_FRESH_BYTES  # 32
 SAMPLE_Y_BATCH_BYTES = (
     SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + SAMPLE_Y_TAIL_RAND_BYTES
-)  # 192
+)  # 128
 
-SAMPLE_Y_POOL_S_WORDS = 16
-SAMPLE_Y_POOL_S_WORD_BYTES = 9
-SAMPLE_Y_POOL_S_BYTES = SAMPLE_Y_POOL_S_WORDS * SAMPLE_Y_POOL_S_WORD_BYTES  # 144
-SAMPLE_Y_POOL_T_WORDS = 32
-SAMPLE_Y_POOL_T_WORD_BYTES = 6
-SAMPLE_Y_POOL_T_BYTES = SAMPLE_Y_POOL_T_WORDS * SAMPLE_Y_POOL_T_WORD_BYTES  # 192
-SAMPLE_Y_POOL_BYTES = SAMPLE_Y_POOL_S_BYTES + SAMPLE_Y_POOL_T_BYTES         # 336
+SAMPLE_Y_POOL_S_WORDS = {128: 33, 256: 37, 512: 45}
+SAMPLE_Y_POOL_S_WORD_BYTES = 10
+SAMPLE_Y_POOL_T_WORDS = {128: 80, 256: 99, 512: 136}
+SAMPLE_Y_POOL_T_WORD_BYTES = 7
+SAMPLE_Y_POOL_F_WORDS = {128: 1, 256: 1, 512: 2}
+SAMPLE_Y_POOL_F_WORD_BYTES = 8
+
+
+def sample_y_pool_bytes(set_id):
+    return (
+        SAMPLE_Y_POOL_S_WORDS[set_id] * SAMPLE_Y_POOL_S_WORD_BYTES
+        + SAMPLE_Y_POOL_T_WORDS[set_id] * SAMPLE_Y_POOL_T_WORD_BYTES
+        + SAMPLE_Y_POOL_F_WORDS[set_id] * SAMPLE_Y_POOL_F_WORD_BYTES
+    )
+
 
 SAMPLE_Y_BATCH_CAP = {128: 73, 256: 120, 512: 231}
 
 
 class GaussPool:
-    """Mirror ref/sampler.h gauss_pool (16 x 72b CDT + 32 x 48b Bernoulli)."""
+    """Mirror ref/sampler.h gauss_pool (W_s x 80b CDT + W_t x 55b Bern + W_f fold)."""
 
-    def __init__(self, raw):
-        assert len(raw) == SAMPLE_Y_POOL_BYTES
+    def __init__(self, raw, ws, wt, wf_words):
+        s_bytes = ws * SAMPLE_Y_POOL_S_WORD_BYTES
+        t_bytes = wt * SAMPLE_Y_POOL_T_WORD_BYTES
+        f_bytes = wf_words * SAMPLE_Y_POOL_F_WORD_BYTES
+        assert len(raw) == s_bytes + t_bytes + f_bytes
+        self.ws = ws
+        self.wt = wt
+        self.wf_bits = 64 * wf_words
         self.s = [
-            int.from_bytes(raw[9 * k:9 * k + 9], "little")
-            for k in range(SAMPLE_Y_POOL_S_WORDS)
+            int.from_bytes(raw[10 * k:10 * k + 10], "little")
+            for k in range(ws)
         ]
-        tp = SAMPLE_Y_POOL_S_BYTES
+        tp = s_bytes
+        tmask = (1 << SAMPLE_Y_TAIL_POOL_BITS) - 1
         self.t = [
-            int.from_bytes(raw[tp + 6 * k:tp + 6 * k + 6], "little")
-            for k in range(SAMPLE_Y_POOL_T_WORDS)
+            int.from_bytes(raw[tp + 7 * k:tp + 7 * k + 7], "little") & tmask
+            for k in range(wt)
         ]
+        fp = tp + t_bytes
+        self.f = int.from_bytes(raw[fp:fp + f_bytes], "little")
         self.cnt_s = 0
         self.cnt_t = 0
+        self.cnt_f = 0
         self.exhausted = 0
 
     def take_s(self, amb):
-        w = self.s[self.cnt_s] if self.cnt_s < SAMPLE_Y_POOL_S_WORDS else 0
+        w = self.s[self.cnt_s] if self.cnt_s < self.ws else 0
         if amb:
-            if self.cnt_s >= SAMPLE_Y_POOL_S_WORDS:
+            if self.cnt_s >= self.ws:
                 self.exhausted = 1
             self.cnt_s += 1
         return w
 
     def take_t(self, amb):
-        w = self.t[self.cnt_t] if self.cnt_t < SAMPLE_Y_POOL_T_WORDS else 0
+        w = self.t[self.cnt_t] if self.cnt_t < self.wt else 0
         if amb:
-            if self.cnt_t >= SAMPLE_Y_POOL_T_WORDS:
+            if self.cnt_t >= self.wt:
                 self.exhausted = 1
             self.cnt_t += 1
         return w
+
+    def take_f(self, z0):
+        b = ((self.f >> self.cnt_f) & 1) if self.cnt_f < self.wf_bits else 0
+        if z0:
+            if self.cnt_f >= self.wf_bits:
+                self.exhausted = 1
+            self.cnt_f += 1
+        return b
 
 
 class SampleYStream:
     """Lane-major L x U stream over XOF(0x08 || seedY || LE8(j))."""
 
-    def __init__(self, sha3, seedY):
-        self.lanes_n = 8 if sha3 else 16
-        self.unit = 136 if sha3 else 128
+    def __init__(self, sha3, seedY, set_id=None):
+        if set_id is None:
+            set_id = {32: 128, 64: 256, 128: 512}[len(seedY)]
+        if sha3:
+            self.lanes_n = 8
+            if set_id == 128:
+                self.unit = 168
+                init_fn = xof_ref.xof128_init
+            else:
+                self.unit = 136
+                init_fn = xof_ref.xof256_init
+        else:
+            self.lanes_n = 16
+            self.unit = 128
+            init_fn = xof_ref.xof256_init
         self.ctxs = [
-            xof_ref.xof256_init(sha3, bytes([0x08]) + bytes(seedY) + bytes([j]))
+            init_fn(sha3, bytes([0x08]) + bytes(seedY) + bytes([j]))
             for j in range(self.lanes_n)
         ]
         self.next_lane = 0
@@ -221,13 +259,18 @@ def rcdt_values(Z):
     return [r[0] | (r[1] << 32) | (r[2] << 64) for r in Z]
 
 
-def sample_y_stream_vec(ys, total, cap, Z):
+def sample_y_stream_vec(ys, total, cap, Z, ws, wt, wf_words):
     """Mirror ref/polyvec.c sample_y_stream_vec."""
     sign_bytes = (total + 7) // 8
     signs = ys.read(sign_bytes)
-    pool = GaussPool(ys.read(SAMPLE_Y_POOL_BYTES))
+    pool_bytes = (
+        ws * SAMPLE_Y_POOL_S_WORD_BYTES
+        + wt * SAMPLE_Y_POOL_T_WORD_BYTES
+        + wf_words * SAMPLE_Y_POOL_F_WORD_BYTES
+    )
+    pool = GaussPool(ys.read(pool_bytes), ws, wt, wf_words)
     zv = rcdt_values(Z)
-    tops = {z >> 72 for z in zv} | {0}
+    tops = {z >> SAMPLE_Y_CDT_POOL_BITS for z in zv} | {0}
 
     dst = []
     batches = 0
@@ -235,21 +278,23 @@ def sample_y_stream_vec(ys, total, cap, Z):
         batch = ys.read(SAMPLE_Y_BATCH_BYTES)
         xs = []
         for j in range(GAUSS_BATCH):
-            f = int.from_bytes(batch[3 * j:3 * j + 3], "little")
+            f = int.from_bytes(batch[2 * j:2 * j + 2], "little")
             low = pool.take_s(f in tops)
-            v = (f << 72) | low
+            v = (f << SAMPLE_Y_CDT_POOL_BITS) | low
             xs.append(sum(1 for z in zv if v < z))
-        yv = batch[96:128]
+        yv = batch[64:96]
         thr = [shuttle_exp63_thr(xs[j], yv[j]) for j in range(GAUSS_BATCH)]
         for j in range(GAUSS_BATCH):
             if len(dst) >= total:
                 break
-            w16 = int.from_bytes(batch[128 + 2 * j:128 + 2 * j + 2], "little")
-            uh = (w16 >> 1) & 0x7FFF
-            tail_lo = pool.take_t(uh == (thr[j] >> 48))
+            uh = batch[96 + j]
+            fold = pool.take_f(xs[j] == 0 and yv[j] == 0)
+            tail_lo = pool.take_t(uh == (thr[j] >> SAMPLE_Y_TAIL_POOL_BITS))
             idx = len(dst)
             sgn = (signs[idx >> 3] >> (idx & 7)) & 1
-            keep, val = gauss_finalize(xs[j], yv[j], thr[j], w16, tail_lo, sgn)
+            keep, val = gauss_finalize(
+                xs[j], yv[j], thr[j], uh, tail_lo, fold, sgn
+            )
             if keep:
                 dst.append(val)
         batches += 1
@@ -259,9 +304,17 @@ def sample_y_stream_vec(ys, total, cap, Z):
 
 
 def sample_y_vec(sha3, set_id, seedY, Z, n, kvec):
-    ys = SampleYStream(sha3, seedY)
+    ys = SampleYStream(sha3, seedY, set_id)
     total = kvec * n
-    flat, exhausted = sample_y_stream_vec(ys, total, SAMPLE_Y_BATCH_CAP[set_id], Z)
+    flat, exhausted = sample_y_stream_vec(
+        ys,
+        total,
+        SAMPLE_Y_BATCH_CAP[set_id],
+        Z,
+        SAMPLE_Y_POOL_S_WORDS[set_id],
+        SAMPLE_Y_POOL_T_WORDS[set_id],
+        SAMPLE_Y_POOL_F_WORDS[set_id],
+    )
     if len(flat) < total:
         flat = flat + [0] * (total - len(flat))
     return [flat[i * n:(i + 1) * n] for i in range(kvec)], exhausted
@@ -272,9 +325,9 @@ def _selftest():
     assert t00 >= (1 << 63), hex(t00)
     tmin = shuttle_exp63_thr(36, 255)
     assert 0 < tmin < (1 << 62), hex(tmin)
-    keep, out = gauss_finalize(0, 0, t00, 1, 0, 1)  # fold=1 -> drop z=0
+    keep, out = gauss_finalize(0, 0, t00, 0, 0, 1, 1)  # fold=1 -> drop z=0
     assert keep == 0 and out == 0
-    keep, out = gauss_finalize(0, 0, t00, 0, 0, 0)  # fold=0 -> keep z=0
+    keep, out = gauss_finalize(0, 0, t00, 0, 0, 0, 0)  # fold=0 -> keep z=0
     assert keep == 1 and out == 0
     print("gauss_ref.py self-test: exp63(0,0)>=2^63, exp63(36,255) small; "
           "gauss_finalize zero-fold OK")

@@ -436,70 +436,76 @@ static int test_batch_equiv(void)
     v96 v[32];
     int s, fail = 0;
 
-    /* ---- RCDT_Z via the 24+72-bit pool-format sampler_sigma2
-     * (GAUSS_BATCH=32): each candidate carries 24 fresh bits f = v2 >> 8
-     * (3 bytes LE24); the k-th candidate whose f is 0 or matches Z[i][2]
-     * >> 8 takes 72-bit CDT pool word k (9 bytes LE: v0, v1, v2 & 0xFF).
-     * Odd rounds force 17 ambiguous candidates (SAMPLE_Y_POOL_S_WORDS + 1)
-     * to verify `exhausted`. Also re-asserts pairwise distinctness of
-     * nonzero Z[i][2] >> 8 values. */
+    /* ---- RCDT_Z via the 16+80-bit pool-format sampler_sigma2
+     * (2 x GAUSS_BATCH = 64): each candidate carries 16 fresh bits f =
+     * v2 >> 16 (2 bytes LE16); the k-th candidate whose f is 0 or matches
+     * Z[i][2] >> 16 takes 80-bit CDT pool word k (10 bytes LE: v0, v1,
+     * v2 & 0xFFFF). Odd rounds force SAMPLE_Y_POOL_S_WORDS + 1 ambiguous
+     * candidates across two consecutive mini-batches to verify
+     * `exhausted`. Also re-asserts pairwise distinctness of nonzero
+     * Z[i][2] >> 16 values. */
     {
         int i1, i2, round;
         for (i1 = 0; i1 < RCDT_Z_ENTRIES; i1++) {
-            uint32_t t1 = SHUTTLE_RCDT_Z[i1][2] >> 8;
+            uint32_t t1 = SHUTTLE_RCDT_Z[i1][2] >> 16;
             if (t1 == 0)
                 continue;
             for (i2 = i1 + 1; i2 < RCDT_Z_ENTRIES; i2++) {
-                if (t1 == (SHUTTLE_RCDT_Z[i2][2] >> 8))
+                if (t1 == (SHUTTLE_RCDT_Z[i2][2] >> 16))
                     fail = 1;
             }
         }
         for (round = 0; round < 2 * 64; round++) {
-            uint8_t cdt_rand[SAMPLE_Y_CDT_RAND_BYTES];
+            uint8_t cdt_rand[2 * SAMPLE_Y_CDT_RAND_BYTES];
             uint8_t poolb[SAMPLE_Y_POOL_BYTES];
-            int32_t x[GAUSS_BATCH];
+            int32_t x[2 * GAUSS_BATCH];
+            v96 v2b[2 * GAUSS_BATCH];
             gauss_pool pool;
-            int want_amb = (round & 1) ? SAMPLE_Y_POOL_S_WORDS + 1
-                                       : 1 + (int)(rng_u32() % 16u);
+            int want_amb =
+                (round & 1) ? SAMPLE_Y_POOL_S_WORDS + 1
+                            : 1 + (int)(rng_u32() %
+                                        (unsigned)SAMPLE_Y_POOL_S_WORDS);
             int namb = 0, k;
-            int check[GAUSS_BATCH];
+            int check[2 * GAUSS_BATCH];
             for (k = 0; k < (int)sizeof(poolb); k++)
                 poolb[k] = (uint8_t)rng_u32();
-            for (s = 0; s < GAUSS_BATCH; s++) {
-                uint32_t f24;
-                v[s] = draw_v96();
+            for (s = 0; s < 2 * GAUSS_BATCH; s++) {
+                uint32_t f16;
+                v2b[s] = draw_v96();
                 check[s] = 1;
-                if ((s % 2 == 0 || (round & 1)) && namb < want_amb) {
+                if (((s % 3 != 2) || (round & 1)) && namb < want_amb) {
                     int i = (int)(rng_u32() % (unsigned)RCDT_Z_ENTRIES);
-                    v[s].v2 = (SHUTTLE_RCDT_Z[i][2] & 0xFFFFFF00U) |
-                              (v[s].v2 & 0xFFU);
+                    v2b[s].v2 = (SHUTTLE_RCDT_Z[i][2] & 0xFFFF0000U) |
+                                (v2b[s].v2 & 0xFFFFU);
                 }
-                f24 = v[s].v2 >> 8;
-                if (cdt_top24_ambiguous(f24, SHUTTLE_RCDT_Z,
+                f16 = v2b[s].v2 >> 16;
+                if (cdt_top16_ambiguous(f16, SHUTTLE_RCDT_Z,
                                         RCDT_Z_ENTRIES)) {
                     if (namb < SAMPLE_Y_POOL_S_WORDS) {
                         uint8_t *w =
                             poolb + SAMPLE_Y_POOL_S_WORD_BYTES * namb;
                         int b;
                         for (b = 0; b < 4; b++) {
-                            w[b] = (uint8_t)(v[s].v0 >> (8 * b));
-                            w[4 + b] = (uint8_t)(v[s].v1 >> (8 * b));
+                            w[b] = (uint8_t)(v2b[s].v0 >> (8 * b));
+                            w[4 + b] = (uint8_t)(v2b[s].v1 >> (8 * b));
                         }
-                        w[8] = (uint8_t)(v[s].v2 & 0xFFU);
+                        w[8] = (uint8_t)(v2b[s].v2 & 0xFFU);
+                        w[9] = (uint8_t)((v2b[s].v2 >> 8) & 0xFFU);
                     } else {
                         check[s] = 0;
                     }
                     namb++;
                 }
-                cdt_rand[3 * s + 0] = (uint8_t)(f24 & 0xFFU);
-                cdt_rand[3 * s + 1] = (uint8_t)((f24 >> 8) & 0xFFU);
-                cdt_rand[3 * s + 2] = (uint8_t)((f24 >> 16) & 0xFFU);
+                cdt_rand[2 * s + 0] = (uint8_t)(f16 & 0xFFU);
+                cdt_rand[2 * s + 1] = (uint8_t)((f16 >> 8) & 0xFFU);
             }
             gauss_pool_load(&pool, poolb);
             sampler_sigma2(x, cdt_rand, &pool);
-            for (s = 0; s < GAUSS_BATCH; s++)
+            sampler_sigma2(x + GAUSS_BATCH,
+                           cdt_rand + SAMPLE_Y_CDT_RAND_BYTES, &pool);
+            for (s = 0; s < 2 * GAUSS_BATCH; s++)
                 if (check[s] &&
-                    x[s] != ref_count(v[s].v0, v[s].v1, v[s].v2,
+                    x[s] != ref_count(v2b[s].v0, v2b[s].v1, v2b[s].v2,
                                       SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES))
                     fail = 1;
             if (pool.cnt_s != (uint32_t)namb ||

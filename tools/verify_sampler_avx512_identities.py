@@ -93,8 +93,6 @@ def parse_avx512_sampler_consts(path: Path):
         16,
     )
     top7 = int(re.search(r"#\s*define\s+RCDT_Z_TOP7\s+(0x[0-9A-Fa-f]+)U?", txt).group(1), 16)
-    top15 = int(re.search(r"#\s*define\s+RCDT_Z_TOP15\s+(0x[0-9A-Fa-f]+)U?", txt).group(1), 16)
-    top16 = int(re.search(r"#\s*define\s+RCDT_Z_TOP16\s+(0x[0-9A-Fa-f]+)U?", txt).group(1), 16)
     lm_blk = txt.split("RCDT_Z_TOP_LM")[1].split("};")[0]
     top_lm = [int(v.rstrip("Uu"), 16) for v in re.findall(r"0x[0-9A-Fa-f]+U?", lm_blk)]
     if len(top_lm) != 16:
@@ -105,7 +103,7 @@ def parse_avx512_sampler_consts(path: Path):
     if len(k64_lits) < 3:
         raise SystemExit("failed to parse EXP63_K64 literals in avx512/sampler.c")
     c6_lo_k64, c6_hi_k64 = k64_lits[-2], k64_lits[-1]
-    return m_mul, top7, top15, top16, top_lm, c6_lo_k64, c6_hi_k64
+    return m_mul, top7, top_lm, c6_lo_k64, c6_hi_k64
 
 
 def verify_exp63(
@@ -218,80 +216,43 @@ def verify_exp63(
     return max_t_odd
 
 
-def verify_prescan_and_resolve(rows, top7, top15, top16, top_lm):
-    top_all = [r[2] >> 8 for r in rows]
-    if top_all[:16] != top_lm:
+def verify_prescan_and_resolve(rows, top7, top_lm):
+    top_all = [r[2] >> 16 for r in rows]
+    if top_all[:14] + [0, 0] != top_lm:
         raise SystemExit("RCDT_Z_TOP_LM[0..15] disagrees with SHUTTLE_RCDT_Z")
-    if top_all[7] != top7 or top_all[15] != top15 or top_all[16] != top16:
-        raise SystemExit("RCDT_Z_TOP{7,15,16} disagrees with SHUTTLE_RCDT_Z")
-    if any(t != 0 for t in top_all[17:]):
-        raise SystemExit("expected zero top24 for SHUTTLE_RCDT_Z[17..35]")
-    # Overflow constant assumes 0 <_u Z_low72[i] for all 36 rows.
+    if top_all[7] != top7:
+        raise SystemExit("RCDT_Z_TOP7 disagrees with SHUTTLE_RCDT_Z")
+    if any(t != 0 for t in top_all[14:]):
+        raise SystemExit("expected zero top16 for SHUTTLE_RCDT_Z[14..35]")
+    # Overflow constant assumes 0 <_u Z_low80[i] for all 36 rows.
     for i, r in enumerate(rows):
-        if (r[0] | r[1] | (r[2] & 0xFF)) == 0:
-            raise SystemExit(f"row {i} has zero low-72-bit tail")
+        if (r[0] | r[1] | (r[2] & 0xFFFF)) == 0:
+            raise SystemExit(f"row {i} has zero low-80-bit tail")
 
-    try:
-        import numpy as np
-
-        t17 = np.array(top_all[:17], dtype=np.uint32)
-        t16 = t17[:16]
-        f = np.arange(1 << 24, dtype=np.uint32)
-
-        fz_ref = f == 0
-        amb_ref = fz_ref.copy()
-        c_ref = np.zeros_like(f)
-        for v in t17:
-            amb_ref |= f == v
-            c_ref += (f < v).astype(np.uint32)
-
-        c = np.where(f < np.uint32(top7), np.uint32(8), np.uint32(0))
+    t14 = top_all[:14]
+    for f_val in range(1 << 16):
+        fz_r = f_val == 0
+        amb_r = fz_r or (f_val in t14)
+        c_r = sum(1 for v in t14 if f_val < v)
+        c_v = 8 if f_val < top7 else 0
         for s in (4, 2, 1):
-            zt = t16[c + np.uint32(s - 1)]
-            c = c + np.where(f < zt, np.uint32(s), np.uint32(0))
-        c = (
-            c
-            + (f < np.uint32(top15)).astype(np.uint32)
-            + (f < np.uint32(top16)).astype(np.uint32)
-        )
-        fz = f == 0
-        amb = (f == t16[c & np.uint32(15)]) | ((f & np.uint32(0xFFFFFFFB)) == 0)
+            if f_val < top_lm[c_v + s - 1]:
+                c_v += s
+        amb_v = f_val == top_lm[c_v]
+        if c_v != c_r or (f_val == 0) != fz_r or amb_v != amb_r:
+            raise SystemExit(f"prescan16_z mismatch at f={f_val:#x}")
 
-        if not (
-            np.array_equal(c, c_ref)
-            and np.array_equal(fz, fz_ref)
-            and np.array_equal(amb, amb_ref)
-        ):
-            raise SystemExit("prescan16_z mismatch over 2^24 domain")
-    except ImportError:
-        t17 = top_all[:17]
-        for f_val in range(1 << 24):
-            fz_r = f_val == 0
-            amb_r = fz_r or (f_val in t17)
-            c_r = sum(1 for v in t17 if f_val < v)
-            c_v = 8 if f_val < top7 else 0
-            for s in (4, 2, 1):
-                if f_val < top_lm[c_v + s - 1]:
-                    c_v += s
-            if f_val < top15:
-                c_v += 1
-            if f_val < top16:
-                c_v += 1
-            amb_v = (f_val == top_lm[c_v & 15]) or ((f_val & 0xFFFFFFFB) == 0)
-            if c_v != c_r or (f_val == 0) != fz_r or amb_v != amb_r:
-                raise SystemExit(f"prescan16_z mismatch at f={f_val:#x}")
-
-    # Verify packed cb | (ctc << 17) resolve16_z across all cases.
-    ovf = ((1 << 17) - 1) | ((36 - 17) << 17)
-    for c_val in range(18):
-        for fz_flag in ([1] if c_val == 17 else [0]):
+    # Verify packed cb | (ctc << 14) resolve16_z across all cases.
+    ovf = ((1 << 14) - 1) | ((36 - 14) << 14)
+    for c_val in range(15):
+        for fz_flag in ([1] if c_val == 14 else [0]):
             for amb_flag in ([1] if fz_flag else [0, 1]):
-                for ctc_val in (0, 1, 9, 19):
+                for ctc_val in (0, 1, 11, 22):
                     for bit_c in (0, 1):
-                        cb_bits = (bit_c << min(c_val, 16)) | 0x15554 & ~(
-                            1 << min(c_val, 16)
+                        cb_bits = (bit_c << min(c_val, 13)) | (
+                            0x1554 & ~(1 << min(c_val, 13))
                         )
-                        packed = (cb_bits & ((1 << 17) - 1)) | (ctc_val << 17)
+                        packed = (cb_bits & ((1 << 14) - 1)) | (ctc_val << 14)
                         for ex_flag in (0, 1):
                             sel = ovf if ex_flag else packed
                             sh = sel >> c_val
@@ -300,7 +261,7 @@ def verify_prescan_and_resolve(rows, top7, top15, top16, top_lm):
                             if not amb_flag:
                                 want = c_val
                             elif fz_flag:
-                                want = 17 + (19 if ex_flag else ctc_val)
+                                want = 14 + (22 if ex_flag else ctc_val)
                             else:
                                 want = c_val + (1 if ex_flag else bit_c)
                             if got != want:
@@ -310,7 +271,7 @@ def verify_prescan_and_resolve(rows, top7, top15, top16, top_lm):
                                 )
 
     print(
-        "[PASS] prescan16_z + resolve16_z: 0 mismatches across all 16,777,216 f values "
+        "[PASS] prescan16_z + resolve16_z: 0 mismatches across all 65,536 f values "
         "and packed tie-resolve states"
     )
 
@@ -319,28 +280,28 @@ def verify_bernoulli_fold(max_t_odd: int):
     if max_t_odd > 0x80000000:
         raise SystemExit(f"unexpected max_t_odd={max_t_odd:#x} > 0x80000000")
     # Exhaustively test boundary values of (uh, th, phi, tl_hi, plo, tl_lo)
-    # for the 2-limb 32-bit borrow fold (((uh << 16) | phi) <_u (t_odd + b0)).
-    ths = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF, 0x8000]
-    uhs = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF]
-    his = [0, 1, 0x7FFF, 0xFFFE, 0xFFFF]
+    # for the 2-limb 32-bit borrow fold (((uh << 23) | phi) <_u (t_odd + b0)).
+    ths = [0, 1, 2, 0x7F, 0xFD, 0xFE, 0xFF, 0x100]
+    uhs = [0, 1, 2, 0x7F, 0xFD, 0xFE, 0xFF]
+    his = [0, 1, 0x3FFFFF, 0x7FFFFE, 0x7FFFFF]
     los = [0, 1, 0x7FFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF]
 
     for th in ths:
-        for tl_hi in ([0] if th == 0x8000 else his):
-            t_odd = ((th << 16) | tl_hi) & M32
+        for tl_hi in ([0] if th == 0x100 else his):
+            t_odd = ((th << 23) | tl_hi) & M32
             if t_odd > max_t_odd:
                 continue
             for uh in uhs:
-                for phi in (0, 1, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0xFFFF, 0xFFFF):
-                    u_top = ((uh << 16) | phi) & M32
+                for phi in (0, 1, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0x7FFFFF, 0x7FFFFF):
+                    u_top = ((uh << 23) | phi) & M32
                     for tl_lo in los:
                         for plo in (0, tl_lo, 0xFFFFFFFF):
                             b0 = 1 if plo < tl_lo else 0
                             t_adj = (t_odd + b0) & M32
                             got = 1 if u_top < t_adj else 0
                             if uh == th:
-                                u63 = (uh << 48) | (phi << 32) | plo
-                                t63 = (th << 48) | (tl_hi << 32) | tl_lo
+                                u63 = (uh << 55) | (phi << 32) | plo
+                                t63 = (th << 55) | (tl_hi << 32) | tl_lo
                                 want = 1 if u63 < t63 else 0
                             else:
                                 want = 1 if uh < th else 0
@@ -366,13 +327,13 @@ def main() -> int:
         ROOT / "tools" / "approx_exp_poly.h"
     )
     rows = parse_rcdt_z(ROOT / "tools" / "rcdt_tables.h")
-    m_mul, top7, top15, top16, top_lm, c6_lo_k64, c6_hi_k64 = parse_avx512_sampler_consts(
+    m_mul, top7, top_lm, c6_lo_k64, c6_hi_k64 = parse_avx512_sampler_consts(
         ROOT / "avx512" / "sampler.c"
     )
     max_t_odd = verify_exp63(
         x_max, y_max, beta, b, deg, i80, rcp, lb, tab_t, coeffs, m_mul, c6_lo_k64, c6_hi_k64
     )
-    verify_prescan_and_resolve(rows, top7, top15, top16, top_lm)
+    verify_prescan_and_resolve(rows, top7, top_lm)
     verify_bernoulli_fold(max_t_odd)
     print("ALL IDENTITIES VERIFIED")
     return 0

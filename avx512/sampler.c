@@ -301,82 +301,85 @@ static int32_t cdt_count96(uint32_t v0, uint32_t v1, uint32_t v2,
     return z;
 }
 #else
-/* Top 24 bits (Z[i][2] >> 8) of SHUTTLE_RCDT_Z[0..16]: rows 0..16 hold the
- * 17 strictly decreasing nonzero top24 values, and rows 17..35 all have
- * top24 == 0 (asserted in tools/gen_rcdt.py).  Rows 0..15 fit in one ZMM
- * for a 3-step vpermd binary search; rows 7, 15, and 16 are tested via
- * parallel broadcast compares. */
-#    define RCDT_Z_NONZERO_TOP 17
-#    define RCDT_Z_TOP7 0x00046EB3U
-#    define RCDT_Z_TOP15 0x00000014U
-#    define RCDT_Z_TOP16 0x00000004U
+/* Top 16 bits (Z[i][2] >> 16) of SHUTTLE_RCDT_Z[0..13]: rows 0..13 hold
+ * the 14 strictly decreasing nonzero top16 values, and rows 14..35 all
+ * have top16 == 0.  Padding slots 14..15 with 0 fits the entire 15-node
+ * search tree in one ZMM for a 3-vpermd binary search + single vpermd
+ * equality test. */
+#    define RCDT_Z_NONZERO_TOP 14
+#    define RCDT_Z_TOP7 0x046EU
 #    define RCDT_Z_CB_OVF                                 \
         (((1u << RCDT_Z_NONZERO_TOP) - 1u) |              \
          ((uint32_t)(RCDT_Z_ENTRIES - RCDT_Z_NONZERO_TOP) \
           << RCDT_Z_NONZERO_TOP))
 static const uint32_t RCDT_Z_TOP_LM[16] __attribute__((aligned(64))) = {
-    0x00C79994U, 0x0091D9D0U, 0x0063548CU, 0x003EC320U,
-    0x0024A7FBU, 0x0013BAD6U, 0x0009C344U, 0x00046EB3U,
-    0x0001D7EDU, 0x0000B391U, 0x00003E71U, 0x000013D3U,
-    0x000005BEU, 0x00000184U, 0x0000005DU, 0x00000014U};
+    0xC799U, 0x91D9U, 0x6354U, 0x3EC3U, 0x24A7U, 0x13BAU,
+    0x09C3U, 0x046EU, 0x01D7U, 0x00B3U, 0x003EU, 0x0013U,
+    0x0005U, 0x0001U, 0x0000U, 0x0000U};
 
-/* Precompute per-pool-word CDT tie corrections across all 16 pool words in
- * parallel: bits 0..16 of cb[k] hold [pool_word_k <_u Z_low72[i]] for rows
- * 0..16, and bits 17..21 hold the borrow sum over the 19 zero-top24 rows
- * 17..35 (shifted to match c == 17 when f == 0). */
+/* Precompute per-pool-word CDT tie corrections across all
+ * SAMPLE_Y_POOL_S_WORDS 80-bit pool words in 16-lane ZMM blocks, padding
+ * slots SAMPLE_Y_POOL_S_WORDS..SAMPLE_Y_POOL_S_STRIDE-1 with
+ * RCDT_Z_CB_OVF: bits 0..13 of cb[k] hold [pool_word_k <_u Z_low80[i]] for
+ * rows 0..13, and bits 14..18 hold the borrow sum over the 22 zero-top16
+ * rows 14..35 (shifted to match c == 14 when f == 0). */
 static inline void gauss_pool_prepare_avx512(gauss_pool *p)
 {
-    const __m512i slo = _mm512_loadu_si512((const void *)p->s_lo);
-    const __m512i smid = _mm512_loadu_si512((const void *)p->s_mid);
-    const __m512i shi = _mm512_loadu_si512((const void *)p->s_hi);
     const __m512i one = _mm512_set1_epi32(1);
-    __m512i cb = _mm512_setzero_si512();
-    __m512i ctc = _mm512_setzero_si512();
-    int i;
+    int blk, i, k;
 
-    for (i = 0; i < RCDT_Z_NONZERO_TOP; i++) {
-        __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
-        __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
-        __m512i z2 =
-            _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFu));
-        __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
-        m = _mm512_cmplt_epu32_mask(smid,
-                                    _mm512_mask_add_epi32(z1, m, z1, one));
-        m = _mm512_cmplt_epu32_mask(shi,
-                                    _mm512_mask_add_epi32(z2, m, z2, one));
-        cb = _mm512_mask_or_epi32(cb, m, cb,
-                                  _mm512_set1_epi32((int)(1u << i)));
+    for (blk = 0; blk < SAMPLE_Y_POOL_S_STRIDE; blk += 16) {
+        const __m512i slo =
+            _mm512_loadu_si512((const void *)(p->s_lo + blk));
+        const __m512i smid =
+            _mm512_loadu_si512((const void *)(p->s_mid + blk));
+        const __m512i shi =
+            _mm512_loadu_si512((const void *)(p->s_hi + blk));
+        __m512i cb = _mm512_setzero_si512();
+        __m512i ctc = _mm512_setzero_si512();
+
+        for (i = 0; i < RCDT_Z_NONZERO_TOP; i++) {
+            __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
+            __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
+            __m512i z2 =
+                _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFFFu));
+            __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
+            m = _mm512_cmplt_epu32_mask(
+                smid, _mm512_mask_add_epi32(z1, m, z1, one));
+            m = _mm512_cmplt_epu32_mask(
+                shi, _mm512_mask_add_epi32(z2, m, z2, one));
+            cb = _mm512_mask_or_epi32(cb, m, cb,
+                                      _mm512_set1_epi32((int)(1u << i)));
+        }
+        for (i = RCDT_Z_NONZERO_TOP; i < RCDT_Z_ENTRIES; i++) {
+            __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
+            __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
+            __m512i z2 =
+                _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFFFu));
+            __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
+            m = _mm512_cmplt_epu32_mask(
+                smid, _mm512_mask_add_epi32(z1, m, z1, one));
+            m = _mm512_cmplt_epu32_mask(
+                shi, _mm512_mask_add_epi32(z2, m, z2, one));
+            ctc = _mm512_mask_add_epi32(ctc, m, ctc, one);
+        }
+        _mm512_storeu_si512(
+            (void *)(p->cb + blk),
+            _mm512_or_si512(cb,
+                            _mm512_slli_epi32(ctc, RCDT_Z_NONZERO_TOP)));
     }
-    for (i = RCDT_Z_NONZERO_TOP; i < RCDT_Z_ENTRIES; i++) {
-        __m512i z0 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][0]);
-        __m512i z1 = _mm512_set1_epi32((int)SHUTTLE_RCDT_Z[i][1]);
-        __m512i z2 =
-            _mm512_set1_epi32((int)(SHUTTLE_RCDT_Z[i][2] & 0xFFu));
-        __mmask16 m = _mm512_cmplt_epu32_mask(slo, z0);
-        m = _mm512_cmplt_epu32_mask(smid,
-                                    _mm512_mask_add_epi32(z1, m, z1, one));
-        m = _mm512_cmplt_epu32_mask(shi,
-                                    _mm512_mask_add_epi32(z2, m, z2, one));
-        ctc = _mm512_mask_add_epi32(ctc, m, ctc, one);
+    for (k = SAMPLE_Y_POOL_S_WORDS; k < SAMPLE_Y_POOL_S_STRIDE; k++) {
+        p->cb[k] = RCDT_Z_CB_OVF;
     }
-    _mm512_storeu_si512(
-        (void *)p->cb,
-        _mm512_or_si512(cb, _mm512_slli_epi32(ctc, RCDT_Z_NONZERO_TOP)));
 }
 
-static inline void unpack32_le24(const uint8_t *cdt_rand, __m512i *fa,
+static inline void unpack32_le16(const uint8_t *cdt_rand, __m512i *fa,
                                  __m512i *fb)
 {
-    const __m512i shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1));
-    const __m512i p0 = _mm512_setr_epi32(0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8,
-                                         8, 9, 10, 11, 11);
-    const __m512i p1 = _mm512_setr_epi32(4, 5, 6, 6, 7, 8, 9, 9, 10, 11,
-                                         12, 12, 13, 14, 15, 15);
-    __m512i r0 = _mm512_loadu_si512((const void *)(cdt_rand + 0));
-    __m512i r1 = _mm512_loadu_si512((const void *)(cdt_rand + 32));
-    *fa = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(p0, r0), shuf);
-    *fb = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(p1, r1), shuf);
+    *fa = _mm512_cvtepu16_epi32(
+        _mm256_loadu_si256((const __m256i_u *)(cdt_rand + 0)));
+    *fb = _mm512_cvtepu16_epi32(
+        _mm256_loadu_si256((const __m256i_u *)(cdt_rand + 32)));
 }
 
 static inline __mmask16 prescan16_z(__m512i f, __m512i top, __m512i *cnt,
@@ -384,8 +387,6 @@ static inline __mmask16 prescan16_z(__m512i f, __m512i top, __m512i *cnt,
 {
     const __m512i one = _mm512_set1_epi32(1);
     const __m512i t7 = _mm512_set1_epi32((int)RCDT_Z_TOP7);
-    const __m512i t15 = _mm512_set1_epi32((int)RCDT_Z_TOP15);
-    const __m512i t16 = _mm512_set1_epi32((int)RCDT_Z_TOP16);
     __m512i c = _mm512_maskz_mov_epi32(_mm512_cmplt_epu32_mask(f, t7),
                                        _mm512_set1_epi32(8));
     __m512i zt;
@@ -401,26 +402,23 @@ static inline __mmask16 prescan16_z(__m512i f, __m512i top, __m512i *cnt,
 
     zt = _mm512_permutexvar_epi32(c, top);
     c = _mm512_mask_add_epi32(c, _mm512_cmplt_epu32_mask(f, zt), c, one);
-    c = _mm512_mask_add_epi32(c, _mm512_cmplt_epu32_mask(f, t15), c, one);
-    c = _mm512_mask_add_epi32(c, _mm512_cmplt_epu32_mask(f, t16), c, one);
 
     *fz = _mm512_testn_epi32_mask(f, f);
     *cnt = c;
-    /* For f > 4, c is in 0..15 and f matches a nonzero table row iff
-     * f == top[c]; for f <= 4, f is ambiguous iff f == 4 or f == 0, i.e.,
-     * (f & ~4u) == 0. */
-    return _mm512_cmpeq_epi32_mask(f, _mm512_permutexvar_epi32(c, top)) |
-           _mm512_testn_epi32_mask(f, _mm512_set1_epi32(~4));
+    return _mm512_cmpeq_epi32_mask(f, _mm512_permutexvar_epi32(c, top));
 }
 
 static inline __m512i resolve16_z(__m512i c, __mmask16 amb, __mmask16 fz,
-                                  __mmask16 ex, __m512i idx,
-                                  __m512i cb_vec)
+                                  __m512i idx, __m512i cb0, __m512i cb1,
+                                  __m512i cb2)
 {
     const __m512i one = _mm512_set1_epi32(1);
+    __m512i idxc = _mm512_min_epu32(
+        idx, _mm512_set1_epi32(SAMPLE_Y_POOL_S_STRIDE - 1));
+    __m512i s01 = _mm512_permutex2var_epi32(cb0, idxc, cb1);
     __m512i sel = _mm512_mask_permutexvar_epi32(
-        _mm512_set1_epi32((int)RCDT_Z_CB_OVF), (__mmask16)~ex, idx,
-        cb_vec);
+        s01, _mm512_test_epi32_mask(idxc, _mm512_set1_epi32(32)), idxc,
+        cb2);
     __m512i sh = _mm512_srlv_epi32(sel, c);
     __m512i corr = _mm512_mask_and_epi32(sh, (__mmask16)~fz, sh, one);
     return _mm512_mask_add_epi32(c, amb, c, corr);
@@ -431,15 +429,17 @@ static inline void sampler_sigma2_avx512(int32_t *x_out,
                                          gauss_pool *pool)
 {
     const __m512i top = _mm512_load_si512((const void *)RCDT_Z_TOP_LM);
-    const __m512i cb_vec = _mm512_loadu_si512((const void *)pool->cb);
+    const __m512i cb0 = _mm512_loadu_si512((const void *)(pool->cb + 0));
+    const __m512i cb1 = _mm512_loadu_si512((const void *)(pool->cb + 16));
+    const __m512i cb2 = _mm512_loadu_si512((const void *)(pool->cb + 32));
     const __m512i iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                                              10, 11, 12, 13, 14, 15);
-    const __m512i v16 = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+    const __m512i vws = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
     __m512i fa, fb, ca, cb, ida, idb;
     __mmask16 fza, fzb, amba, ambb, exa, exb;
     uint32_t cnt_a = pool->cnt_s, cnt_b;
 
-    unpack32_le24(cdt_rand, &fa, &fb);
+    unpack32_le16(cdt_rand, &fa, &fb);
     amba = prescan16_z(fa, top, &ca, &fza);
     ambb = prescan16_z(fb, top, &cb, &fzb);
     cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
@@ -447,12 +447,12 @@ static inline void sampler_sigma2_avx512(int32_t *x_out,
         amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
     idb = _mm512_maskz_expand_epi32(
         ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
-    exa = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
-    exb = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
+    exa = _mm512_mask_cmpge_epu32_mask(amba, ida, vws);
+    exb = _mm512_mask_cmpge_epu32_mask(ambb, idb, vws);
     _mm512_storeu_si512((void *)(x_out + 0),
-                        resolve16_z(ca, amba, fza, exa, ida, cb_vec));
+                        resolve16_z(ca, amba, fza, ida, cb0, cb1, cb2));
     _mm512_storeu_si512((void *)(x_out + 16),
-                        resolve16_z(cb, ambb, fzb, exb, idb, cb_vec));
+                        resolve16_z(cb, ambb, fzb, idb, cb0, cb1, cb2));
     pool->cnt_s = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
     pool->exhausted |=
         1u ^ ct_is_zero_u32((uint32_t)exa |
@@ -463,25 +463,50 @@ static inline void sampler_sigma2_avx512(int32_t *x_out,
 void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
     const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    const uint8_t *fp = tp + SAMPLE_Y_POOL_T_BYTES;
     int k;
     for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
         const uint8_t *sp = rand + SAMPLE_Y_POOL_S_WORD_BYTES * k;
         p->s_lo[k] = load_le32(sp);
         p->s_mid[k] = load_le32(sp + 4);
-        p->s_hi[k] = (uint32_t)sp[8];
+        p->s_hi[k] = load_le16(sp + 8);
+    }
+    for (; k < SAMPLE_Y_POOL_S_STRIDE; k++) {
+        p->s_lo[k] = 0;
+        p->s_mid[k] = 0;
+        p->s_hi[k] = 0;
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *wp = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
         uint32_t lo = load_le32(wp);
-        uint32_t hi = load_le16(wp + 4);
+        uint32_t hi = load_le24(wp + 4) & 0x7FFFFFu;
         p->t[k] = (uint64_t)lo | ((uint64_t)hi << 32);
 #if defined(SHUTTLE_SAMPLER_Y_AVX512)
         p->t_lo[k] = lo;
         p->t_hi[k] = hi;
 #endif
     }
+    for (; k < SAMPLE_Y_POOL_T_ALLOC; k++) {
+        p->t[k] = 0;
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+        p->t_lo[k] = 0;
+        p->t_hi[k] = 0;
+#endif
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_F_WORDS; k++) {
+        p->f[k] = load_le64(fp + SAMPLE_Y_POOL_F_WORD_BYTES * k);
+    }
+#if defined(SHUTTLE_SAMPLER_Y_AVX512)
+    for (k = 0; k < 2 * SAMPLE_Y_POOL_F_WORDS; k++) {
+        p->fw32[k] = load_le32(fp + 4 * k);
+    }
+    for (; k < 8; k++) {
+        p->fw32[k] = 0;
+    }
+#endif
     p->cnt_s = 0;
     p->cnt_t = 0;
+    p->cnt_f = 0;
     p->exhausted = 0;
 #if defined(SHUTTLE_SAMPLER_Y_AVX512)
     gauss_pool_prepare_avx512(p);
@@ -498,9 +523,9 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
 #else
     int j;
     for (j = 0; j < GAUSS_BATCH; j++) {
-        uint32_t f = load_le24(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
+        uint32_t f = load_le16(cdt_rand + SAMPLE_Y_CDT_FRESH_BYTES * j);
         uint32_t amb =
-            cdt_top24_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
+            cdt_top16_ambiguous(f, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
         uint32_t idx = pool_take(&pool->cnt_s, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_S_WORDS);
         uint32_t v0 =
@@ -509,7 +534,7 @@ void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
             pool_select_u32(pool->s_mid, SAMPLE_Y_POOL_S_WORDS, idx);
         uint32_t v2 =
             pool_select_u32(pool->s_hi, SAMPLE_Y_POOL_S_WORDS, idx) |
-            (f << 8);
+            (f << 16);
         x_out[j] = cdt_count96(v0, v1, v2, SHUTTLE_RCDT_Z, RCDT_Z_ENTRIES);
     }
 #endif
@@ -890,26 +915,90 @@ static inline void exp63_eval8_avx512(__m512i tv[2 * EXP63_VEC_NV],
     }
 }
 
-static inline __mmask16 bernoulli16_eval_avx512(
-    __m512i tl_lo, __m512i t_odd, __m512i uh, __mmask16 eq, __m512i pt_lo0,
-    __m512i pt_lo1, __m512i pt_hi0, __m512i pt_hi1, __m512i iota16,
-    uint32_t cnt_base, __mmask16 *ex_out)
+static inline void perm_pool_t_avx512(const gauss_pool *pool, __m512i idx,
+                                      __mmask16 valid, __m512i *plo_out,
+                                      __m512i *phi_out)
+{
+    __m512i idx_p = _mm512_srli_epi32(idx, 5);
+    __m512i plo = _mm512_setzero_si512();
+    __m512i phi = _mm512_setzero_si512();
+    int pair;
+
+    for (pair = 0; pair < SAMPLE_Y_POOL_T_ALLOC / 32; pair++) {
+        __mmask16 m = _mm512_mask_cmpeq_epi32_mask(
+            valid, idx_p, _mm512_set1_epi32(pair));
+        __m512i lo0 =
+            _mm512_loadu_si512((const void *)(pool->t_lo + 32 * pair + 0));
+        __m512i lo1 = _mm512_loadu_si512(
+            (const void *)(pool->t_lo + 32 * pair + 16));
+        __m512i hi0 =
+            _mm512_loadu_si512((const void *)(pool->t_hi + 32 * pair + 0));
+        __m512i hi1 = _mm512_loadu_si512(
+            (const void *)(pool->t_hi + 32 * pair + 16));
+        plo = _mm512_or_si512(
+            plo, _mm512_maskz_permutex2var_epi32(m, lo0, idx, lo1));
+        phi = _mm512_or_si512(
+            phi, _mm512_maskz_permutex2var_epi32(m, hi0, idx, hi1));
+    }
+    *plo_out = plo;
+    *phi_out = phi;
+}
+
+static inline uint32_t fold32_eval_avx512(uint32_t zero_m,
+                                          uint32_t cnt_f_base,
+                                          const uint32_t fw32[8],
+                                          __m512i iota16,
+                                          uint32_t *exf_out)
 {
     const __m512i one = _mm512_set1_epi32(1);
-    const __m512i v32 = _mm512_set1_epi32(SAMPLE_Y_POOL_T_WORDS);
+    const __m512i vwf = _mm512_set1_epi32(SAMPLE_Y_POOL_F_BITS);
+    const __m512i v255 = _mm512_set1_epi32(255);
+    const __m512i v31 = _mm512_set1_epi32(31);
+    const __m512i vfw = _mm512_setr_epi32((int)fw32[0], (int)fw32[1],
+                                          (int)fw32[2], (int)fw32[3], 0, 0,
+                                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    __mmask16 zm0 = (__mmask16)zero_m;
+    __mmask16 zm1 = (__mmask16)(zero_m >> 16);
+    uint32_t cnt_mid =
+        cnt_f_base + (uint32_t)_mm_popcnt_u32((uint32_t)zm0);
+    __m512i idf0 = _mm512_maskz_expand_epi32(
+        zm0, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_f_base), iota16));
+    __m512i idf1 = _mm512_maskz_expand_epi32(
+        zm1, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_mid), iota16));
+    __mmask16 exf0 = _mm512_mask_cmpge_epu32_mask(zm0, idf0, vwf);
+    __mmask16 exf1 = _mm512_mask_cmpge_epu32_mask(zm1, idf1, vwf);
+    __m512i w0 = _mm512_permutexvar_epi32(
+        _mm512_srli_epi32(_mm512_min_epu32(idf0, v255), 5), vfw);
+    __m512i w1 = _mm512_permutexvar_epi32(
+        _mm512_srli_epi32(_mm512_min_epu32(idf1, v255), 5), vfw);
+    __mmask16 f0 = _mm512_mask_test_epi32_mask(
+        (__mmask16)(zm0 & ~exf0),
+        _mm512_srlv_epi32(w0, _mm512_and_si512(idf0, v31)), one);
+    __mmask16 f1 = _mm512_mask_test_epi32_mask(
+        (__mmask16)(zm1 & ~exf1),
+        _mm512_srlv_epi32(w1, _mm512_and_si512(idf1, v31)), one);
+    *exf_out = (uint32_t)exf0 | ((uint32_t)exf1 << 16);
+    return (uint32_t)f0 | ((uint32_t)f1 << 16);
+}
+
+static inline __mmask16 bernoulli16_eval_avx512(
+    __m512i tl_lo, __m512i t_odd, __m512i uh, __mmask16 eq,
+    const gauss_pool *pool, __m512i iota16, uint32_t cnt_base,
+    __mmask16 *ex_out)
+{
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i vwt = _mm512_set1_epi32(SAMPLE_Y_POOL_T_WORDS);
     __m512i idx = _mm512_maskz_expand_epi32(
         eq, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_base), iota16));
-    __mmask16 ex = _mm512_mask_cmpge_epu32_mask(eq, idx, v32);
-    __m512i plo = _mm512_maskz_permutex2var_epi32((__mmask16)~ex, pt_lo0,
-                                                  idx, pt_lo1);
-    __m512i phi = _mm512_maskz_permutex2var_epi32((__mmask16)~ex, pt_hi0,
-                                                  idx, pt_hi1);
-    /* Two-limb borrow fold over (((uh << 16) | phi) : plo) <_u (t_odd :
+    __mmask16 ex = _mm512_mask_cmpge_epu32_mask(eq, idx, vwt);
+    __m512i plo, phi;
+    perm_pool_t_avx512(pool, idx, (__mmask16)(eq & ~ex), &plo, &phi);
+    /* Two-limb borrow fold over (((uh << 23) | phi) : plo) <_u (t_odd :
      * tl_lo): over all reachable thresholds t_odd <= 0x80000000 never
-     * wraps uint32_t on +1, and when uh != (t_odd >> 16) strict inequality
-     * holds iff uh < (t_odd >> 16) for every phi in 0..0xFFFF and b0 in
+     * wraps uint32_t on +1, and when uh != (t_odd >> 23) strict inequality
+     * holds iff uh < (t_odd >> 23) for every phi in 0..0x7FFFFF and b0 in
      * {0, 1}. */
-    __m512i u_top = _mm512_or_si512(_mm512_slli_epi32(uh, 16), phi);
+    __m512i u_top = _mm512_or_si512(_mm512_slli_epi32(uh, 23), phi);
     __mmask16 b0 = _mm512_cmplt_epu32_mask(plo, tl_lo);
     *ex_out = ex;
     return _mm512_cmplt_epu32_mask(
@@ -917,27 +1006,26 @@ static inline __mmask16 bernoulli16_eval_avx512(
 }
 
 static inline __mmask16 bernoulli16_avx512(
-    __m512i tv_a, __m512i tv_b, __m256i w16, __m512i pt_lo0,
-    __m512i pt_lo1, __m512i pt_hi0, __m512i pt_hi1, __m512i perm_even,
-    __m512i perm_odd, __m512i iota16, uint32_t *cnt_t, __mmask16 *eq_out,
-    __mmask16 *ex_out)
+    __m512i tv_a, __m512i tv_b, __m128i uh8, const gauss_pool *pool,
+    __m512i perm_even, __m512i perm_odd, __m512i iota16, uint32_t *cnt_t,
+    __mmask16 *eq_out, __mmask16 *ex_out)
 {
     __m512i tl_lo = _mm512_permutex2var_epi32(tv_a, perm_even, tv_b);
     __m512i t_odd = _mm512_permutex2var_epi32(tv_a, perm_odd, tv_b);
-    __m512i uh = _mm512_srli_epi32(_mm512_cvtepu16_epi32(w16), 1);
+    __m512i uh = _mm512_cvtepu8_epi32(uh8);
     __mmask16 eq =
-        _mm512_cmpeq_epi32_mask(uh, _mm512_srli_epi32(t_odd, 16));
+        _mm512_cmpeq_epi32_mask(uh, _mm512_srli_epi32(t_odd, 23));
     uint32_t base = *cnt_t;
     *cnt_t = base + (uint32_t)_mm_popcnt_u32((uint32_t)eq);
     *eq_out = eq;
-    return bernoulli16_eval_avx512(tl_lo, t_odd, uh, eq, pt_lo0, pt_lo1,
-                                   pt_hi0, pt_hi1, iota16, base, ex_out);
+    return bernoulli16_eval_avx512(tl_lo, t_odd, uh, eq, pool, iota16,
+                                   base, ex_out);
 }
 
 static inline int finalize_compact_avx512(
     int32_t *r, size_t *coefcnt, size_t len, __m512i cand, uint32_t zero_m,
-    uint32_t acc, uint32_t foldb, uint32_t eqb, uint32_t exb,
-    const uint8_t *signs, gauss_pool *pool)
+    uint32_t acc, uint32_t foldb, uint32_t exfb, uint32_t eqb,
+    uint32_t exb, const uint8_t *signs, gauss_pool *pool)
 {
     uint32_t accept = acc & ~(zero_m & foldb);
     size_t need = len - *coefcnt;
@@ -961,8 +1049,9 @@ static inline int finalize_compact_avx512(
     }
 
     cmask = _bzhi_u32(0xFFFFFFFFu, (unsigned)consumed);
+    pool->cnt_f += (uint32_t)_mm_popcnt_u32(zero_m & cmask);
     pool->cnt_t += (uint32_t)_mm_popcnt_u32(eqb & cmask);
-    pool->exhausted |= 1u ^ ct_is_zero_u32(exb & cmask);
+    pool->exhausted |= 1u ^ ct_is_zero_u32((exfb | exb) & cmask);
 
     comp = _mm512_maskz_compress_epi16((__mmask32)eff, cand);
     sbits = load_le64(signs + (*coefcnt >> 3)) >> (*coefcnt & 7u);
@@ -999,38 +1088,32 @@ static inline int gauss_finalize_batch_avx512(
     uint32_t zero_m =
         (uint32_t)_mm512_cmpeq_epi16_mask(cand, _mm512_setzero_si512());
 
-    const __m512i w_all = _mm512_loadu_si512((const void *)rej);
-    const uint32_t foldb =
-        (uint32_t)_mm512_test_epi16_mask(w_all, _mm512_set1_epi16(1));
-    const __m512i pt_lo0 = _mm512_loadu_si512((const void *)(pool->t_lo));
-    const __m512i pt_lo1 =
-        _mm512_loadu_si512((const void *)(pool->t_lo + 16));
-    const __m512i pt_hi0 = _mm512_loadu_si512((const void *)(pool->t_hi));
-    const __m512i pt_hi1 =
-        _mm512_loadu_si512((const void *)(pool->t_hi + 16));
     const __m512i perm_even = _mm512_setr_epi32(
         0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
     const __m512i perm_odd = _mm512_setr_epi32(
         1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
     const __m512i iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                                              10, 11, 12, 13, 14, 15);
+    uint32_t exfb = 0;
+    uint32_t foldb =
+        fold32_eval_avx512(zero_m, pool->cnt_f, pool->fw32, iota16, &exfb);
     uint32_t cnt_cur = pool->cnt_t;
     __mmask16 eq0, ex0, am0, eq1, ex1, am1;
 
     am0 = bernoulli16_avx512(_mm512_loadu_si512((const void *)(thr + 0)),
                              _mm512_loadu_si512((const void *)(thr + 8)),
-                             _mm512_castsi512_si256(w_all), pt_lo0, pt_lo1,
-                             pt_hi0, pt_hi1, perm_even, perm_odd, iota16,
-                             &cnt_cur, &eq0, &ex0);
-    am1 = bernoulli16_avx512(_mm512_loadu_si512((const void *)(thr + 16)),
-                             _mm512_loadu_si512((const void *)(thr + 24)),
-                             _mm512_extracti64x4_epi64(w_all, 1), pt_lo0,
-                             pt_lo1, pt_hi0, pt_hi1, perm_even, perm_odd,
-                             iota16, &cnt_cur, &eq1, &ex1);
+                             _mm_loadu_si128((const __m128i_u *)(rej + 0)),
+                             pool, perm_even, perm_odd, iota16, &cnt_cur,
+                             &eq0, &ex0);
+    am1 = bernoulli16_avx512(
+        _mm512_loadu_si512((const void *)(thr + 16)),
+        _mm512_loadu_si512((const void *)(thr + 24)),
+        _mm_loadu_si128((const __m128i_u *)(rej + 16)), pool, perm_even,
+        perm_odd, iota16, &cnt_cur, &eq1, &ex1);
 
     return finalize_compact_avx512(
         r, coefcnt, len, cand, zero_m,
-        (uint32_t)am0 | ((uint32_t)am1 << 16), foldb,
+        (uint32_t)am0 | ((uint32_t)am1 << 16), foldb, exfb,
         (uint32_t)eq0 | ((uint32_t)eq1 << 16),
         (uint32_t)ex0 | ((uint32_t)ex1 << 16), signs, pool);
 }
@@ -1046,15 +1129,17 @@ static inline int gauss_minibatch_fused_avx512(int32_t *r, size_t *coefcnt,
                                                gauss_pool *pool)
 {
     const __m512i top = _mm512_load_si512((const void *)RCDT_Z_TOP_LM);
-    const __m512i cb_vec = _mm512_loadu_si512((const void *)pool->cb);
+    const __m512i cb0 = _mm512_loadu_si512((const void *)(pool->cb + 0));
+    const __m512i cb1 = _mm512_loadu_si512((const void *)(pool->cb + 16));
+    const __m512i cb2 = _mm512_loadu_si512((const void *)(pool->cb + 32));
     const __m512i iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                                              10, 11, 12, 13, 14, 15);
-    const __m512i v16 = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+    const __m512i vws = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
     __m512i fa, fb, ca, cb, ida, idb, xa32, xb32;
     __mmask16 fza, fzb, amba, ambb, exa, exb;
     uint32_t cnt_a = pool->cnt_s, cnt_b;
 
-    unpack32_le24(batch, &fa, &fb);
+    unpack32_le16(batch, &fa, &fb);
     amba = prescan16_z(fa, top, &ca, &fza);
     ambb = prescan16_z(fb, top, &cb, &fzb);
     cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
@@ -1062,10 +1147,10 @@ static inline int gauss_minibatch_fused_avx512(int32_t *r, size_t *coefcnt,
         amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
     idb = _mm512_maskz_expand_epi32(
         ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
-    exa = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
-    exb = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
-    xa32 = resolve16_z(ca, amba, fza, exa, ida, cb_vec);
-    xb32 = resolve16_z(cb, ambb, fzb, exb, idb, cb_vec);
+    exa = _mm512_mask_cmpge_epu32_mask(amba, ida, vws);
+    exb = _mm512_mask_cmpge_epu32_mask(ambb, idb, vws);
+    xa32 = resolve16_z(ca, amba, fza, ida, cb0, cb1, cb2);
+    xb32 = resolve16_z(cb, ambb, fzb, idb, cb0, cb1, cb2);
     pool->cnt_s = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
     pool->exhausted |=
         1u ^ ct_is_zero_u32((uint32_t)exa | ((uint32_t)exb << 16));
@@ -1095,36 +1180,28 @@ static inline int gauss_minibatch_fused_avx512(int32_t *r, size_t *coefcnt,
         exp63_eval4_avx512(tv, x9_h, yp);
 
         {
-            const __m512i w_all = _mm512_loadu_si512((const void *)rej);
-            const uint32_t foldb = (uint32_t)_mm512_test_epi16_mask(
-                w_all, _mm512_set1_epi16(1));
-            const __m512i pt_lo0 =
-                _mm512_loadu_si512((const void *)(pool->t_lo));
-            const __m512i pt_lo1 =
-                _mm512_loadu_si512((const void *)(pool->t_lo + 16));
-            const __m512i pt_hi0 =
-                _mm512_loadu_si512((const void *)(pool->t_hi));
-            const __m512i pt_hi1 =
-                _mm512_loadu_si512((const void *)(pool->t_hi + 16));
             const __m512i perm_even = _mm512_setr_epi32(
                 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
             const __m512i perm_odd = _mm512_setr_epi32(
                 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+            uint32_t exfb = 0;
+            uint32_t foldb = fold32_eval_avx512(zero_m, pool->cnt_f,
+                                                pool->fw32, iota16, &exfb);
             uint32_t cnt_cur = pool->cnt_t;
             __mmask16 eq0, ex0, am0, eq1, ex1, am1;
 
             am0 = bernoulli16_avx512(
-                tv[0], tv[1], _mm512_castsi512_si256(w_all), pt_lo0,
-                pt_lo1, pt_hi0, pt_hi1, perm_even, perm_odd, iota16,
-                &cnt_cur, &eq0, &ex0);
+                tv[0], tv[1],
+                _mm_loadu_si128((const __m128i_u *)(rej + 0)), pool,
+                perm_even, perm_odd, iota16, &cnt_cur, &eq0, &ex0);
             am1 = bernoulli16_avx512(
-                tv[2], tv[3], _mm512_extracti64x4_epi64(w_all, 1), pt_lo0,
-                pt_lo1, pt_hi0, pt_hi1, perm_even, perm_odd, iota16,
-                &cnt_cur, &eq1, &ex1);
+                tv[2], tv[3],
+                _mm_loadu_si128((const __m128i_u *)(rej + 16)), pool,
+                perm_even, perm_odd, iota16, &cnt_cur, &eq1, &ex1);
 
             return finalize_compact_avx512(
                 r, coefcnt, len, cand, zero_m,
-                (uint32_t)am0 | ((uint32_t)am1 << 16), foldb,
+                (uint32_t)am0 | ((uint32_t)am1 << 16), foldb, exfb,
                 (uint32_t)eq0 | ((uint32_t)eq1 << 16),
                 (uint32_t)ex0 | ((uint32_t)ex1 << 16), signs, pool);
         }
@@ -1154,15 +1231,20 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
 
     {
         const __m512i top = _mm512_load_si512((const void *)RCDT_Z_TOP_LM);
-        const __m512i cb_vec = _mm512_loadu_si512((const void *)pool->cb);
+        const __m512i cb0 =
+            _mm512_loadu_si512((const void *)(pool->cb + 0));
+        const __m512i cb1 =
+            _mm512_loadu_si512((const void *)(pool->cb + 16));
+        const __m512i cb2 =
+            _mm512_loadu_si512((const void *)(pool->cb + 32));
         const __m512i iota16 = _mm512_setr_epi32(
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        const __m512i v16 = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
+        const __m512i vws = _mm512_set1_epi32(SAMPLE_Y_POOL_S_WORDS);
         __m512i fa, fb, ca, cb, ida, idb, xa, xb, xv16_0, xv16_1;
         __mmask16 fza, fzb, amba, ambb, exa0, exb0, exa1, exb1;
         uint32_t cnt_a = pool->cnt_s, cnt_b;
 
-        unpack32_le24(b0, &fa, &fb);
+        unpack32_le16(b0, &fa, &fb);
         amba = prescan16_z(fa, top, &ca, &fza);
         ambb = prescan16_z(fb, top, &cb, &fzb);
         cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
@@ -1170,10 +1252,10 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
             amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
         idb = _mm512_maskz_expand_epi32(
             ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
-        exa0 = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
-        exb0 = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
-        xa = resolve16_z(ca, amba, fza, exa0, ida, cb_vec);
-        xb = resolve16_z(cb, ambb, fzb, exb0, idb, cb_vec);
+        exa0 = _mm512_mask_cmpge_epu32_mask(amba, ida, vws);
+        exb0 = _mm512_mask_cmpge_epu32_mask(ambb, idb, vws);
+        xa = resolve16_z(ca, amba, fza, ida, cb0, cb1, cb2);
+        xb = resolve16_z(cb, ambb, fzb, idb, cb0, cb1, cb2);
         cnt_a = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
         xv16_0 = _mm512_inserti64x4(
             _mm512_castsi256_si512(_mm512_cvtepi32_epi16(xa)),
@@ -1181,7 +1263,7 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
         xa0_9 = _mm512_slli_epi32(xa, 9);
         xb0_9 = _mm512_slli_epi32(xb, 9);
 
-        unpack32_le24(b1, &fa, &fb);
+        unpack32_le16(b1, &fa, &fb);
         amba = prescan16_z(fa, top, &ca, &fza);
         ambb = prescan16_z(fb, top, &cb, &fzb);
         cnt_b = cnt_a + (uint32_t)_mm_popcnt_u32((uint32_t)amba);
@@ -1189,10 +1271,10 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
             amba, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_a), iota16));
         idb = _mm512_maskz_expand_epi32(
             ambb, _mm512_add_epi32(_mm512_set1_epi32((int)cnt_b), iota16));
-        exa1 = _mm512_mask_cmpge_epu32_mask(amba, ida, v16);
-        exb1 = _mm512_mask_cmpge_epu32_mask(ambb, idb, v16);
-        xa = resolve16_z(ca, amba, fza, exa1, ida, cb_vec);
-        xb = resolve16_z(cb, ambb, fzb, exb1, idb, cb_vec);
+        exa1 = _mm512_mask_cmpge_epu32_mask(amba, ida, vws);
+        exb1 = _mm512_mask_cmpge_epu32_mask(ambb, idb, vws);
+        xa = resolve16_z(ca, amba, fza, ida, cb0, cb1, cb2);
+        xb = resolve16_z(cb, ambb, fzb, idb, cb0, cb1, cb2);
         pool->cnt_s = cnt_b + (uint32_t)_mm_popcnt_u32((uint32_t)ambb);
         pool->exhausted |=
             1u ^ ct_is_zero_u32((uint32_t)(exa0 | exb0 | exa1 | exb1));
@@ -1211,28 +1293,19 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
             b0 + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES;
         const uint8_t *rej1 =
             b1 + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES;
-        const __m512i pt_lo0 =
-            _mm512_loadu_si512((const void *)(pool->t_lo));
-        const __m512i pt_lo1 =
-            _mm512_loadu_si512((const void *)(pool->t_lo + 16));
-        const __m512i pt_hi0 =
-            _mm512_loadu_si512((const void *)(pool->t_hi));
-        const __m512i pt_hi1 =
-            _mm512_loadu_si512((const void *)(pool->t_hi + 16));
         const __m512i perm_even = _mm512_setr_epi32(
             0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
         const __m512i perm_odd = _mm512_setr_epi32(
             1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
         const __m512i iota16 = _mm512_setr_epi32(
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        const __m512i one16 = _mm512_set1_epi16(1);
         const __m512i zero = _mm512_setzero_si512();
         uint32_t c0 = pool->cnt_t, c1, c2, c3;
+        uint32_t cf0 = pool->cnt_f, cf1, exf0 = 0, exf1 = 0;
         __mmask16 ex01;
         size_t cnt0 = *coefcnt, cnt1;
 
         {
-            const __m512i w_all0 = _mm512_loadu_si512((const void *)rej0);
             const __m512i t_odd0 =
                 _mm512_permutex2var_epi32(tv[0], perm_odd, tv[1]);
             const __m512i t_odd1 =
@@ -1241,37 +1314,36 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
                 _mm512_permutex2var_epi32(tv[0], perm_even, tv[1]);
             const __m512i tl_lo1 =
                 _mm512_permutex2var_epi32(tv[2], perm_even, tv[3]);
-            const __m512i uh0 = _mm512_srli_epi32(
-                _mm512_cvtepu16_epi32(_mm512_castsi512_si256(w_all0)), 1);
-            const __m512i uh1 = _mm512_srli_epi32(
-                _mm512_cvtepu16_epi32(
-                    _mm512_extracti64x4_epi64(w_all0, 1)),
-                1);
+            const __m512i uh0 = _mm512_cvtepu8_epi32(
+                _mm_loadu_si128((const __m128i_u *)(rej0 + 0)));
+            const __m512i uh1 = _mm512_cvtepu8_epi32(
+                _mm_loadu_si128((const __m128i_u *)(rej0 + 16)));
             const __mmask16 eq0 = _mm512_cmpeq_epi32_mask(
-                uh0, _mm512_srli_epi32(t_odd0, 16));
+                uh0, _mm512_srli_epi32(t_odd0, 23));
             const __mmask16 eq1 = _mm512_cmpeq_epi32_mask(
-                uh1, _mm512_srli_epi32(t_odd1, 16));
+                uh1, _mm512_srli_epi32(t_odd1, 23));
             __mmask16 ex0, ex1, am0, am1;
             __m512i cand0, comp0, res0;
+            uint32_t zm0, fold0;
             __mmask32 acc0;
             uint64_t sb0;
 
             c1 = c0 + (uint32_t)_mm_popcnt_u32((uint32_t)eq0);
             c2 = c1 + (uint32_t)_mm_popcnt_u32((uint32_t)eq1);
-            am0 = bernoulli16_eval_avx512(tl_lo0, t_odd0, uh0, eq0, pt_lo0,
-                                          pt_lo1, pt_hi0, pt_hi1, iota16,
-                                          c0, &ex0);
-            am1 = bernoulli16_eval_avx512(tl_lo1, t_odd1, uh1, eq1, pt_lo0,
-                                          pt_lo1, pt_hi0, pt_hi1, iota16,
-                                          c1, &ex1);
+            am0 = bernoulli16_eval_avx512(tl_lo0, t_odd0, uh0, eq0, pool,
+                                          iota16, c0, &ex0);
+            am1 = bernoulli16_eval_avx512(tl_lo1, t_odd1, uh1, eq1, pool,
+                                          iota16, c1, &ex1);
             cand0 = _mm512_or_si512(
                 _mm512_slli_epi16(xpk16, 8),
                 _mm512_cvtepu8_epi16(
                     _mm256_loadu_si256((const __m256i_u *)yp0)));
-            acc0 = _kandn_mask32(
-                _mm512_mask_testn_epi16_mask(
-                    _mm512_test_epi16_mask(w_all0, one16), cand0, cand0),
-                _mm512_kunpackw(am1, am0));
+            zm0 = (uint32_t)_mm512_cmpeq_epi16_mask(cand0, zero);
+            fold0 =
+                fold32_eval_avx512(zm0, cf0, pool->fw32, iota16, &exf0);
+            cf1 = cf0 + (uint32_t)_mm_popcnt_u32(zm0);
+            acc0 = _kandn_mask32((__mmask32)(zm0 & fold0),
+                                 _mm512_kunpackw(am1, am0));
             ex01 = ex0 | ex1;
             cnt1 = cnt0 + (size_t)_mm_popcnt_u32((uint32_t)acc0);
             sb0 = load_le64(signs + (cnt0 >> 3)) >> (cnt0 & 7u);
@@ -1287,7 +1359,6 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
         }
 
         {
-            const __m512i w_all1 = _mm512_loadu_si512((const void *)rej1);
             const __m512i t_odd2 =
                 _mm512_permutex2var_epi32(tv[4], perm_odd, tv[5]);
             const __m512i t_odd3 =
@@ -1296,37 +1367,36 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
                 _mm512_permutex2var_epi32(tv[4], perm_even, tv[5]);
             const __m512i tl_lo3 =
                 _mm512_permutex2var_epi32(tv[6], perm_even, tv[7]);
-            const __m512i uh2 = _mm512_srli_epi32(
-                _mm512_cvtepu16_epi32(_mm512_castsi512_si256(w_all1)), 1);
-            const __m512i uh3 = _mm512_srli_epi32(
-                _mm512_cvtepu16_epi32(
-                    _mm512_extracti64x4_epi64(w_all1, 1)),
-                1);
+            const __m512i uh2 = _mm512_cvtepu8_epi32(
+                _mm_loadu_si128((const __m128i_u *)(rej1 + 0)));
+            const __m512i uh3 = _mm512_cvtepu8_epi32(
+                _mm_loadu_si128((const __m128i_u *)(rej1 + 16)));
             const __mmask16 eq2 = _mm512_cmpeq_epi32_mask(
-                uh2, _mm512_srli_epi32(t_odd2, 16));
+                uh2, _mm512_srli_epi32(t_odd2, 23));
             const __mmask16 eq3 = _mm512_cmpeq_epi32_mask(
-                uh3, _mm512_srli_epi32(t_odd3, 16));
+                uh3, _mm512_srli_epi32(t_odd3, 23));
             __mmask16 ex2, ex3, am2, am3;
             __m512i cand1, comp1, res1;
+            uint32_t zm1, fold1;
             __mmask32 acc1;
             uint64_t sb1;
 
             c3 = c2 + (uint32_t)_mm_popcnt_u32((uint32_t)eq2);
             pool->cnt_t = c3 + (uint32_t)_mm_popcnt_u32((uint32_t)eq3);
-            am2 = bernoulli16_eval_avx512(tl_lo2, t_odd2, uh2, eq2, pt_lo0,
-                                          pt_lo1, pt_hi0, pt_hi1, iota16,
-                                          c2, &ex2);
-            am3 = bernoulli16_eval_avx512(tl_lo3, t_odd3, uh3, eq3, pt_lo0,
-                                          pt_lo1, pt_hi0, pt_hi1, iota16,
-                                          c3, &ex3);
+            am2 = bernoulli16_eval_avx512(tl_lo2, t_odd2, uh2, eq2, pool,
+                                          iota16, c2, &ex2);
+            am3 = bernoulli16_eval_avx512(tl_lo3, t_odd3, uh3, eq3, pool,
+                                          iota16, c3, &ex3);
             cand1 = _mm512_or_si512(
                 _mm512_and_si512(xpk16, _mm512_set1_epi16((short)0xFF00u)),
                 _mm512_cvtepu8_epi16(
                     _mm256_loadu_si256((const __m256i_u *)yp1)));
-            acc1 = _kandn_mask32(
-                _mm512_mask_testn_epi16_mask(
-                    _mm512_test_epi16_mask(w_all1, one16), cand1, cand1),
-                _mm512_kunpackw(am3, am2));
+            zm1 = (uint32_t)_mm512_cmpeq_epi16_mask(cand1, zero);
+            fold1 =
+                fold32_eval_avx512(zm1, cf1, pool->fw32, iota16, &exf1);
+            pool->cnt_f = cf1 + (uint32_t)_mm_popcnt_u32(zm1);
+            acc1 = _kandn_mask32((__mmask32)(zm1 & fold1),
+                                 _mm512_kunpackw(am3, am2));
             sb1 = load_le64(signs + (cnt1 >> 3)) >> (cnt1 & 7u);
             comp1 = _mm512_maskz_compress_epi16(acc1, cand1);
             res1 = _mm512_mask_sub_epi16(comp1, (__mmask32)(uint32_t)sb1,
@@ -1339,7 +1409,8 @@ gauss_minibatch2_fused_avx512(int32_t *r, size_t *coefcnt,
                 _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(res1, 1)));
             *coefcnt = cnt1 + (size_t)_mm_popcnt_u32((uint32_t)acc1);
             pool->exhausted |=
-                1u ^ ct_is_zero_u32((uint32_t)(ex01 | ex2 | ex3));
+                1u ^
+                ct_is_zero_u32((uint32_t)(ex01 | ex2 | ex3) | exf0 | exf1);
         }
     }
 }
@@ -1359,16 +1430,17 @@ void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
 }
 
 int gauss_finalize(int32_t *out, uint32_t x, uint32_t y, uint64_t thr63,
-                   uint32_t w16, uint64_t tail_lo, uint32_t sign_bit)
+                   uint32_t u_h, uint64_t tail_lo, uint32_t fold_bit,
+                   uint32_t sign_bit)
 {
     const uint64_t tmask = (UINT64_C(1) << SAMPLE_Y_TAIL_POOL_BITS) - 1u;
     int32_t cand = (int32_t)((x << 8) | (y & 0xFFu));
-    uint32_t fold = w16 & 1u;
-    uint64_t u_h = (uint64_t)((w16 >> 1) & 0x7FFFu);
-    uint64_t u = (u_h << SAMPLE_Y_TAIL_POOL_BITS) | (tail_lo & tmask);
+    uint64_t u = ((uint64_t)(u_h & 0xFFu) << SAMPLE_Y_TAIL_POOL_BITS) |
+                 (tail_lo & tmask);
     uint32_t accept = ct_lt_u64(u, thr63); /* ct: no branch */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);
-    uint32_t keep = accept & (1u ^ (z0 & fold));      /* ct: no branch */
+    uint32_t keep =
+        accept & (1u ^ (z0 & (fold_bit & 1u)));       /* ct: no branch */
     *out = ct_select_i32(sign_bit & 1u, -cand, cand); /* ct: no branch */
     return (int)keep;
 }
@@ -1388,9 +1460,13 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
     {
         int j;
         for (j = 0; j < GAUSS_BATCH && *coefcnt < len; j++) {
-            uint32_t w16 = load_le16(
-                rej + (size_t)SAMPLE_Y_TAIL_FRESH_BYTES * (size_t)j);
-            uint32_t amb = tail_ambiguous(w16, thr[j]);
+            uint32_t uh = (uint32_t)rej[j];
+            uint32_t z0 = ct_is_zero_u32((uint32_t)x[j] | (uint32_t)y[j]);
+            uint32_t fidx = pool_take(&pool->cnt_f, &pool->exhausted, z0,
+                                      SAMPLE_Y_POOL_F_BITS);
+            uint32_t fold =
+                pool_select_bit(pool->f, SAMPLE_Y_POOL_F_WORDS, fidx);
+            uint32_t amb = tail_ambiguous(uh, thr[j]);
             uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
                                      SAMPLE_Y_POOL_T_WORDS);
             uint64_t tail_lo =
@@ -1399,7 +1475,7 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
                 (uint32_t)(signs[*coefcnt >> 3] >> (*coefcnt & 7u)) & 1u;
             int32_t val;
             int keep = gauss_finalize(&val, (uint32_t)x[j], (uint32_t)y[j],
-                                      thr[j], w16, tail_lo, sgn);
+                                      thr[j], uh, tail_lo, fold, sgn);
             if (keep) {
                 r[(*coefcnt)++] = val;
             }

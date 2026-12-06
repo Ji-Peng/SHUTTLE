@@ -276,18 +276,14 @@ static int probe_pool(void)
         if (!c) {
             uint8_t *b = slot + SAMPLE_Y_POOL_BYTES;
             for (int j = 0; j < GAUSS_BATCH; j++) {
-                uint32_t f = SHUTTLE_RCDT_Z[j % RCDT_Z_ENTRIES][2] >> 8;
+                uint32_t f = SHUTTLE_RCDT_Z[j % RCDT_Z_ENTRIES][2] >> 16;
                 uint8_t yv = (uint8_t)(1u + ((17u * (unsigned)j) % 255u));
                 uint64_t tj = shuttle_exp63_thr(0, yv);
-                uint32_t w16 =
-                    ((uint32_t)(tj >> SAMPLE_Y_TAIL_POOL_BITS) << 1) |
-                    (b[128 + 2 * j] & 1u);
-                b[3 * j + 0] = (uint8_t)(f & 0xFFu);
-                b[3 * j + 1] = (uint8_t)((f >> 8) & 0xFFu);
-                b[3 * j + 2] = (uint8_t)((f >> 16) & 0xFFu);
-                b[96 + j] = yv;
-                b[128 + 2 * j + 0] = (uint8_t)(w16 & 0xFFu);
-                b[128 + 2 * j + 1] = (uint8_t)((w16 >> 8) & 0xFFu);
+                b[2 * j + 0] = (uint8_t)(f & 0xFFu);
+                b[2 * j + 1] = (uint8_t)((f >> 8) & 0xFFu);
+                b[SAMPLE_Y_CDT_RAND_BYTES + j] = yv;
+                b[SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES + j] =
+                    (uint8_t)(tj >> SAMPLE_Y_TAIL_POOL_BITS);
             }
         }
     }
@@ -308,16 +304,21 @@ static int probe_pool(void)
         sampler_sigma2(x, batch, &pool);
         sampler_thresh63_batch(thr, x, batch + SAMPLE_Y_CDT_RAND_BYTES);
         for (int j = 0; j < GAUSS_BATCH; j++) {
-            uint32_t w16 = load_le16(rej + 2 * j);
-            uint32_t amb = tail_ambiguous(w16, thr[j]);
+            uint8_t yv = batch[SAMPLE_Y_CDT_RAND_BYTES + j];
+            uint32_t z0 = ct_is_zero_u32((uint32_t)x[j] | (uint32_t)yv);
+            uint32_t fidx = pool_take(&pool.cnt_f, &pool.exhausted, z0,
+                                      SAMPLE_Y_POOL_F_BITS);
+            uint32_t fold =
+                pool_select_bit(pool.f, SAMPLE_Y_POOL_F_WORDS, fidx);
+            uint32_t uh = rej[j];
+            uint32_t amb = tail_ambiguous(uh, thr[j]);
             uint32_t idx = pool_take(&pool.cnt_t, &pool.exhausted, amb,
                                      SAMPLE_Y_POOL_T_WORDS);
             uint64_t lo =
                 pool_select_u64(pool.t, SAMPLE_Y_POOL_T_WORDS, idx);
             int32_t out;
-            acc += gauss_finalize(&out, (uint32_t)x[j],
-                                  batch[SAMPLE_Y_CDT_RAND_BYTES + j],
-                                  thr[j], w16, lo, 0u);
+            acc += gauss_finalize(&out, (uint32_t)x[j], yv, thr[j], uh, lo,
+                                  fold, 0u);
         }
         uint64_t t1 = dudect_cpucycles();
         sink = acc;
