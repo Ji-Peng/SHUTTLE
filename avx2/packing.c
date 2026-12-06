@@ -1008,12 +1008,28 @@ int unpack_sig_raw(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
 }
 
 /* ---- Production path (rANS com + raw z-low) ---- */
-/* Gather the merged symbol arrays from (z1, h): Q0 from z1[0], Qs from
- * z1[1..ELL], hint from h[0..EM-1]. */
-static void sig_gather_symbols(const poly z1[Z1LEN], const poly h[EM],
-                               int32_t *q0, int32_t *qs, int32_t *hh)
+/* Gather the quotient symbol arrays from z1: Q0 from z1[0], Qs from
+ * z1[1..ELL].  Hint symbols live contiguously in h[0..EM-1].coeffs. */
+static void sig_gather_symbols(const poly z1[Z1LEN], int32_t *q0,
+                               int32_t *qs)
 {
     int i, k;
+#ifdef SHUTTLE_PACK_SIMD
+    for (k = 0; k < N; k += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)&z1[0].coeffs[k]);
+        _mm256_storeu_si256((__m256i *)(q0 + k),
+                            _mm256_srai_epi32(v, RANS_B0));
+    }
+    for (i = 0; i < ELL; i++) {
+        int32_t *dst = qs + (size_t)i * N;
+        for (k = 0; k < N; k += 8) {
+            __m256i v =
+                _mm256_loadu_si256((const __m256i *)&z1[i + 1].coeffs[k]);
+            _mm256_storeu_si256((__m256i *)(dst + k),
+                                _mm256_srai_epi32(v, RANS_BS));
+        }
+    }
+#else
     for (k = 0; k < N; k++) {
         int32_t head, low;
         sig_split_z(z1[0].coeffs[k], RANS_B0, &head, &low);
@@ -1025,40 +1041,36 @@ static void sig_gather_symbols(const poly z1[Z1LEN], const poly h[EM],
             sig_split_z(z1[i + 1].coeffs[k], RANS_BS, &head, &low);
             qs[(size_t)i * N + k] = head;
         }
-    for (i = 0; i < EM; i++)
-        for (k = 0; k < N; k++)
-            hh[(size_t)i * N + k] = h[i].coeffs[k];
+#endif
 }
 
 int pack_sig(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
              const poly z1[Z1LEN], const poly h[EM])
 {
+    _Static_assert(sizeof(poly) == (size_t)N * sizeof(int32_t),
+                   "poly array must have contiguous int32_t coefficients");
     uint8_t *p = sig;
     int i, rc;
-    int32_t q0[SIG_NQ0], qs[SIG_NQS], hh[SIG_NH];
+    int32_t q0[SIG_NQ0], qs[SIG_NQS];
     uint8_t rbuf[RANS_RESERVED_BYTES];
     size_t rlen;
 
     /* (1) Encode the self-delimiting rANS com region into a staging buffer
      * first so caller `sig` receives no partial bytes if encoding aborts
-     * with -2 (out of support or reserve overflow). */
-    sig_gather_symbols(z1, h, q0, qs, hh);
-    rc = shuttle_rans_encode(rbuf, &rlen, RANS_RESERVED_BYTES, q0, qs, hh,
-                             SIG_NQ0, SIG_NQS, SIG_NH);
-    shuttle_zeroize(q0, sizeof(q0));
-    shuttle_zeroize(qs, sizeof(qs));
-    shuttle_zeroize(hh, sizeof(hh));
-    if (rc != 0) {
-        shuttle_zeroize(rbuf, sizeof(rbuf));
+     * with -2 (out of support or reserve overflow).  (z1, h) are already
+     * public signature outputs, so staging buffers hold no secret state.
+     */
+    sig_gather_symbols(z1, q0, qs);
+    rc = shuttle_rans_encode(rbuf, &rlen, RANS_RESERVED_BYTES, q0, qs,
+                             h[0].coeffs, SIG_NQ0, SIG_NQS, SIG_NH);
+    if (rc != 0)
         return -2;
-    }
 
     /* (2) Commit seedC verbatim prefix and rANS com region + zero pad. */
     memcpy(p, seedC, CHALLENGESEEDBYTES);
     p += CHALLENGESEEDBYTES;
     memcpy(p, rbuf, rlen);
     memset(p + rlen, 0, RANS_RESERVED_BYTES - rlen);
-    shuttle_zeroize(rbuf, sizeof(rbuf));
     p += RANS_RESERVED_BYTES;
 
     /* (3) Raw low-bit body R: z0 block (b0), then z_s block (b_s). */
