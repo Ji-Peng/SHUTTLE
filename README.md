@@ -134,7 +134,7 @@ The single entry point is the gate-of-gates:
 ./run_tests.sh
 ```
 
-It runs, fail-fast, the full functional suite, the recorded-KAT lock, the reproducible-constants drift gate, cross-backend byte-equality, and the audit matrices below. A failing gate is fatal.
+It runs, fail-fast, the full functional suite, the recorded-KAT lock, the reproducible-constants drift gate (`make -C ref check-consts` and the per-backend NTT checks), cross-backend byte-equality, the Python reference replay, the constant-time scan, and the three audit matrices below (including the ASan/LSan leak audit). A failing gate is fatal; only the dudect runs and the opt-in TIMECOP check stay outside it.
 
 The audit harness has two defense families.
 

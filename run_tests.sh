@@ -18,6 +18,7 @@ run_make() {
 
 run_make ref tables                  # materialize generated tables
 run_make ref check                   # correctness + KAT-accept, all TESTS x MODES
+run_make ref check-consts            # reproducible-constants drift gate (all generators)
 
 # Python reference end-to-end byte-exactness (the independent mirror of the
 # deterministic layers). Pure-Python keygen/sign, so this is the slowest gate:
@@ -32,6 +33,7 @@ fi
 run ./ct_scan_matrix.sh              # MANDATORY CT gate: static scan + taint (HARD gate)
 run ./security_audit_matrix.sh       # fault injection + parser-negative
 run ./integration_audit_matrix.sh    # cross-backend diff-fuzz + perf-checklist
+run ./leak_audit.sh                  # ASan/LSan over keygen -> sign -> verify
 
 run_make avx2 check-consts           # reproducible-constants drift gate
 run_make avx2 check                  # correctness + ref==avx2 byte equality
