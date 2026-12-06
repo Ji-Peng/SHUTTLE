@@ -61,8 +61,11 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
  * SAMPLE_Y_LANE_UNIT_BYTES bytes (lane 0's U bytes, then lane 1's U bytes,
  * ...):
  *
- *   - SHA3_MODE: L = 8 SHAKE256 lanes, U = 136 B (one SHAKE256 rate block
- *     per lane, matching 8-way Keccak-f[1600] without block splitting).
+ *   - SHA3_MODE: L = 8 lanes; at SHUTTLE_MODE == 128, SHAKE128 with
+ *     U = 168 B (one SHAKE128 rate block per lane, 1344 B unit); at
+ *     SHUTTLE_MODE in {256, 512}, SHAKE256 with U = 136 B (one SHAKE256
+ *     rate block per lane, 1088 B unit), matching 8-way Keccak-f[1600]
+ *     without block splitting.
  *   - NGCC default mode: L = 16 SM3 Hash_DRBG XOF lanes, U = 128 B
  *     (4 * SM3XOF_OUTLEN = XOF_SQUEEZE_GRANULARITY_BYTES).  Under SM3
  *     Hash_DRBG each squeeze call hashes U/32 counter blocks SM3(V + i)
@@ -98,7 +101,11 @@ _Static_assert(CDT96_SAMPLE_BYTES == 12,
  * 1 and Sign restarts the attempt under the next kappa. */
 #if defined(SHA3_MODE)
 #    define SAMPLE_Y_LANES 8
-#    define SAMPLE_Y_LANE_UNIT_BYTES 136
+#    if SHUTTLE_MODE == 128
+#        define SAMPLE_Y_LANE_UNIT_BYTES 168
+#    else
+#        define SAMPLE_Y_LANE_UNIT_BYTES 136
+#    endif
 #else
 #    define SAMPLE_Y_LANES 16
 #    define SAMPLE_Y_LANE_UNIT_BYTES 128

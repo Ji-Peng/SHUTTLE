@@ -64,7 +64,7 @@ from the persisted context; `xof_ref.py` / `sign_ref.py` mirror this schedule:
 |---|---|---|---|
 | ExpandA (`UniformStream`) | `0x02` | `tag‖seedA‖LE16(lane)` | `UNIFORM_DRAW` (see `ref/polyvec.h`) |
 | ExpandS (`GaussStream`) | `0x03` | `tag‖seedsk‖LE16(lane)` | `GAUSS_BLOCK_S` = `NOISE_MINIBATCH_RAND_BYTES` |
-| SampleY (`GaussStream`) | `0x08` | `tag‖seedY‖LE16(lane)` | sign bytes, the candidate pool and 256-byte mini-batches (see `sample_y_stream` in `ref/polyvec.c`) |
+| SampleY (`SampleYStream`) | `0x08` | `tag‖seedY‖LE8(lane)` | lane-major `L x U` units (`SHA3-128`: `SHAKE128` `8 x 168 B`; `SHA3-256/512`: `SHAKE256` `8 x 136 B`; `NGCC`: `16 x 128 B`; see `sample_y_stream` in `ref/polyvec.c`) |
 | SampleC (inline) | `0x07` | `tag‖seedC‖LE16(0)` | `SAMPLEC_DRAW` (see `ref/polyvec.h`) |
 
 All draw sizes are defined in `ref/polyvec.h`; most are rounded up to

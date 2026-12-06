@@ -421,13 +421,13 @@ static int oracle_sample_y(int32_t *out,
     memcpy(in + 1, seedY, SECRETSEEDBYTES);
     for (j = 0; j < SAMPLE_Y_LANES; j++) {
         in[1 + SECRETSEEDBYTES] = (uint8_t)j;
-        xof256_init(&ctx[j], in, sizeof(in));
+        sample_y_xof_init(&ctx[j], in, sizeof(in));
     }
     /* Squeeze whole L x U lane-major units up front. */
     for (u = 0; u < nunits; u++) {
         uint8_t *unit = stream + u * (size_t)SAMPLE_Y_UNIT_BYTES;
         for (j = 0; j < SAMPLE_Y_LANES; j++)
-            xof256_squeeze(
+            sample_y_xof_squeeze(
                 &ctx[j],
                 unit + (size_t)j * (size_t)SAMPLE_Y_LANE_UNIT_BYTES,
                 SAMPLE_Y_LANE_UNIT_BYTES);

@@ -58,6 +58,15 @@ void shake256x8_squeezeblocks(uint8_t *out0, uint8_t *out1, uint8_t *out2,
                               uint8_t *out6, uint8_t *out7, size_t nblocks,
                               keccakx8_state *state);
 
+#define shake128x8_squeezeblock_contig \
+    FIPS202X8_NAMESPACE(shake128x8_squeezeblock_contig)
+void shake128x8_squeezeblock_contig(uint8_t *dst, keccakx8_state *state);
+
+#define shake128x8_squeezeblocks_contig \
+    FIPS202X8_NAMESPACE(shake128x8_squeezeblocks_contig)
+void shake128x8_squeezeblocks_contig(uint8_t *dst, size_t nblocks,
+                                     keccakx8_state *state);
+
 #define shake256x8_squeezeblock_contig \
     FIPS202X8_NAMESPACE(shake256x8_squeezeblock_contig)
 void shake256x8_squeezeblock_contig(uint8_t *dst, keccakx8_state *state);

@@ -9,7 +9,7 @@
  *     expand_a              (DS 0x02, xof128, 16 lanes; A direct in NTT)
  *     expand_s              (DS 0x03, xof256, 16 lanes; BaseSampler+fold)
  *     sample_c              (DS 0x07, xof256, single ctx; Fisher-Yates)
- *     sample_y              (DS 0x08, xof256, single combined stream)
+ *     sample_y              (DS 0x08, xof128 at 128 / xof256 at 256,512)
  *
  * ===================================================================== *
  *  THE NGCC DRBG NO-RATE-CURSOR RULE (binding)                          *
@@ -23,9 +23,9 @@
  *   - ExpandA : UNIFORM_DRAW bytes per lane squeeze
  *   - ExpandS : GAUSS_BLOCK_S (392) bytes per lane squeeze
  *   - SampleC : SAMPLEC_DRAW bytes per squeeze
- *   - SampleY : SAMPLE_Y_LANE_UNIT_BYTES (136 B in SHA3, 128 B in NGCC)
- * per lane squeeze, assembled into lane-major units across SAMPLE_Y_LANES
- * sub-streams (8 in SHA3, 16 in NGCC).
+ *   - SampleY : SAMPLE_Y_LANE_UNIT_BYTES (168 B in SHA3-128, 136 B in
+ * SHA3-256/512, 128 B in NGCC) per lane squeeze, assembled into lane-major
+ * units across SAMPLE_Y_LANES sub-streams (8 in SHA3, 16 in NGCC).
  */
 #ifndef SHUTTLE_POLYVEC_H
 #define SHUTTLE_POLYVEC_H
@@ -99,8 +99,23 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES]);
 #endif
 
 /* ===================================================================== *
- *  SampleY (xof256, tag 0x08, single combined stream; D_{Z,r=825})      *
+ *  SampleY (tag 0x08, xof128 at 128 / xof256 at 256,512; D_{Z,r=825})   *
  * ===================================================================== */
+#if defined(SHA3_MODE) && SHUTTLE_MODE == 128
+#    define SAMPLE_Y_SHAKE_RATE SHAKE128_RATE
+#    define sample_y_xof_init xof128_init
+#    define sample_y_xof_squeeze xof128_squeeze
+#else
+#    if defined(SHA3_MODE)
+#        define SAMPLE_Y_SHAKE_RATE SHAKE256_RATE
+#    endif
+#    define sample_y_xof_init xof256_init
+#    define sample_y_xof_squeeze xof256_squeeze
+#endif
+#if defined(SHA3_MODE)
+_Static_assert(SAMPLE_Y_LANE_UNIT_BYTES == SAMPLE_Y_SHAKE_RATE,
+               "SHA3 SampleY lane unit must equal one SHAKE rate block");
+#endif
 /* Largest single contiguous read from sample_y_stream (sign, pool, batch).
  */
 #define SAMPLE_Y_MAX_REQ                                 \

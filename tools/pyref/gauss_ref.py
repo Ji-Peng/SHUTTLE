@@ -194,11 +194,23 @@ class GaussPool:
 class SampleYStream:
     """Lane-major L x U stream over XOF(0x08 || seedY || LE8(j))."""
 
-    def __init__(self, sha3, seedY):
-        self.lanes_n = 8 if sha3 else 16
-        self.unit = 136 if sha3 else 128
+    def __init__(self, sha3, seedY, set_id=None):
+        if set_id is None:
+            set_id = {32: 128, 64: 256, 128: 512}[len(seedY)]
+        if sha3:
+            self.lanes_n = 8
+            if set_id == 128:
+                self.unit = 168
+                init_fn = xof_ref.xof128_init
+            else:
+                self.unit = 136
+                init_fn = xof_ref.xof256_init
+        else:
+            self.lanes_n = 16
+            self.unit = 128
+            init_fn = xof_ref.xof256_init
         self.ctxs = [
-            xof_ref.xof256_init(sha3, bytes([0x08]) + bytes(seedY) + bytes([j]))
+            init_fn(sha3, bytes([0x08]) + bytes(seedY) + bytes([j]))
             for j in range(self.lanes_n)
         ]
         self.next_lane = 0
@@ -259,7 +271,7 @@ def sample_y_stream_vec(ys, total, cap, Z):
 
 
 def sample_y_vec(sha3, set_id, seedY, Z, n, kvec):
-    ys = SampleYStream(sha3, seedY)
+    ys = SampleYStream(sha3, seedY, set_id)
     total = kvec * n
     flat, exhausted = sample_y_stream_vec(ys, total, SAMPLE_Y_BATCH_CAP[set_id], Z)
     if len(flat) < total:

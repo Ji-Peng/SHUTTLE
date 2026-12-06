@@ -4,9 +4,8 @@
  * Every keygen/sign/verify randomness draw flows through exactly four
  * scalar primitives (plus their _avx2/_avx512 lane-batched variants):
  *
- *     xof128_init / xof128_squeeze   -- PUBLIC material only (ExpandA, DS
- * 0x02) xof256_init / xof256_squeeze   -- everything else (H, ExpandS,
- * SampleY,...)
+ *   - xof128_init / xof128_squeeze: ExpandA (DS 0x02) and SampleY at 128
+ *   - xof256_init / xof256_squeeze: H, ExpandS, IRS, SampleY at 256/512
  *
  * The interface is parameter-set-agnostic; it is switchable at MAKE TIME
  * between two backends with one macro:
@@ -16,7 +15,7 @@
  * collapse onto the SAME SM3 XOF (the 128/256 split is preserved for API
  * symmetry with SHA3_MODE).
  *
- *   SHA3_MODE (-DSHA3_MODE): SHAKE128 (public) / SHAKE256 (secret) via the
+ *   SHA3_MODE (-DSHA3_MODE): SHAKE128 (xof128) / SHAKE256 (xof256) via the
  *       vendored fips202.{c,h}.  xof_ctx == keccak_state.  These are TWO
  *       genuinely distinct primitives (real 128/256-bit separation).
  *
@@ -46,8 +45,9 @@
  *   DS_EXPAND_SIGNING= 0x01   DS_HASH_MSG  = 0x06
  *   DS_EXPAND_A      = 0x02 (xof128, public)
  *   DS_EXPAND_S      = 0x03   DS_SAMPLE_C  = 0x07
- *   DS_HASH_CH       = 0x04   DS_SAMPLE_Y  = 0x08
+ *   DS_HASH_CH       = 0x04   DS_SAMPLE_Y  = 0x08 (xof128@128, xof256)
  *                             DS_IRS       = 0x09
+ *
  * DS_SAMPLE_Y (0x08) and DS_IRS (0x09) both derive from seed_y; IRS opens
  * a FRESH ctx absorbing 0x09||seed_y and does NOT continue SampleY's ctx.
  * The XOF layer makes xof256_init cheap and stateless precisely to

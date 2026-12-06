@@ -12,7 +12,7 @@ SHUTTLE-128: T = 1792 total outputs (single stream)
   log2 P[>32 Bernoulli-ambiguous] = -248.77
   log2 eps_pool per attempt       = -195.31
   log2 (2^80 queries * 2 eps / (1/2)) = -113.31   (joint pointwise factor - 1 over Q_s)
-  expected stream consumption     = 62.9 mini-batches, 12643 B (11.62 SHA3 1088B units / 6.17 NGCC 2048B units)
+  expected stream consumption     = 62.9 mini-batches, 12643 B (9.41 SHA3 1344B units / 6.17 NGCC 2048B units)
 
 SHUTTLE-256: T = 3072 total outputs (single stream)
   SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 120, log2 eps = -183.08)

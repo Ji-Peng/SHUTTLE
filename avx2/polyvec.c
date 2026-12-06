@@ -943,15 +943,16 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 }
 
 /* ===================================================================== *
- *  SampleY (DS 0x08, xof256, single combined lane-major stream)         *
+ *  SampleY (DS 0x08, single combined lane-major stream)                 *
  * ===================================================================== *
  * Under SAMPLE_Y_AVX2_STREAM, the SAMPLE_Y_LANES sub-streams are split
- * across two N-way AVX2 contexts (2 x 4-way SHAKE256 in SHA3_MODE,
- * 2 x 8-way SM3 XOF in NGCC default mode) and squeezed in alternating
- * half-units (4 x 136 = 544 B in SHA3_MODE, 8 x 128 = 1024 B in NGCC
- * mode), producing the identical lane-major byte sequence while avoiding
- * an unused second-half permutation when the final mini-batch finishes in
- * the first half-unit. */
+ * across two N-way AVX2 contexts (in SHA3_MODE: 2 x 4-way SHAKE128 at
+ * mode 128, 2 x 4-way SHAKE256 at modes 256/512; in NGCC default mode:
+ * 2 x 8-way SM3 XOF).  In SHA3_MODE both 4-lane states are permuted
+ * together via round-interleaved f1600x4x2 into whole SAMPLE_Y_UNIT_BYTES
+ * units (8 x 168 = 1344 B at mode 128, 8 x 136 = 1088 B at modes 256/512);
+ * in NGCC mode they are squeezed in alternating 8 x 128 = 1024 B
+ * half-units, producing the identical lane-major byte sequence. */
 #if defined(SAMPLE_Y_AVX2_STREAM) && defined(__AVX2__)
 #    define SAMPLE_Y_HALF_LANES (SAMPLE_Y_LANES / 2)
 #    define SAMPLE_Y_HALF_UNIT_BYTES \
@@ -963,13 +964,17 @@ _Static_assert(2 * sizeof(xof_ctx_avx2) <=
                "sample_y_stream nway_opaque fits two xof_ctx_avx2 states");
 
 #    if defined(SHA3_MODE)
-static inline void shake256x4_extract_rate136(uint8_t *dst,
-                                              const keccakx4_state *st)
+static inline void shakex4_extract_sample_y_rate(uint8_t *dst,
+                                                 const keccakx4_state *st)
 {
-    uint64_t w16[4];
-    int i, l;
+    const int nwords = SAMPLE_Y_SHAKE_RATE / 8;
+    int i;
 
-    for (i = 0; i < 16; i += 4) {
+    _Static_assert(SAMPLE_Y_LANE_UNIT_BYTES == SAMPLE_Y_SHAKE_RATE,
+                   "SHA3 SampleY lane unit matches SAMPLE_Y_SHAKE_RATE");
+    _Static_assert((SAMPLE_Y_SHAKE_RATE % 32) == 8,
+                   "SHAKE128/256 rate is 32*k + 8 bytes");
+    for (i = 0; i + 4 <= nwords; i += 4) {
         __m256i t0 = _mm256_unpacklo_epi64(st->s[i + 0], st->s[i + 1]);
         __m256i t1 = _mm256_unpackhi_epi64(st->s[i + 0], st->s[i + 1]);
         __m256i t2 = _mm256_unpacklo_epi64(st->s[i + 2], st->s[i + 3]);
@@ -987,22 +992,31 @@ static inline void shake256x4_extract_rate136(uint8_t *dst,
             (__m256i *)(dst + 3 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * i),
             _mm256_permute2x128_si256(t1, t3, 0x31));
     }
-    _mm256_storeu_si256((__m256i *)w16, st->s[16]);
-    for (l = 0; l < 4; l++) {
-        memcpy(dst + l * SAMPLE_Y_LANE_UNIT_BYTES + 128, &w16[l], 8);
+    {
+        __m128i lo = _mm256_castsi256_si128(st->s[nwords - 1]);
+        __m128i hi = _mm256_extracti128_si256(st->s[nwords - 1], 1);
+        _mm_storeu_si64(
+            dst + 0 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * (nwords - 1), lo);
+        _mm_storeu_si64(
+            dst + 1 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * (nwords - 1),
+            _mm_unpackhi_epi64(lo, lo));
+        _mm_storeu_si64(
+            dst + 2 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * (nwords - 1), hi);
+        _mm_storeu_si64(
+            dst + 3 * SAMPLE_Y_LANE_UNIT_BYTES + 8 * (nwords - 1),
+            _mm_unpackhi_epi64(hi, hi));
     }
-    shuttle_zeroize(w16, sizeof(w16));
 }
 
 /* Permute both 4-lane states together with round-interleaved f1600x4x2 and
- * write one full 1088-byte (8 x 136 B) lane-major SampleY unit to `dst`.
- */
-static inline void shake256x4x2_squeeze_unit(uint8_t *dst,
-                                             keccakx4_state st[2])
+ * write one full SAMPLE_Y_UNIT_BYTES (8 x SAMPLE_Y_LANE_UNIT_BYTES)
+ * lane-major SampleY unit to `dst`. */
+static inline void shakex4x2_squeeze_sample_y_unit(uint8_t *dst,
+                                                   keccakx4_state st[2])
 {
     f1600x4x2(st[0].s, st[1].s, KeccakF_RoundConstants);
-    shake256x4_extract_rate136(dst, &st[0]);
-    shake256x4_extract_rate136(dst + SAMPLE_Y_HALF_UNIT_BYTES, &st[1]);
+    shakex4_extract_sample_y_rate(dst, &st[0]);
+    shakex4_extract_sample_y_rate(dst + SAMPLE_Y_HALF_UNIT_BYTES, &st[1]);
 }
 #    endif
 #endif
@@ -1014,20 +1028,24 @@ void sample_y_stream_init(sample_y_stream *ys,
 #    if defined(SHA3_MODE)
     /* Gather-free broadcast absorb of 0x08 || seedY || LE8(j) into two
      * 4-way Keccak states (st[0] for j = 0..3, st[1] for j = 4..7). */
-    uint8_t blk[SHAKE256_RATE];
+    uint8_t hdr[SECRETSEEDBYTES + 8];
     keccakx4_state *st = (keccakx4_state *)(void *)ys->nway_opaque;
+    const __m256i zero = _mm256_setzero_si256();
+    const int hdr_words = (int)(SECRETSEEDBYTES / 8 + 1);
+    const int rate_words = SAMPLE_Y_SHAKE_RATE / 8;
     int i;
 
     _Static_assert((SECRETSEEDBYTES % 8) == 0 &&
-                       (2 + SECRETSEEDBYTES) < SHAKE256_RATE,
-                   "SampleY SHAKE256 input fits one block with aligned j");
-    memset(blk, 0, sizeof(blk));
-    blk[0] = DS_SAMPLE_Y;
-    memcpy(blk + 1, seedY, SECRETSEEDBYTES);
-    blk[2 + SECRETSEEDBYTES] = 0x1Fu;
-    blk[SHAKE256_RATE - 1] |= 0x80u;
-    for (i = 0; i < SHAKE256_RATE / 8; i++) {
-        __m256i w = _mm256_set1_epi64x((long long)load_le64(blk + 8 * i));
+                       (2 + SECRETSEEDBYTES) < SAMPLE_Y_SHAKE_RATE,
+                   "SampleY SHAKE input fits one block with aligned j");
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = DS_SAMPLE_Y;
+    memcpy(hdr + 1, seedY, SECRETSEEDBYTES);
+    hdr[2 + SECRETSEEDBYTES] = 0x1Fu;
+    if (hdr_words == rate_words)
+        hdr[SAMPLE_Y_SHAKE_RATE - 1] |= 0x80u;
+    for (i = 0; i < hdr_words; i++) {
+        __m256i w = _mm256_set1_epi64x((long long)load_le64(hdr + 8 * i));
         st[0].s[i] = w;
         st[1].s[i] = w;
     }
@@ -1037,11 +1055,20 @@ void sample_y_stream_init(sample_y_stream *ys,
     st[1].s[SECRETSEEDBYTES / 8] = _mm256_or_si256(
         st[1].s[SECRETSEEDBYTES / 8],
         _mm256_set_epi64x(7LL << 8, 6LL << 8, 5LL << 8, 4LL << 8));
-    for (i = SHAKE256_RATE / 8; i < 25; i++) {
-        st[0].s[i] = _mm256_setzero_si256();
-        st[1].s[i] = _mm256_setzero_si256();
+    for (i = hdr_words; i < rate_words - 1; i++) {
+        st[0].s[i] = zero;
+        st[1].s[i] = zero;
     }
-    shuttle_zeroize(blk, sizeof(blk));
+    if (hdr_words < rate_words) {
+        __m256i end_bit = _mm256_set1_epi64x((long long)(1ULL << 63));
+        st[0].s[rate_words - 1] = end_bit;
+        st[1].s[rate_words - 1] = end_bit;
+    }
+    for (i = rate_words; i < 25; i++) {
+        st[0].s[i] = zero;
+        st[1].s[i] = zero;
+    }
+    shuttle_zeroize(hdr, sizeof(hdr));
 #    else
     uint8_t nonces[SAMPLE_Y_LANES][1 + SECRETSEEDBYTES + 1];
     xof_ctx_avx2 *st = (xof_ctx_avx2 *)(void *)ys->nway_opaque;
@@ -1070,7 +1097,7 @@ void sample_y_stream_init(sample_y_stream *ys,
     memcpy(in + 1, seedY, SECRETSEEDBYTES);
     for (j = 0; j < SAMPLE_Y_LANES; j++) {
         in[1 + SECRETSEEDBYTES] = (uint8_t)j;
-        xof256_init(&ys->lanes[j], in, sizeof(in));
+        sample_y_xof_init(&ys->lanes[j], in, sizeof(in));
     }
     shuttle_zeroize(in, sizeof(in));
     ys->next_lane = 0;
@@ -1094,7 +1121,7 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         dst = ys->buf + ys->pos + ys->avail;
         {
             PROF_START(ts);
-            shake256x4x2_squeeze_unit(
+            shakex4x2_squeeze_sample_y_unit(
                 dst, (keccakx4_state *)(void *)ys->nway_opaque);
             PROF_SQ(SAMPLE_Y_UNIT_BYTES);
             PROF_STOP(PT_G_SHAKE, ts);
@@ -1139,9 +1166,9 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         }
         {
             PROF_START(ts);
-            xof256_squeeze(&ys->lanes[ys->next_lane],
-                           ys->buf + ys->pos + ys->avail,
-                           SAMPLE_Y_LANE_UNIT_BYTES);
+            sample_y_xof_squeeze(&ys->lanes[ys->next_lane],
+                                 ys->buf + ys->pos + ys->avail,
+                                 SAMPLE_Y_LANE_UNIT_BYTES);
             PROF_STOP(PT_G_SHAKE, ts);
         }
         ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);

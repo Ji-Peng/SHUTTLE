@@ -75,6 +75,35 @@ def mode_macro(path, name, mode):
     return int(m.group(1))
 
 
+def sample_y_unit_macros(path):
+    txt = open(path).read()
+    m = re.search(
+        r"#if defined\(SHA3_MODE\)\s*"
+        r"#\s*define\s+SAMPLE_Y_LANES\s+(\d+)\s*"
+        r"#\s*if\s+SHUTTLE_MODE\s*==\s*128\s*"
+        r"#\s*define\s+SAMPLE_Y_LANE_UNIT_BYTES\s+(\d+)\s*"
+        r"#\s*else\s*"
+        r"#\s*define\s+SAMPLE_Y_LANE_UNIT_BYTES\s+(\d+)\s*"
+        r"#\s*endif\s*"
+        r"#else\s*"
+        r"#\s*define\s+SAMPLE_Y_LANES\s+(\d+)\s*"
+        r"#\s*define\s+SAMPLE_Y_LANE_UNIT_BYTES\s+(\d+)\s*"
+        r"#endif",
+        txt,
+    )
+    if not m:
+        raise SystemExit("SAMPLE_Y_LANES / SAMPLE_Y_LANE_UNIT_BYTES block not found in %s" % path)
+    vals = tuple(int(g) for g in m.groups())
+    if vals != (8, 168, 136, 16, 128):
+        raise SystemExit("unexpected SAMPLE_Y unit macros in %s: %r" % (path, vals))
+    sha3_lanes, sha3_u128, sha3_u256, ngcc_lanes, ngcc_u = vals
+    return {
+        128: (sha3_lanes * sha3_u128, ngcc_lanes * ngcc_u),
+        256: (sha3_lanes * sha3_u256, ngcc_lanes * ngcc_u),
+        512: (sha3_lanes * sha3_u256, ngcc_lanes * ngcc_u),
+    }
+
+
 def log2(x):
     x = Fraction(x)
     if x <= 0:
@@ -127,6 +156,7 @@ def main():
     )
     args = ap.parse_args()
 
+    unit_bytes = sample_y_unit_macros(SAMPLER_H)
     ws = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS")
     ws_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORD_BYTES")
     wt = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORDS")
@@ -238,11 +268,13 @@ def main():
             "(joint pointwise factor - 1 over Q_s)"
             % (QS_LOG2, QS_LOG2 + 2 + log2(att))
         )
+        sha3_unit, ngcc_unit = unit_bytes[mode]
         out.append(
             "  expected stream consumption     = %.1f mini-batches, %.0f B "
-            "(%.2f SHA3 1088B units / %.2f NGCC 2048B units)"
+            "(%.2f SHA3 %dB units / %.2f NGCC %dB units)"
             % (mean_batches, mean_stream_bytes,
-               mean_stream_bytes / 1088.0, mean_stream_bytes / 2048.0)
+               mean_stream_bytes / float(sha3_unit), sha3_unit,
+               mean_stream_bytes / float(ngcc_unit), ngcc_unit)
         )
         if log2(att) > TARGET_LOG2:
             out.append("  FAIL: above 2^%.0f per attempt" % TARGET_LOG2)
