@@ -8,10 +8,11 @@
  *
  * Source: public-domain Keccak (Van Keer / "TweetFips202" by Van Assche,
  * Bernstein, Schwabe), as packaged by the Dilithium reference
- * (/home/jipengzhang/code/dilithium/ref/fips202.{c,h}).  The only edit is
- * the namespace: FIPS202_NAMESPACE is bound to the SHUTTLE
- * per-set/per-backend SHUTTLE_NAMESPACE (config.h) so all sets x backends
- * co-link without clash.
+ * (/home/jipengzhang/code/dilithium/ref/fips202.{c,h}).  Two edits: the
+ * namespace (FIPS202_NAMESPACE is bound to the SHUTTLE per-set/per-backend
+ * SHUTTLE_NAMESPACE (config.h) so all sets x backends co-link without
+ * clash), and absorb/squeeze move whole 8-byte lanes with load64/store64
+ * instead of one byte at a time (same bytes, same order).
  *
  * This translation unit is compiled into the build ONLY when SHA3_MODE is
  * defined; the default NGCC_MODE build never links it (and never includes

@@ -390,14 +390,27 @@ static unsigned int keccak_absorb(uint64_t s[25],
   unsigned int i;
 
   while(pos+inlen >= r) {
-    for(i=pos;i<r;i++)
-      s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
     inlen -= r-pos;
+    /* bytes up to a word boundary, whole words, then the rest */
+    for(i=pos;i<r && (i%8);i++)
+      s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
+    for(;i+8<=r;i+=8) {
+      s[i/8] ^= load64(in);
+      in += 8;
+    }
+    for(;i<r;i++)
+      s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
     KeccakF1600_StatePermute(s);
     pos = 0;
   }
 
-  for(i=pos;i<pos+inlen;i++)
+  for(i=pos;i<pos+inlen && (i%8);i++)
+    s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
+  for(;i+8<=pos+inlen;i+=8) {
+    s[i/8] ^= load64(in);
+    in += 8;
+  }
+  for(;i<pos+inlen;i++)
     s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
 
   return i;
@@ -447,7 +460,14 @@ static unsigned int keccak_squeeze(uint8_t *out,
       KeccakF1600_StatePermute(s);
       pos = 0;
     }
-    for(i=pos;i < r && i < pos+outlen; i++)
+    /* bytes up to a word boundary, whole words, then the rest */
+    for(i=pos;i < r && i < pos+outlen && (i%8); i++)
+      *out++ = s[i/8] >> 8*(i%8);
+    for(;i+8 <= r && i+8 <= pos+outlen; i+=8) {
+      store64(out, s[i/8]);
+      out += 8;
+    }
+    for(;i < r && i < pos+outlen; i++)
       *out++ = s[i/8] >> 8*(i%8);
     outlen -= i-pos;
     pos = i;
@@ -488,7 +508,9 @@ static void keccak_absorb_once(uint64_t s[25],
     KeccakF1600_StatePermute(s);
   }
 
-  for(i=0;i<inlen;i++)
+  for(i=0;i+8<=inlen;i+=8)
+    s[i/8] ^= load64(in+i);
+  for(;i<inlen;i++)
     s[i/8] ^= (uint64_t)in[i] << 8*(i%8);
 
   s[i/8] ^= (uint64_t)p << 8*(i%8);
