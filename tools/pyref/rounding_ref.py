@@ -223,7 +223,7 @@ class Rounding:
             for k in range(self.N):
                 v = 2 * t[k]
                 if i == 0:
-                    v += self.Q * (yp[0][k] & 1)            # RAW parity (K13)
+                    v += self.Q * (yp[0][k] & 1)            # RAW parity
                 # v in [0,3q): mod-2q via one masked subtract.
                 if self.DQ - 1 - v < 0:                      # (DQ-1-v)>>31 == -1
                     v -= self.DQ

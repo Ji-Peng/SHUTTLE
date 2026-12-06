@@ -1,9 +1,9 @@
 /*
  * dudect_components.c -- component-level dudect timing smoke for SHUTTLE's
- * isochronous secret-handling primitives (P13 CT-5, SMOKE / non-gating).
+ * isochronous secret-handling primitives (smoke, non-gating).
  *
  * Targets (each: fixed-vs-random SECRET input class, assert |t| bounded):
- *   - cdt_scan96       : the 96-bit branchless full-table CDT scan (K11).
+ *   - cdt_scan96       : the 96-bit branchless full-table CDT scan.
  * The secret input is the random bytes; the table walk is fixed -> should
  * be isochronous (no first-order leak).
  *   - sampler_sigma2   : the wide/BLISS base sampler = cdt_scan96 over
@@ -338,7 +338,7 @@ int main(void)
            (int)LAMBDA, (int)DUDECT_COMPONENT_N);
     warmup();
     int hardfail = 0;
-    /* cdt_scan96/sampler_sigma2 (K11 branchless full-table scan) is the
+    /* cdt_scan96/sampler_sigma2 (branchless full-table scan) is the
      * canonical isochronous primitive -- its t-statistic is the one that
      * matters here.  approx_exp / approx_log are provably branchless,
      * division-free integer Horner kernels (confirmed by ct_scan); they

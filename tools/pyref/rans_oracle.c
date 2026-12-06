@@ -1,6 +1,6 @@
 /*
- * rans_oracle.c -- C rANS encode oracle for the SHUTTLE Python cross-check
- * (P12, deliverable 2).
+ * rans_oracle.c -- C rANS encode oracle for the SHUTTLE Python
+ * cross-check.
  *
  * Reads a symbol triple in the ref/test/rans_vectors_<set>.txt format from a
  * file path given on argv[1], calls shuttle_rans_encode, and prints

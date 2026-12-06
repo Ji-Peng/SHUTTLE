@@ -131,7 +131,7 @@
 #endif
 
 /*
- * ===================== CT-1 HARDENING (gather defense) =================
+ * ===================== HARDENING (gather defense) =================
  *
  * The frozen kernel's full-table scan (shuttle_log_fetch_row and the fused
  * scan in shuttle_log2_frac_q62_x2, tools/approx_log_poly.h) is a

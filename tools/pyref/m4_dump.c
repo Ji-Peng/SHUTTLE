@@ -1,5 +1,5 @@
 /*
- * m4_dump.c -- empirical rANS-validation harness for SHUTTLE (P12, M4).
+ * m4_dump.c -- empirical rANS-validation harness for SHUTTLE.
  *
  * Signs N messages with the real C ref (rANS packing), and for EACH
  * signature dumps:

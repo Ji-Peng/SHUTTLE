@@ -496,7 +496,7 @@ class Shuttle:
         for i in range(ELL):
             self._unpack_zlow(z1[i + 1], sig[cur:cur + zslo_each], bs)
             cur += zslo_each
-        # re-encode injectivity check (K15).
+        # re-encode injectivity check.
         re_sig = self.pack_sig(seedC, z1, hint)
         if re_sig is None or re_sig != bytes(sig):
             return None

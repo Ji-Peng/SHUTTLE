@@ -10,21 +10,20 @@
  *
  * Pipeline (pure 64-bit unsigned integer arithmetic, bit-identical across
  * scalar and SIMD backends):
- *   num  = y * (y + 512 * x)                      (< 2^23 for x <= 36, y
- * <= 255) a60  = (num * I80) >> 20                      (Q60, I80 =
- * floor(2^80 / (2 r^2))) V    = (a60 >> 32) * (RCP >> 32) (32x32 -> 64
- * reciprocal estimate) m    = ((V + 2^53 - 1) >> 53) + 15            (n =
- * m >> 4 in [0, 6], j = m & 15) X    = (m * LB - (a60 << 8)) >> 4 (Q64
- * residual r in [15/16 ln2, ln2)) p    = Horner over C[6..0] with mulh3
- * (Q63, P(r) ~ exp(r) < 2) W    = mulh3(p, T[j]) (Q62, T[j] = round(2^63 *
- * 2^(-j/16))) thr  = (W << 1) >> n                          (Q63 Bernoulli
- * threshold)
+ *   num = y*(y + 512x)             < 2^23 for x <= 36, y <= 255
+ *   a60 = (num*I80) >> 20          Q60, I80 = floor(2^80 / (2 r^2))
+ *   V   = (a60>>32) * (RCP>>32)    32x32 -> 64 reciprocal estimate
+ *   m   = ((V + 2^53-1) >> 53)+15  n = m >> 4 in [0, 6], j = m & 15
+ *   X   = (m*LB - (a60<<8)) >> 4   Q64 residual in [15/16 ln2, ln2)
+ *   p   = Horner over C[6..0]      Q63 via mulh3, P(r) ~ exp(r) < 2
+ *   W   = mulh3(p, T[j])           Q62, T[j] = round(2^63 * 2^(-j/16))
+ *   thr = (W << 1) >> n            Q63 Bernoulli threshold
  *
  * Constant time:
  *   - No 128-bit integer extension needed: both (num * I80) >> 20 and X
- * split cleanly into 32x32 -> 64 products matching SIMD vpmuludq.
+ *     split cleanly into 32x32 -> 64 products matching SIMD vpmuludq.
  *   - T[j] is fetched by a full 16-entry scan masked through
- * ct_barrier_u64, so memory addresses are independent of j.
+ *     ct_barrier_u64, so memory addresses are independent of j.
  *   - Worst-case relative error across all 37 x 256 = 9472 points is
  *     eta = 2^-56.573 (< 2^-56), certified at generation time.
  */

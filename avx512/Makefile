@@ -3,25 +3,23 @@
 #   make                 # build all tests for all modes -> out/
 #   make check           # build + run every test for every mode (assert exit 0)
 #   make check-kat       # build test_kat; assert recorded KAT (ref==avx2==avx512)
-#   make    # force multi-way XOF continuation-squeeze; KAT unchanged
 #   make check-consts    # reproducibility/drift gate (params/bounds + vendored NTT)
-#   make sm3-test        # legacy SM3 16-way XOF/DRNG byte-exactness test
+#   make sm3-test        # SM3 16-way XOF/DRBG byte-exactness test vs the scalar ref
+#   make speed speed_txt profile profile_txt bench_phases   # benchmarks
 #   make clean
 #
-# Mirrors avx2/Makefile but its flags drop -mno-avx512f and add -mavx512* (the
-# existing SM3 16-way code needs VBMI2 per memory `avx512-requires-vbmi2`), and
-# it DROPS check-no-avx512.  Maps to the NGCC Additional_Implementation folder
-# (steps outside the literal NGCC perf flag set; AVX-512 perf is local-only).
+# Mirrors avx2/Makefile, but its flags drop -mno-avx512f and add the
+# AVX-512 subsets (the SM3 16-way code and the sampler compress stores need
+# VBMI2), and there is no check-no-avx512 gate.  Maps to the NGCC
+# Additional_Implementation folder (it steps outside the fixed NGCC flag set).
 #
-# Shared algorithm/KAT source is SYMLINKED from ../ref (single source of truth;
-# materialized by ../tools/mklinks.sh).  At the byte-exactness milestone the
-# AVX-512-specific REAL files are ONLY: config.h, poly_ntt.c (the SIMD NTT shim
-# fork) + the per-mode vendored ntt_avx512.S / ntt_consts_avx512.c (q59393n1024
-# uses the 2x512 superblock), and the AVX-only / N-way XOF files.  Everything
-# else -- including the would-be-fork scalar sources and the NGCC infra -- is
-# symlinked scalar.  Because the AVX NTT is byte-exact and the scalar scheme
-# logic is identical to ref, the avx512 KAT hash EQUALS the ref hash (the
-# byte-exactness gate).
+# Shared scalar source is SYMLINKED from ../ref (single source of truth;
+# materialized by ../tools/mklinks.sh).  The real files here are the vector
+# forks (config.h, poly.c, poly_ntt.c, polyvec.c, sampler.c, irs.c,
+# rounding.c, packing.c, sign.c, fips202.c, rans.c), the per-mode vendored
+# AVX-512 NTT (q59393n1024 uses the 2x512 superblock), and the N-way XOF /
+# SM3 kernels.  Every fork is byte-exact to the scalar ref, so the avx512 KAT
+# hash equals the ref hash.
 
 MODES ?= 128 256 512
 # Full ref test matrix (mirrors ref/Makefile TESTS) with the SCALAR-only NTT
@@ -52,9 +50,8 @@ else
 MODEFLAG =
 endif
 
-# XOF source list, MODE-dependent (identical link set to ref: the symlinked
-# scalar scheme code calls only the SCALAR xof128/256 primitives at the
-# byte-exactness milestone).  The KAT harness always seeds via the SM3
+# Scalar XOF source list, MODE-dependent (the N-way kernels are appended
+# separately as NWAY_XOF).  The KAT harness always seeds via the SM3
 # Hash-DRBG, so a SHA3_MODE KAT binary needs drng.c+auxfunc.c IN ADDITION to
 # the SHAKE backend.
 ifeq ($(MODE),SHA3)
@@ -223,16 +220,16 @@ check-consts:
 	@rm -rf $(BINDIR)/ntt_regen
 	@echo "check-consts: params + AVX-512 NTT constants reproducible"
 
-# Legacy SM3 16-way XOF/DRNG byte-exactness test (16-way AVX-512 vs scalar ref).
+# SM3 16-way XOF/DRBG byte-exactness test (16-way AVX-512 vs scalar ref).
 SM3_AVX512 := -mavx512f -mavx512bw -mavx512dq -mavx512vl -mbmi2
 sm3-test:
 	@mkdir -p $(BINDIR)
 	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I. -I../ref \
-	   test_avx512.c auxfunc_avx512.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx512 2>/dev/null \
-	   && $(BINDIR)/sm3_test_avx512 || echo "sm3-test: build deferred (SM3 sources)"
+	   test_avx512.c auxfunc_avx512.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx512 \
+	   && $(BINDIR)/sm3_test_avx512
 	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX512) -I. -I../ref \
-	   test_drng_avx512.c drng_avx512.c auxfunc_avx512.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx512 2>/dev/null \
-	   && $(BINDIR)/sm3_test_drng_avx512 || echo "sm3-test(drng): build deferred (SM3 sources)"
+	   test_drng_avx512.c drng_avx512.c auxfunc_avx512.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx512 \
+	   && $(BINDIR)/sm3_test_drng_avx512
 
 # ===================================================================== #
 #  Speed / profile benchmarks (mirror the `all` per-mode build: $qs ->   #

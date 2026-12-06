@@ -3,24 +3,19 @@
  *                    norm substrate, behind USE_AVX2_NTT / USE_AVX512_NTT.
  *
  * === SIMD NTT wiring (the SIMD NTT in the commitment + norm hot path) ===
- * This fork is byte-identical to ref/rounding.c EXCEPT for the two
- * NTT-domain matrix-vector products in the commitment lift:
+ * Besides vectorized rounding and hint loops, this fork routes the two
+ * NTT-domain matrix-vector products of the commitment lift through SIMD:
  *
  *   - mat_mul_2q       (signer: comY = A y' mod 2q, the IRS-loop
- * commitment; PT_COMMIT, ~13.6% of Sign, ~69% of it forward NTT)
+ *                       commitment)
  *   - mat_mul_z1_2q    (verifier-side z2' reconstruction = w - 2 z2 mod
- * 2q; PT_NORMCHECK / PT_VF_MATMUL, ~15% of Sign)
+ * 2q)
  *
- * Previously these ran the SCALAR ntt_ref/invntt_tomont_ref/pointwise_ref
- * oracle (the scheme-facing poly_ntt / poly_invntt_tomont / poly_pointwise
- * shim, which in the avx2/avx512 poly_ntt.c forks dispatches to scalar so
- * the integrated KAT is byte-exact to ref).  HERE we route the genuine
- * vectorized NTT kernels -- poly_ntt_simd / poly_invntt_tomont_simd /
- * poly_pointwise_montgomery_simd / poly_ntt_simd_import -- into those two
- * products.  Those kernels are exported by avx2/avx512 poly_ntt.c and are
- * VALIDATED BYTE-EXACT to the scalar oracle (mod q) by test_ntt_avx /
- * test_ntt_avx512 (the SIMD pipeline ntt->pointwise->invntt == scalar
- * schoolbook product).
+ * Both route the vectorized NTT kernels exported by poly_ntt.c
+ * (poly_ntt_simd / poly_invntt_tomont_simd /
+ * poly_pointwise_montgomery_simd / poly_ntt_simd_import), which
+ * test_ntt_avx / test_ntt_avx512 validate byte-exact to the scalar oracle
+ * (the SIMD pipeline ntt->pointwise->invntt == scalar schoolbook product).
  *
  * === WHY THIS IS BYTE-EXACT (the KAT invariant) ===
  * The cached operands bhat / Ahat are produced upstream by the

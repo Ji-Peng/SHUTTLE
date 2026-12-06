@@ -80,8 +80,7 @@ def xof128_init(mode_sha3, seed):
 # ===================================================================== #
 # Each logical lane stream is opened with ONE XOF.Init
 #     nonce = tag || seed || LE16(lane)
-# (NO refill counter -- the per-lane refill re-init was removed in SHUTTLE
-# commit 16dfdfc) and is then advanced purely by repeated FIXED-SIZE
+# (no refill counter) and is then advanced purely by repeated FIXED-SIZE
 # squeezes off the SAME persisted ctx.  Under NGCC each squeeze is one SM3
 # DRBG Generate that evolves V by one step (independent of the length), so
 # a chain of fixed-size squeezes is a proper per-lane stream; under SHAKE it

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """xcheck.py -- byte-for-byte cross-check of the SHUTTLE Python reference
-against the C oracle (P12, deliverable 2).
+against the C oracle.
 
 Builds + runs tools/pyref/xcheck_dump.c (the C dumper) per mode, mirrors its
 deterministic xorshift64 input RNG, recomputes every tagged line with the

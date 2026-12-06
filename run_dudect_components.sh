@@ -1,5 +1,5 @@
 #!/bin/sh
-# Component-level dudect smoke (CT-5, SMOKE, non-gating). Builds
+# Component-level dudect smoke (smoke, non-gating). Builds
 # tools/dudect/dudect_components.c per backend x mode and runs it with
 # DUDECT_COMPONENT_N samples. The isochronous primitive cdt_scan96 /
 # sampler_sigma2 (branchless full-table scan) is the gating probe;

@@ -1,5 +1,5 @@
 /*
- * diff_fuzz.c -- cross-backend differential fuzz driver for SHUTTLE (P13 FUZZ-1).
+ * diff_fuzz.c -- cross-backend differential fuzz driver for SHUTTLE.
  *
  * For a deterministic schedule of DIFF_FUZZ_N (seed, msg) cases per mode, run
  *   keygen(xi) -> sign(sk, msg, rnd) -> verify(pk, sig, msg)

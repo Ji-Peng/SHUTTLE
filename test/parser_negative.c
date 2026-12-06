@@ -1,6 +1,5 @@
 /*
- * parser_negative.c -- negative parser corpus for SHUTTLE verify (P13
- * PARSE-1).
+ * parser_negative.c -- negative parser corpus for SHUTTLE verify.
  *
  * The verifier on a malformed signature MUST be a DETERMINISTIC PUBLIC
  * REJECT (crypto_sign_verify != 0), never a crash and never an accept of
@@ -10,13 +9,14 @@
  *   - wrong length (too short / too long / off-by-one) -> usage error (-2)
  *   - flipped seedC bytes -> challenge mismatch -> reject (-1)
  *   - zeroed / all-0xFF signature body -> reject
- *   - rANS-region mutations (K15: container length byte, reserve/padding,
+ *   - rANS-region mutations (container length byte, reserve/padding,
  * the interior state bytes -- at least 6 distinct mutations) -> reject
- *   - hint-region mutations targeting the non-power-of-2 hint range (K14:
- * a decoded hint >= H_h must REJECT, NEVER be reduced mod H_h) Every case
- * asserts a nonzero return and (under no sanitizer crash) survival.
+ *   - hint-region mutations targeting the non-power-of-2 hint range (a
+ *     decoded hint >= H_h must REJECT, NEVER be reduced mod H_h).
+ * Every case asserts a nonzero return and (under no sanitizer crash)
+ * survival.
  *
- * Build (per mode m), default rANS path (NOT -DSIG_RAW: the rANS K15 cases
+ * Build (per mode m), default rANS path (NOT -DSIG_RAW: the rANS cases
  * need the real wire format):
  *   gcc -O2 -std=c99 -I. -Itest -I../tools -Intt/<qset>
  * -DDISABLE_NAMESPACE=1 \
@@ -128,7 +128,7 @@ int main(void)
     memset(mut, 0xFF, sl);
     expect_reject("all-ones", mut, sl, msg, sizeof msg, pk);
 
-    /* ---- rANS-region mutations (K15): the bytes AFTER seedC are the rANS
+    /* ---- rANS-region mutations: the bytes AFTER seedC are the rANS
      * container (rlen + state + reserve/padding). At least 6 distinct
      * single/multi-byte mutations into the body -> decode-fail /
      * non-canonical state / support / re-encode mismatch -> REJECT. ----
@@ -164,7 +164,7 @@ int main(void)
                       pk);
     }
 
-    /* ---- hint-range mutation (K14): drive the decoded hint out of
+    /* ---- hint-range mutation: drive the decoded hint out of
      * [0,H_h). We flip high bits across the body region that holds the
      * hint encoding so a decoded value lands in the non-empty gap [H_h,
      * 2^d_h); the parser must RANGE-CHECK and REJECT, never reduce mod
@@ -177,7 +177,7 @@ int main(void)
             char nm[40];
             memcpy(mut, sig, sl);
             mut[off] = 0xFE; /* push the field high (toward >= H_h) */
-            snprintf(nm, sizeof nm, "hint-range@%zu(K14)", off);
+            snprintf(nm, sizeof nm, "hint-range@%zu", off);
             expect_reject(nm, mut, sl, msg, sizeof msg, pk);
         }
     }

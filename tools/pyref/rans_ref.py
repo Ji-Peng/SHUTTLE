@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""rans_ref.py -- SHUTTLE-aware rANS codec wrapper for the Python reference
-(P12, deliverable 2).
+"""rans_ref.py -- SHUTTLE-aware rANS codec wrapper for the Python reference.
 
-The byte-exact engine already lives in tools/rans.py (the P10 golden model
+The byte-exact engine already lives in tools/rans.py (the golden model
 the C ref/rans.c matches byte-for-byte, asserted by test_rans.c).  This
 module wraps it with the SHUTTLE block plan (Q0 ++ Qs ++ h, the logical
 order pack_sig uses) and the committed-table loader, so the Python sigEncode
@@ -65,7 +64,7 @@ def _selftest():
             com = encode(s, a, b, c)
             da, db, dc = decode(s, com, len(a), len(b), len(c))
             assert (da, db, dc) == (a, b, c), (s, "round-trip")
-            # re-encode equality (the SHUTTLE injectivity addition, K15)
+            # re-encode equality (the SHUTTLE injectivity addition)
             assert encode(s, da, db, dc) == com, (s, "re-encode")
             # negatives: trailing byte / truncation must reject
             for bad in (com + b"\x42", com[:-1]):

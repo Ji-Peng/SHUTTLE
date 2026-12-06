@@ -1,5 +1,5 @@
 /*
- * security_fault_injection.c -- fault/tamper robustness for SHUTTLE (P13 FAULT-1).
+ * security_fault_injection.c -- fault/tamper robustness for SHUTTLE.
  *
  * Inject bit-flips / byte corruptions into pk, sk, and sig and assert the
  * scheme handles every tampered/faulted input DETERMINISTICALLY: no crash, no

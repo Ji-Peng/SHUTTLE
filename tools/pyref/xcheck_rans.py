@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """xcheck_rans.py -- byte-exact cross-check of the SHUTTLE Python rANS codec
-(rans_ref) against the C shuttle_rans_encode on REAL response vectors (P12,
-deliverable 2).
+(rans_ref) against the C shuttle_rans_encode on REAL response vectors.
 
 For each set:
   1. Read the committed ref/test/rans_vectors_<set>.txt (model-distributed
      Q0/Qs/h symbols + the recorded golden com produced by tools/rans.py).
   2. Assert rans_ref.encode(symbols) == the recorded golden com  (Python ==
-     the P10 golden model).
+     the golden model).
   3. Build + run rans_oracle.c (the C shuttle_rans_encode) on the SAME
      vector and assert rans_ref.encode == the C output  (Python == C).
   4. Assert decode round-trip + re-encode equality (canonical-decode).

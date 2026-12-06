@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """xcheck_sampler.py -- sampler byte-schedule cross-check of the SHUTTLE
-Python reference against the C oracle (P12, deliverable 3).
+Python reference against the C oracle.
 
 Per set, builds + runs sampler_oracle.c and asserts:
   - sampler_sigma2 / cdt_scan96 : Python cdt_scan96 over the dumped 384-byte

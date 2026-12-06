@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """sampler_ref.py -- BaseSampler 96-bit CDT scan + SamplerU mirror for the
-SHUTTLE Python reference (P12, deliverable 3).
+SHUTTLE Python reference.
 
 Byte-exact to ref/sampler.c (cdt_scan96 / sampler_sigma2 / noise_magnitude_
 batch) and ref/sampler_u.c (sampler_u: 80-bit MSB-first CLZ exponent + 57-bit

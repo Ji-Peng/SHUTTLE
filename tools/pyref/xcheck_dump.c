@@ -1,6 +1,6 @@
 /*
  * xcheck_dump.c -- C-oracle byte dumper for the SHUTTLE Python reference
- * cross-check (P12, deliverable 2).
+ * cross-check.
  *
  * Emits, on FIXED seeded inputs, tagged hex lines for the deterministic
  * codec + math + DRNG layers, so the Python ref (tools/pyref/*.py) can

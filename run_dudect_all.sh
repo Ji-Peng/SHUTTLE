@@ -1,5 +1,5 @@
 #!/bin/sh
-# Whole-sign dudect timing gate (CT-4, HARD but SLOW). Loops
+# Whole-sign dudect timing gate (hard but slow). Loops
 # backend x mode, builds tools/dudect/dudect_sign.c against each backend's sign
 # sources and runs it with DUDECT_N samples (fixed-vs-random secret key). The
 # whole-sign t mixes the isochronous per-sample CT with the EXPECTED public
@@ -34,9 +34,9 @@ log ""
 # -count channel (the outer ||.||<=B_v loop iteration count, a function of
 # public/declassified quantities -- SECRET_PUBLIC_AUDIT IRS). dudect_sign labels
 # that case INVESTIGATE, not a hard fail. This runner records the evidence and
-# only hard-fails on a BUILD error; a real regression is a NEW large-t where the
-# isochronous primitives (owned by dudect_components + ct_scan) previously had
-# none. The integrator attributes any INVESTIGATE to the rejection channel.
+# only hard-fails on a BUILD error; a real regression is a large t on the
+# isochronous primitives, which dudect_components and ct_scan own. Any
+# INVESTIGATE is attributed to the rejection channel by the reviewer.
 rc_overall=0
 investigate=0
 for backend in $BACKENDS; do

@@ -1,6 +1,6 @@
 /*
  * sampler_oracle.c -- C-oracle dumper for the SHUTTLE sampler byte-schedule
- * cross-check (P12, deliverable 3).
+ * cross-check.
  *
  * Dumps, on FIXED inputs:
  *   - cdt_scan96 / sampler_sigma2 / noise_magnitude_batch outputs on a fixed

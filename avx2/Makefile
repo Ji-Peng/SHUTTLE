@@ -4,31 +4,20 @@
 #   make check           # build + run every test for every mode (assert exit 0)
 #   make check-kat       # build test_kat; assert recorded KAT (ref==avx2==avx512)
 #   make check-no-avx512 # objdump gate: NO zmm/EVEX/AVX-512 op leaked (pure AVX2)
-#   make    # force multi-way XOF continuation-squeeze; KAT unchanged
 #   make check-consts    # reproducibility/drift gate (params/bounds + vendored NTT)
-#   make sm3-test        # legacy SM3 N-way XOF/DRNG byte-exactness test
+#   make sm3-test        # SM3 8-way XOF/DRBG byte-exactness test vs the scalar ref
+#   make speed speed_txt profile profile_txt   # benchmarks
 #   make clean
 #
-# Shared algorithm/KAT source is SYMLINKED from ../ref (single source of truth;
-# materialized by ../tools/mklinks.sh).  At the byte-exactness milestone the
-# AVX2-specific REAL files here are ONLY: config.h (namespace tail), poly_ntt.c
-# (the SIMD NTT shim fork) + the per-mode vendored NTT asm in ./<qset>/, and the
-# AVX-only / N-way XOF files (symmetric_avx2.c, fips202x4.*, f1600x4.S,
-# auxfunc_avx2.*, drng_avx2.*).  EVERYTHING else -- including the would-be-fork
-# scalar sources (polyvec/sampler/irs/rounding/sign) and the NGCC infra
-# (SIG_AlgorithmInstance/KAT_SIG/drng/auxfunc) -- is symlinked scalar.
+# Shared scalar source is SYMLINKED from ../ref (single source of truth;
+# materialized by ../tools/mklinks.sh).  The real files here are the vector
+# forks (config.h, poly.c, poly_ntt.c, polyvec.c, sampler.c, irs.c,
+# rounding.c, packing.c, sign.c), the per-mode vendored NTT asm in
+# ./<qset>/, and the N-way XOF / SM3 kernels.  Every fork is byte-exact to
+# the scalar ref, so the avx2 KAT hash equals the ref hash.
 #
-# SIMD COVERAGE = NTT + XOF.  The sampler/sign/rounding/irs logic runs the
-# SCALAR code symlinked from ref; the SIMD perf kernels for those are a LATER
-# perf step.  Because the AVX NTT (poly_ntt.c via nttunpack) is byte-exact and
-# the symlinked scalar logic is identical to ref, the avx2 KAT hash EQUALS the
-# ref hash (the byte-exactness gate).
-#
-# Compile-time switches select the AVX2 code paths in the symlinked ref sources:
-#   USE_AVX2_NTT / USE_AVX2_SAMPLER / USE_AVX2_SHAKE4X  (set in CFLAGS below).
-# At the byte-exactness milestone only USE_AVX2_NTT routes a real fork
-# (poly_ntt.c); the SAMPLER/SHAKE4X kernels are a later perf step -- the scalar
-# bodies run until then.
+# Compile-time switches (set in CFLAGS below) select the AVX2 code paths:
+#   USE_AVX2_NTT / USE_AVX2_SAMPLER / USE_AVX2_SHAKE4X / USE_AVX2_XOF_NWAY.
 
 MODES ?= 128 256 512
 # Full ref test matrix (mirrors ref/Makefile TESTS) with the SCALAR-only NTT
@@ -69,10 +58,8 @@ else
 MODEFLAG =
 endif
 
-# XOF source list, MODE-dependent.  At the byte-exactness milestone the
-# symlinked scalar scheme code calls only the SCALAR xof128/256 primitives (the
-# N-way SIMD XOF kernels are a later perf step), so the XOF link set matches
-# ref exactly:
+# Scalar XOF source list, MODE-dependent (the N-way kernels are appended
+# separately as NWAY_XOF):
 #   SHA3_MODE : symmetric.c + the vendored scalar Keccak (fips202.c)
 #   NGCC_MODE : symmetric.c + the SM3 Hash-DRBG (../ref/drng.c + ../ref/auxfunc.c)
 # The KAT harness ALWAYS seeds via the SM3 Hash-DRBG (the fixed competition
@@ -153,10 +140,9 @@ QSET_512 = q59393n1024
 # check-consts to prove the vendored copies are reproducible.
 NTTGEN   = ../tools/ntt
 
-# Recorded canonical KAT hashes (shared: ref == avx2 == avx512; the whole point
-# of the byte-exactness milestone).  These are the SAME values the ref Makefile
-# records (see ref/Makefile KAT_<m>_<MODE>); byte-exactness is the gate.
-# Re-record in lock-step with ref on any output-changing diff.
+# Recorded canonical KAT hashes, shared by ref == avx2 == avx512 (the same
+# values as ref/Makefile KAT_<m>_<MODE>).  Re-record in lock-step with ref on
+# any output-changing diff.
 KAT_128_NGCC = 5738080608089552419
 KAT_256_NGCC = 11994596198700391923
 KAT_512_NGCC = 13519924310812802007
@@ -267,17 +253,16 @@ check-consts:
 	@rm -rf $(BINDIR)/ntt_regen
 	@echo "check-consts: params + AVX2 NTT constants reproducible"
 
-# Legacy SM3 N-way XOF/DRNG byte-exactness test (8-way AVX2 vs scalar ref).
-# Kept here so the existing capability is not lost.
+# SM3 N-way XOF/DRBG byte-exactness test (8-way AVX2 vs scalar ref).
 SM3_AVX2 := -mavx2 -mbmi2
 sm3-test:
 	@mkdir -p $(BINDIR)
 	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I. -I../ref \
-	   test_avx2.c auxfunc_avx2.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx2 2>/dev/null \
-	   && $(BINDIR)/sm3_test_avx2 || echo "sm3-test: build deferred (SM3 sources)"
+	   test_avx2.c auxfunc_avx2.c ../ref/auxfunc.c -o $(BINDIR)/sm3_test_avx2 \
+	   && $(BINDIR)/sm3_test_avx2
 	@$(CC) -O3 -std=c99 -Wall -Wextra $(SM3_AVX2) -I. -I../ref \
-	   test_drng_avx2.c drng_avx2.c auxfunc_avx2.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx2 2>/dev/null \
-	   && $(BINDIR)/sm3_test_drng_avx2 || echo "sm3-test(drng): build deferred (SM3 sources)"
+	   test_drng_avx2.c drng_avx2.c auxfunc_avx2.c sm3xof.c -o $(BINDIR)/sm3_test_drng_avx2 \
+	   && $(BINDIR)/sm3_test_drng_avx2
 
 # ===================================================================== #
 #  Speed / profile benchmarks (mirror the `all` per-mode build: $qs ->   #

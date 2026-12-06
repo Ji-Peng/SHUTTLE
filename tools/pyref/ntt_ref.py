@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ntt_ref.py -- complete negacyclic NTT mirror for the SHUTTLE Python
-reference (P12).  Byte/value-exact to ref/ntt/<qset>/ntt_ref.c.
+reference.  Byte/value-exact to ref/ntt/<qset>/ntt_ref.c.
 
 Complete NTT over Z_q[x]/(x^n+1): log2(n) butterfly levels then pointwise.
 16-bit Montgomery (R = 2^16).  ZMONT[k] = omega^{brv(k)} * R mod q where

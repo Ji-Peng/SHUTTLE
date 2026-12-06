@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """reduce_ref.py -- modular-reduction substrate mirror for the SHUTTLE Python
-reference (P12).  Byte/value-exact to ref/reduce.{h,c}.
+reference.  Byte/value-exact to ref/reduce.{h,c}.
 
 Two domains (mirror reduce.h):
   (1) uint16 Montgomery NTT core (R = 2^16, canonical [0,q)):
@@ -13,7 +13,7 @@ xcheck_reduce (driven by the test dumper).
 """
 from params import params
 
-BARRETT_SH = 46  # reduce.c (MS-C6: 46 not Lithium's 47, avoids uint64 overflow)
+BARRETT_SH = 46  # reduce.c (46, not 47, so the Barrett product never overflows uint64)
 
 
 class Reduce:

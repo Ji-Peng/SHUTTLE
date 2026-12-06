@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""m4_validate.py -- M4 empirical rANS validation for SHUTTLE (P12).
+"""m4_validate.py -- M4 empirical rANS validation for SHUTTLE.
 
 Signs N real messages with the C ref (rANS path), and for each parses the
 realized rANS com length (rlen) and the gathered Q0/Qs/h symbols.  Then:

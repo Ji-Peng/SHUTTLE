@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """params.py -- per-set / per-MODE constant table for the SHUTTLE Python
-reference (P12).  A pure mirror of ref/params.h + ref/reduce.h; every value
+reference.  A pure mirror of ref/params.h + ref/reduce.h; every value
 here carries the source-file provenance.  Integer-only.
 
 SHUTTLE_SETS = {128, 256, 512}.  Pull a set's dict via params(set_id).

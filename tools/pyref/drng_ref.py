@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""drng_ref.py -- SM3 Hash-DRBG mirror for the SHUTTLE Python reference (P12).
+"""drng_ref.py -- SM3 Hash-DRBG mirror for the SHUTTLE Python reference.
 Byte-exact to ref/drng.c (init_random_number / get_random_number).
 
 SEEDLEN = 55 (V/C/reseed_counter byte length).  OUTLEN = 32 (SM3 digest).

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """packing_ref.py -- byte primitives + scheme (de)serialization mirror for the
-SHUTTLE Python reference (P12).  Byte-exact to ref/packing.c.
+SHUTTLE Python reference.  Byte-exact to ref/packing.c.
 
 Conventions (packing.c):
   - integer_to_bytes / bytes_to_integer : little-endian.
@@ -175,7 +175,7 @@ class Pack:
             cur += p["POLYE_PACKEDBYTES"]
         return seedA, b, masterSeed, tr, s, ep, (-1 if fail else 0)
 
-    # --- commitment (EncodeCom, MS-A7 per-poly) ---
+    # --- commitment (EncodeCom, per-poly) ---
     def pack_com(self, comY_h, comY_0):
         """single-poly EncodeCom: PolyToBytes(comY_h, d_h) || PolyToBytes(
         comY_0, 1)."""
@@ -196,7 +196,7 @@ class Pack:
         return comY_h, comY_0, (-1 if fail else 0)
 
     def encode_com_vec(self, comY_h_vec, comY_0_vec):
-        """MS-A7 block order: all comY_h polys first, then all comY_0 polys.
+        """Block order: all comY_h polys first, then all comY_0 polys.
         This is the HashCh input (KAT-defining)."""
         p = self.p
         out = bytearray()
@@ -244,7 +244,7 @@ def _selftest():
         sA3, b3, ms3, tr3, s3, e3, rc = pk.unpack_sk(skb)
         assert rc == 0 and (sA3, b3, ms3, tr3, s3, e3) == \
             (seedA, b, ms, tr, ss, ep), (s, "sk")
-        # com round-trip + K14 range reject
+        # com round-trip + range reject
         wh = [rng.randrange(0, p["HH"]) for _ in range(p["N"])]
         w0 = [rng.randrange(0, 2) for _ in range(p["N"])]
         blob = pk.pack_com(wh, w0)

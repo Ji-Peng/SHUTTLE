@@ -1,5 +1,5 @@
 /*
- * dudect_sign.c -- whole-sign dudect timing harness for SHUTTLE (P13 CT-4).
+ * dudect_sign.c -- whole-sign dudect timing harness for SHUTTLE.
  *
  * Two input classes for the leakage hypothesis "signing time depends on the
  * secret key":
@@ -8,7 +8,7 @@
  * Message and message length are PUBLIC and identical across classes.
  *
  * IMPORTANT -- the EXPECTED rejection channel.  SHUTTLE signing has a PUBLIC
- * outer rejection loop (the norm test ||(z1,z2')||_2 <= B_v, P11); its
+ * outer rejection loop (the norm test ||(z1,z2')||_2 <= B_v); its
  * iteration count varies and is a function of public/declassified quantities
  * (the IRS inner sampler is rejection-FREE -- exactly tau transitions, fixed
  * 18*tau random bytes, see SECRET_PUBLIC_AUDIT IRS). The whole-sign t-statistic

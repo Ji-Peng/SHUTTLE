@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """run_pyref.py -- top-level self-test + cross-check runner for the SHUTTLE
-Python reference (P12).
+Python reference.
 
   python3 run_pyref.py --selftest      # run every module's own self-test
   python3 run_pyref.py --xcheck        # build+run the C-oracle byte-exact
