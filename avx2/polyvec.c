@@ -438,6 +438,45 @@ static size_t uniform_reject_block_avx2(uint16_t *dst, size_t *cnt,
     }
     return in;
 }
+
+/* uniform_reject_lane_avx2 -- accept the first `want` uniform coeffs of
+ * one ExpandA lane from its resident first slice `src` (`incap` whole
+ * candidates), 16 candidates per step, into dst[0..).
+ *
+ * A lane's outputs are its a_gen chunk followed by its A-hat chunk, so the
+ * lane is one run of `want` accepted candidates.  Only that prefix of the
+ * accepted stream is used: a step that overshoots `want` writes at most 15
+ * extra coeffs into the caller's slack (dst holds want + 16) and the
+ * stream is not read again.  The scan stops at the first step that
+ * reaches `want` or when fewer than 16 candidates remain; in the latter
+ * case every accepted coeff so far is part of the prefix and *consumed
+ * (a multiple of 16) is the exact cursor for the scalar continuation.
+ * Returns the number of coeffs written (>= want unless the slice ran
+ * short).  ExpandA output is public, so the accept masks may steer the
+ * store offsets. */
+static size_t uniform_reject_lane_avx2(uint16_t *dst, size_t want,
+                                       const uint8_t *src, size_t incap,
+                                       size_t *consumed)
+{
+    const uint32_t qmask = (1u << DQ_BITS) - 1u;
+    const __m256i maskv = _mm256_set1_epi16((short)qmask);
+    const __m256i qm1 = _mm256_set1_epi16((short)((uint16_t)Q - 1u));
+    size_t in = 0, cnt = 0;
+    while (cnt < want && in + 16 <= incap) {
+        __m256i f = _mm256_and_si256(
+            _mm256_loadu_si256((const __m256i *)(src + 2 * in)), maskv);
+        __m256i acc = _mm256_cmpeq_epi16(_mm256_min_epu16(f, qm1), f);
+        uint32_t good =
+            _pext_u32((uint32_t)_mm256_movemask_epi8(acc), 0x55555555u);
+        cnt += (size_t)compact8(dst + cnt, _mm256_castsi256_si128(f),
+                                good & 0xFFu);
+        cnt += (size_t)compact8(dst + cnt, _mm256_extracti128_si256(f, 1),
+                                (good >> 8) & 0xFFu);
+        in += 16;
+    }
+    *consumed = in;
+    return cnt;
+}
 #endif /* USE_AVX2_SAMPLER && __AVX2__ */
 
 /* Sample `count` uniform coeffs in [0,q) (ascending index) into `dst`.
@@ -548,8 +587,34 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 us[t].avail = EXPAND_A_FIRST_DRAW;
                 us[t].drawn = EXPAND_A_FIRST_DRAW;
                 us[t].ctx_ready = 0;
+#    if defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
+                {
+                    /* One accepted run per lane (a_gen chunk, then A-hat
+                     * chunk), 16 slack slots for the last step. */
+                    uint16_t lane[UNIFORM_LANE_COEFFS + 16];
+                    size_t used, got;
+                    _Static_assert(
+                        (size_t)EM * N / XOF_STREAMS +
+                                (size_t)EM * ELL * N / XOF_STREAMS ==
+                            UNIFORM_LANE_COEFFS,
+                        "lane run = a_gen chunk + A-hat chunk");
+                    got = uniform_reject_lane_avx2(
+                        lane, UNIFORM_LANE_COEFFS, us[t].buf,
+                        EXPAND_A_FIRST_DRAW / (size_t)BQ, &used);
+                    if (got < UNIFORM_LANE_COEFFS) {
+                        us[t].pos = used * (size_t)BQ;
+                        uniform_reject_chunk(&us[t], lane + got,
+                                             UNIFORM_LANE_COEFFS - got);
+                    }
+                    memcpy(abar + (size_t)t * wa, lane,
+                           wa * sizeof(uint16_t));
+                    memcpy(hbar + (size_t)t * wh, lane + wa,
+                           wh * sizeof(uint16_t));
+                }
+#    else
                 uniform_reject_chunk(&us[t], abar + (size_t)t * wa, wa);
                 uniform_reject_chunk(&us[t], hbar + (size_t)t * wh, wh);
+#    endif
             }
             free(us);
             return;
