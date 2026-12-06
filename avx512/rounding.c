@@ -559,8 +559,9 @@ static void compute_t_prof(poly *t, const poly16 *bh_i,
 #endif
 }
 
-void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
-                const poly16 Ahat[EM * ELL])
+void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
+                       const poly16 bhat[EM],
+                       const poly16 Ahat_native[EM * ELL])
 {
     struct {
         poly16 x0h;
@@ -570,15 +571,6 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
     } sec;
     int i, j;
     unsigned k;
-#ifdef SHUTTLE_ROUNDING_SIMD
-    const poly16 *bhat_n = bhat;
-    poly16 Ahat_n[EM * ELL];
-    for (i = 0; i < EM * ELL; ++i)
-        import_cached(&Ahat_n[i], &Ahat[i]);
-#else
-    const poly16 *bhat_n = bhat;
-    const poly16 *Ahat_n = Ahat;
-#endif
 
     {
         PROF_START(t_fwd);
@@ -595,7 +587,7 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
     }
 
     for (i = 0; i < EM; ++i) {
-        compute_t_prof(&sec.t, &bhat_n[i], Ahat_n, &sec.x0h, sec.xsh, i,
+        compute_t_prof(&sec.t, &bhat[i], Ahat_native, &sec.x0h, sec.xsh, i,
                        &sec.tbuf);
 #ifdef SHUTTLE_ROUNDING_SIMD
         {
@@ -642,6 +634,20 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
 #endif
     }
     shuttle_zeroize(&sec, sizeof(sec));
+}
+
+void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
+                const poly16 Ahat[EM * ELL])
+{
+#ifdef SHUTTLE_ROUNDING_SIMD
+    poly16 Ahat_n[EM * ELL];
+    int i;
+    for (i = 0; i < EM * ELL; ++i)
+        import_cached(&Ahat_n[i], &Ahat[i]);
+    mat_mul_2q_native(comY, yp, bhat, Ahat_n);
+#else
+    mat_mul_2q_native(comY, yp, bhat, Ahat);
+#endif
 }
 
 void mat_mul_z1_2q(poly comY_tilde[EM], const poly z1[Z1LEN],
@@ -800,6 +806,139 @@ void keygen_bproduct(poly b0[EM], const poly16 agen[EM],
         shuttle_zeroize(&th, sizeof(th));
     }
     shuttle_zeroize(shat, sizeof(shat));
+}
+
+int key_relation_ok_ntt(const poly16 bhat[EM],
+                        const poly16 Ahat_native[EM * ELL],
+                        const poly s[ELL], const poly ep[EM])
+{
+    struct {
+        poly16 shat[ELL];
+        poly16 ehat;
+        poly16 acc;
+        poly16 prod;
+    } sec;
+    uint32_t diff = 0;
+    int i, j;
+    unsigned k;
+
+#ifdef SHUTTLE_ROUNDING_SIMD
+    __m512i vdiff = _mm512_setzero_si512();
+    /* Forward-NTT (MONT * s_j mod q) into backend-native order so that
+     * pointwise Montgomery products Ahat_native[i][j] o shat[j] cancel
+     * R^-1 and match bhat_i - NTT(e'_i) without any inverse NTT. */
+    {
+        const __m512i vmont = _mm512_set1_epi32((int)MONT);
+#    if !SHUTTLE_NTT_SIGNED
+        const __m512i vq32 = _mm512_set1_epi32((int)Q);
+#    endif
+        for (j = 0; j < ELL; ++j) {
+            for (k = 0; k < N; k += 16) {
+                __m512i x = _mm512_mullo_epi32(
+                    _mm512_loadu_si512((const void *)&s[j].coeffs[k]),
+                    vmont);
+#    if SHUTTLE_NTT_SIGNED
+                simd_freeze_pack16(&sec.shat[j].coeffs[k], x);
+#    else
+                /* |s| <= BS_ENC = 9 => |s * MONT| < Q (256/512). */
+                x = _mm512_mask_add_epi32(x, _mm512_movepi32_mask(x), x,
+                                          vq32);
+                _mm256_storeu_si256((__m256i *)&sec.shat[j].coeffs[k],
+                                    _mm512_cvtepi32_epi16(x));
+#    endif
+            }
+            poly_ntt_simd(&sec.shat[j]);
+        }
+    }
+
+    for (i = 0; i < EM; ++i) {
+        /* |ep| <= BE_ENC <= 12 < Q: poly_to_ntt_dom_small does one masked
+         * +Q then poly_ntt_simd. */
+        poly_to_ntt_dom_small(&sec.ehat, &ep[i]);
+
+        for (j = 0; j < ELL; ++j) {
+            poly_pointwise_montgomery_simd(
+                &sec.prod, &Ahat_native[i * ELL + j], &sec.shat[j]);
+            simd_pw_canon(&sec.prod);
+            if (j == 0)
+                sec.acc = sec.prod;
+            else
+                poly16_add(&sec.acc, &sec.acc, &sec.prod);
+        }
+
+        /* Compare canonical [0, q) representatives of bhat[i] - ehat and
+         * acc. */
+#    if SHUTTLE_NTT_SIGNED
+        {
+            const __m512i vq32 = _mm512_set1_epi32((int)Q);
+            for (k = 0; k < N; k += 16) {
+                __m512i bv = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
+                    (const __m256i *)&bhat[i].coeffs[k]));
+                __m512i ev = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
+                    (const __m256i *)&sec.ehat.coeffs[k]));
+                __m512i rv = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                    (const __m256i *)&sec.acc.coeffs[k]));
+                __m512i lhs = simd_freeze(_mm512_sub_epi32(bv, ev));
+                rv = _mm512_mask_sub_epi32(
+                    rv, _mm512_cmpge_epi32_mask(rv, vq32), rv, vq32);
+                vdiff = _mm512_or_si512(vdiff, _mm512_xor_si512(lhs, rv));
+            }
+        }
+#    else
+        {
+            const __m512i vq16 = _mm512_set1_epi16((int16_t)(uint16_t)Q);
+            for (k = 0; k < N; k += 32) {
+                __m512i bv =
+                    _mm512_loadu_si512((const void *)&bhat[i].coeffs[k]);
+                __m512i ev =
+                    _mm512_loadu_si512((const void *)&sec.ehat.coeffs[k]);
+                __m512i rv =
+                    _mm512_loadu_si512((const void *)&sec.acc.coeffs[k]);
+                /* Unsigned [0, 65535] < 2*Q -> canonical [0, Q). */
+                bv = _mm512_mask_sub_epi16(
+                    bv, _mm512_cmpge_epu16_mask(bv, vq16), bv, vq16);
+                ev = _mm512_mask_sub_epi16(
+                    ev, _mm512_cmpge_epu16_mask(ev, vq16), ev, vq16);
+                rv = _mm512_mask_sub_epi16(
+                    rv, _mm512_cmpge_epu16_mask(rv, vq16), rv, vq16);
+                __mmask32 lt = _mm512_cmplt_epu16_mask(bv, ev);
+                __m512i lhs = _mm512_sub_epi16(bv, ev);
+                lhs = _mm512_mask_add_epi16(lhs, lt, lhs, vq16);
+                vdiff = _mm512_or_si512(vdiff, _mm512_xor_si512(lhs, rv));
+            }
+        }
+#    endif
+    }
+    diff = (uint32_t)_mm512_test_epi32_mask(vdiff, vdiff);
+#else
+    for (j = 0; j < ELL; ++j) {
+        for (k = 0; k < N; ++k)
+            sec.shat[j].coeffs[k] =
+                (uint16_t)freeze(s[j].coeffs[k] * (int32_t)MONT);
+        poly_ntt(&sec.shat[j]);
+    }
+    for (i = 0; i < EM; ++i) {
+        for (k = 0; k < N; ++k)
+            sec.ehat.coeffs[k] = (uint16_t)freeze(ep[i].coeffs[k]);
+        poly_ntt(&sec.ehat);
+        for (j = 0; j < ELL; ++j) {
+            if (j == 0)
+                poly_pointwise_montgomery(
+                    &sec.acc, &Ahat_native[i * ELL + 0], &sec.shat[0]);
+            else {
+                poly_pointwise_montgomery(
+                    &sec.prod, &Ahat_native[i * ELL + j], &sec.shat[j]);
+                poly16_add(&sec.acc, &sec.acc, &sec.prod);
+            }
+        }
+        for (k = 0; k < N; ++k) {
+            uint16_t lhs = subm16(bhat[i].coeffs[k], sec.ehat.coeffs[k]);
+            diff |= (uint32_t)(lhs ^ sec.acc.coeffs[k]);
+        }
+    }
+#endif
+    shuttle_zeroize(&sec, sizeof(sec));
+    return (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
 }
 
 /* ====================================================================== *

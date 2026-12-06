@@ -165,6 +165,12 @@ void roundB_update_s2(poly pkb[EM], poly ep[EM], const poly pkb0[EM],
 void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
                 const poly16 Ahat[EM * ELL]);
 
+/* Signer commitment when Ahat is already imported into backend-native NTT
+ * slot order (matching bhat from poly_ntt_cache). */
+void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
+                       const poly16 bhat[EM],
+                       const poly16 Ahat_native[EM * ELL]);
+
 /* Verifier commitment.  Computes comY_tilde in [0,2q) from z1 = (z0, zs)
  * (length Z1LEN = 1+ELL, NO e-block), the binary challenge c, and the
  * NARROWER matrix (NO 2*I_m block).  This fuses UseHint steps 1-2: the
@@ -195,6 +201,18 @@ void mat_mul_z1_2q(poly comY_tilde[EM], const poly z1[Z1LEN],
 void keygen_bproduct(poly b0[EM], const poly16 agen[EM],
                      const poly16 hAgen[EM * ELL], const poly s[ELL],
                      const poly e[EM]);
+
+/* NTT-domain KeyGen relation check: returns 1 iff
+ *   b == a_gen + A_gen * s + e' (mod q)
+ * by comparing canonical [0, q) representatives of
+ *   bhat_i - NTT(e'_i)   vs   sum_j Ahat_native[i][j] o NTT(R * s_j)
+ * coefficient-wise in constant time (no inverse NTT, no Ahat re-import).
+ * Inputs bhat[EM] = NTT((b - a_gen) mod q) and Ahat_native[EM*ELL] must
+ * both be in backend-native NTT order.  Zeroizes all secret temporaries.
+ */
+int key_relation_ok_ntt(const poly16 bhat[EM],
+                        const poly16 Ahat_native[EM * ELL],
+                        const poly s[ELL], const poly ep[EM]);
 
 /* ---------------------------------------------------------------------- *
  *  highbits / hint (alg:makehint, alg:usehint LIVE mod-q) *

@@ -112,6 +112,7 @@
 #if defined(USE_AVX2_NTT) || defined(USE_AVX512_NTT)
 #    define SHUTTLE_SIGN_SIMD 1
 #    include "simd_red.h"
+void poly_ntt_simd_import(poly16 *a);
 #endif
 
 /* Defensive cap on the retry loops.  IRS is rejection-free, so the only
@@ -758,21 +759,20 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #    endif
 #endif
 
-    /* Pre-loop: verify exact KeyGen relation b == a_gen + A_gen*s + e'
-     * (mod q) in constant time (reusing expanded agen/hAgen), then compute
-     * sk_tilde = StretchS(sk_full) and verify V in [BK_LOW_SQ, BK_SQ]. */
+    /* Pre-loop: import hAgen into backend-native NTT order ONCE (shared
+     * by the key-relation check and every signing commitment), verify
+     * exact KeyGen relation b == a_gen + A_gen*s + e' (mod q) in the NTT
+     * domain in constant time (no inverse NTT, no second Ahat import),
+     * then compute sk_tilde = StretchS(sk_full) and verify V in
+     * [BK_LOW_SQ, BK_SQ]. */
     {
-        poly b_chk[EM];
-        uint32_t diff = 0;
         int ok;
-        unsigned kk;
-        keygen_bproduct(b_chk, agen, hAgen, &sec.sk_full[1],
-                        &sec.sk_full[1 + ELL]);
-        for (j = 0; j < EM; ++j)
-            for (kk = 0; kk < N; ++kk)
-                diff |= (uint32_t)(b_chk[j].coeffs[kk] ^ b[j].coeffs[kk]);
-        shuttle_zeroize(b_chk, sizeof b_chk);
-        ok = (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
+#ifdef SHUTTLE_SIGN_SIMD
+        for (j = 0; j < EM * ELL; ++j)
+            poly_ntt_simd_import(&hAgen[j]);
+#endif
+        ok = key_relation_ok_ntt(bhat, hAgen, &sec.sk_full[1],
+                                 &sec.sk_full[1 + ELL]);
         SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
         if (!ok) {
             ret = -2;
@@ -874,7 +874,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         PROF_CTX(PC_OTHER);
         {
             PROF_START(t_cm);
-            mat_mul_2q(sec.comY, sec.yp, bhat, hAgen);
+            mat_mul_2q_native(sec.comY, sec.yp, bhat, hAgen);
             PROF_STOP(PT_COMMIT, t_cm);
         }
 

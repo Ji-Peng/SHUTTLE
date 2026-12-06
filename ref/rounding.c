@@ -326,6 +326,13 @@ void mat_mul_2q(poly comY[EM], const poly yp[KVEC], const poly16 bhat[EM],
     shuttle_zeroize(xsh, sizeof(xsh));
 }
 
+void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
+                       const poly16 bhat[EM],
+                       const poly16 Ahat_native[EM * ELL])
+{
+    mat_mul_2q(comY, yp, bhat, Ahat_native);
+}
+
 void mat_mul_z1_2q(poly comY_tilde[EM], const poly z1[Z1LEN],
                    const poly *c, const poly16 bhat[EM],
                    const poly16 Ahat[EM * ELL])
@@ -406,6 +413,47 @@ void keygen_bproduct(poly b0[EM], const poly16 agen[EM],
         shuttle_zeroize(&th, sizeof(th));
     }
     shuttle_zeroize(shat, sizeof(shat));
+}
+
+int key_relation_ok_ntt(const poly16 bhat[EM],
+                        const poly16 Ahat_native[EM * ELL],
+                        const poly s[ELL], const poly ep[EM])
+{
+    poly16 shat[ELL], ehat, acc, prod;
+    uint32_t diff = 0;
+    int i, j;
+    unsigned k;
+
+    for (j = 0; j < ELL; ++j) {
+        for (k = 0; k < N; ++k)
+            shat[j].coeffs[k] =
+                (uint16_t)freeze(s[j].coeffs[k] * (int32_t)MONT);
+        poly_ntt(&shat[j]);
+    }
+    for (i = 0; i < EM; ++i) {
+        for (k = 0; k < N; ++k)
+            ehat.coeffs[k] = (uint16_t)freeze(ep[i].coeffs[k]);
+        poly_ntt(&ehat);
+        for (j = 0; j < ELL; ++j) {
+            if (j == 0)
+                poly_pointwise_montgomery(&acc, &Ahat_native[i * ELL + 0],
+                                          &shat[0]);
+            else {
+                poly_pointwise_montgomery(&prod, &Ahat_native[i * ELL + j],
+                                          &shat[j]);
+                poly16_add(&acc, &acc, &prod);
+            }
+        }
+        for (k = 0; k < N; ++k) {
+            uint16_t lhs = subm16(bhat[i].coeffs[k], ehat.coeffs[k]);
+            diff |= (uint32_t)(lhs ^ acc.coeffs[k]);
+        }
+    }
+    shuttle_zeroize(shat, sizeof(shat));
+    shuttle_zeroize(&ehat, sizeof(ehat));
+    shuttle_zeroize(&acc, sizeof(acc));
+    shuttle_zeroize(&prod, sizeof(prod));
+    return (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
 }
 
 /* ====================================================================== *
