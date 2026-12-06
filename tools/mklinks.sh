@@ -60,7 +60,7 @@ is_fork() {
     # build/dir artifacts and the test dir are not symlinked file-by-file
     # (the per-qset NTT asm dirs q15361n256/ etc. are directories, skipped by
     # the `-f` regular-file test in link_into).
-    Makefile | out | test | explore | .gitignore | README.md) return 0 ;;
+    Makefile | out | test | .gitignore | README.md) return 0 ;;
     *) return 1 ;;
     esac
 }
