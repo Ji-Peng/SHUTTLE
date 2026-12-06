@@ -221,7 +221,7 @@ check-no-avx512:
 	@fail=0; \
 	for b in $(BINDIR)/*; do \
 	  [ -f "$$b" ] || continue; \
-	  hits=$$(objdump -d "$$b" 2>/dev/null | grep -iE '%zmm[0-9]|\{%k[0-7]\}|vpternlog|vpcompress|vpexpand|vpmadd52|vperm[ti]2[a-z]|kmov|kshift|kortest|kunpck|valign[dq]' || true); \
+	  hits=$$(objdump -d "$$b" 2>/dev/null | grep -iE '%zmm[0-9]|\{%k[0-7]\}|vpternlog|vpcompress|vpexpand|vpmadd52|vperm[ti]2[a-z]|[[:space:]](kmov|kshift|kortest|kunpck)|valign[dq]' || true); \
 	  if [ -n "$$hits" ]; then echo "  FAIL $$b:"; echo "$$hits" | head -3; fail=1; fi; \
 	done; \
 	[ $$fail -eq 0 ] && echo "check-no-avx512: pure AVX2 (no zmm/EVEX/AVX-512 op in any build object)" || { echo "check-no-avx512: AVX-512 LEAKED"; exit 1; }
