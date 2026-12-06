@@ -1057,14 +1057,18 @@ int pack_sig(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
 
     /* (1) Encode the self-delimiting rANS com region into a staging buffer
      * first so caller `sig` receives no partial bytes if encoding aborts
-     * with -2 (out of support or reserve overflow).  (z1, h) are already
-     * public signature outputs, so staging buffers hold no secret state.
-     */
+     * with -2 (out of support or reserve overflow).  On failure the signer
+     * restarts, so wipe the rejected candidate's staged symbols/bytes; on
+     * success they equal the public signature output. */
     sig_gather_symbols(z1, q0, qs);
     rc = shuttle_rans_encode(rbuf, &rlen, RANS_RESERVED_BYTES, q0, qs,
                              h[0].coeffs, SIG_NQ0, SIG_NQS, SIG_NH);
-    if (rc != 0)
+    if (rc != 0) {
+        shuttle_zeroize(q0, sizeof(q0));
+        shuttle_zeroize(qs, sizeof(qs));
+        shuttle_zeroize(rbuf, sizeof(rbuf));
         return -2;
+    }
 
     /* (2) Commit seedC verbatim prefix and rANS com region + zero pad. */
     memcpy(p, seedC, CHALLENGESEEDBYTES);
