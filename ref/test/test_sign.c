@@ -449,18 +449,23 @@ int main(void)
         }
     }
 
-    /* ---- (k) sk public-key / tr consistency check ---- */
+    /* ---- (k) sk public-key / tr / key-relation consistency check ---- */
     {
         uint8_t *sk_bad = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
         size_t sl = 0;
-        const size_t flip_offs[3] = {
+        const size_t s_off = (size_t)CRYPTO_PUBLICKEYBYTES +
+                             2u * (size_t)CHALLENGESEEDBYTES;
+        const size_t ep_off = s_off + (size_t)ELL * POLYS_PACKEDBYTES;
+        const size_t flip_offs[5] = {
             0,                 /* seedA */
             (size_t)SEEDBYTES, /* pkb */
             (size_t)CRYPTO_PUBLICKEYBYTES +
-                (size_t)CHALLENGESEEDBYTES /* cached tr */
+                (size_t)CHALLENGESEEDBYTES, /* cached tr */
+            s_off,                          /* secret s */
+            ep_off                          /* secret e' */
         };
         int k_fail = 0;
-        for (size_t t = 0; t < 3; ++t) {
+        for (size_t t = 0; t < 5; ++t) {
             memcpy(sk_bad, sk, CRYPTO_SECRETKEYBYTES);
             sk_bad[flip_offs[t]] ^= 0x01u;
             if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk_bad) !=
@@ -473,12 +478,32 @@ int main(void)
                 k_fail = 1;
             }
         }
+        /* Also flip individual bits across s and e' to verify even flips
+         * staying inside [BK_LOW_SQ, BK_SQ] are rejected with -2. */
+        for (size_t bit = 0; bit < 40; ++bit) {
+            size_t offs[2] = {s_off + (bit >> 3), ep_off + (bit >> 3)};
+            uint8_t mask = (uint8_t)(1u << (bit & 7u));
+            for (int w = 0; w < 2; ++w) {
+                memcpy(sk_bad, sk, CRYPTO_SECRETKEYBYTES);
+                sk_bad[offs[w]] ^= mask;
+                if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg,
+                                              sk_bad, rnd) != -2) {
+                    printf(
+                        "[k] FAIL: Sign accepted 1-bit %s flip (bit "
+                        "%zu)\n",
+                        w == 0 ? "s" : "e'", bit);
+                    k_fail = 1;
+                }
+            }
+        }
         shuttle_zeroize(sk_bad, CRYPTO_SECRETKEYBYTES);
         free(sk_bad);
         if (k_fail)
             fails++;
         else
-            printf("[k] sk HashPK(pk)==tr consistency check OK\n");
+            printf(
+                "[k] sk HashPK(pk)==tr & key-relation consistency check "
+                "OK\n");
     }
 
     /* ---- (l) Sign rejects sk with ||StretchS(1,s,e')||^2 outside

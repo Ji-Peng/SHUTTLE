@@ -771,9 +771,27 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #    endif
 #endif
 
-    /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant), and verify
-     * V = ||sk_tilde||^2 lies in KeyGen's [BK_LOW_SQ, BK_SQ] window once
-     * per signature before running any attempt. */
+    /* Pre-loop: verify exact KeyGen relation b == a_gen + A_gen*s + e'
+     * (mod q) in constant time (reusing expanded agen/hAgen), then compute
+     * sk_tilde = StretchS(sk_full) and verify V in [BK_LOW_SQ, BK_SQ]. */
+    {
+        poly b_chk[EM];
+        uint32_t diff = 0;
+        int ok;
+        unsigned kk;
+        keygen_bproduct(b_chk, agen, hAgen, &sec.sk_full[1],
+                        &sec.sk_full[1 + ELL]);
+        for (j = 0; j < EM; ++j)
+            for (kk = 0; kk < N; ++kk)
+                diff |= (uint32_t)(b_chk[j].coeffs[kk] ^ b[j].coeffs[kk]);
+        shuttle_zeroize(b_chk, sizeof b_chk);
+        ok = (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
+        SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
+        if (!ok) {
+            ret = -2;
+            goto cleanup;
+        }
+    }
     {
         int ok;
         PROF_START(t_st);

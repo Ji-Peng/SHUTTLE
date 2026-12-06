@@ -638,6 +638,26 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     }
     PROF_CTX(PC_SETUP);
 
+    /* Verify exact KeyGen relation b == a_gen + A_gen*s + e' (mod q) in
+     * constant time, reusing (agen, hAgen) expanded above. */
+    {
+        poly b_chk[EM];
+        uint32_t diff = 0;
+        int ok;
+        unsigned kk;
+        keygen_bproduct(b_chk, agen, hAgen, s, ep);
+        for (j = 0; j < EM; ++j)
+            for (kk = 0; kk < N; ++kk)
+                diff |= (uint32_t)(b_chk[j].coeffs[kk] ^ b[j].coeffs[kk]);
+        shuttle_zeroize(b_chk, sizeof b_chk);
+        ok = (int)(1u ^ (ct_barrier_u32((diff | (0u - diff)) >> 31) & 1u));
+        SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
+        if (!ok) {
+            ret = -2;
+            goto cleanup;
+        }
+    }
+
     /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06), streamed directly
      * without copying M onto the stack. */
     {

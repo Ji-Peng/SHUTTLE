@@ -220,6 +220,25 @@ class Shuttle:
         Ahat = [list(h) for h in hAgen]
         return bhat, Ahat
 
+    def _keygen_bproduct(self, agen, hAgen, s, e):
+        p = self.p
+        n, ELL, EM = p["N"], p["ELL"], p["EM"]
+        shat = [self.ntt.ntt([self.red.freeze(s[j][k]) for k in range(n)])
+                for j in range(ELL)]
+        b0 = []
+        for i in range(EM):
+            acc = None
+            for j in range(ELL):
+                prod = self.ntt.pointwise(hAgen[i * ELL + j], shat[j])
+                if acc is None:
+                    acc = prod
+                else:
+                    acc = [self.red.addm16(acc[k], prod[k]) for k in range(n)]
+            th = self.ntt.invntt_tomont(acc)
+            b0.append([self.red.freeze(agen[i][k] + th[k] + e[i][k])
+                       for k in range(n)])
+        return b0
+
     # ================================================================ #
     #  KeyGen (sign.c keygen_from_xi)                                  #
     # ================================================================ #
@@ -237,20 +256,7 @@ class Shuttle:
             agen, hAgen = self.expand_a(seedA)
             s, e = self.expand_s(seedsk)
             # Step 5: b0 = a_gen + iNTT(A_gen o NTT(s)) + e (mod q).
-            shat = [self.ntt.ntt([self.red.freeze(s[j][k]) for k in range(n)])
-                    for j in range(ELL)]
-            b0 = []
-            for i in range(EM):
-                acc = None
-                for j in range(ELL):
-                    prod = self.ntt.pointwise(hAgen[i * ELL + j], shat[j])
-                    if acc is None:
-                        acc = prod
-                    else:
-                        acc = [self.red.addm16(acc[k], prod[k]) for k in range(n)]
-                th = self.ntt.invntt_tomont(acc)
-                b0.append([self.red.freeze(agen[i][k] + th[k] + e[i][k])
-                           for k in range(n)])
+            b0 = self._keygen_bproduct(agen, hAgen, s, e)
             # Steps 6-9: b = RoundB(b0); e' = e + (b-b0) bmodpm q.
             b, ep = self.rnd.roundB_update_s2(b0, e)
             # Step 10: norm-window gate over StretchS(1, s, e').
@@ -284,6 +290,8 @@ class Shuttle:
         sk_full = [[1] + [0] * (n - 1)] + [list(s[j]) for j in range(ELL)] \
             + [list(ep[j]) for j in range(EM)]
         agen, hAgen = self.expand_a(seedA)
+        if self._keygen_bproduct(agen, hAgen, s, ep) != b:
+            raise ValueError("skDecode key-relation mismatch")
         bhat, Ahat = self._build_cached_matrix(b, agen, hAgen)
         # mu = HashMsg(0x06 || tr || M).
         mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
