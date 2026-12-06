@@ -648,11 +648,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
 
-    /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant). */
+    /* Pre-loop: sk_tilde = StretchS(sk_full) (loop-invariant), and verify
+     * V = ||sk_tilde||^2 lies in KeyGen's [BK_LOW_SQ, BK_SQ] window once
+     * per signature before running any attempt. */
     {
+        int ok;
         PROF_START(t_st);
         stretch_s(sk_tilde, sk_full);
+        ok = keygen_norm_ok(sk_tilde);
         PROF_STOP(PT_SETUP, t_st);
+        if (!ok) {
+            ret = -2;
+            goto cleanup;
+        }
     }
     PROF_CTX(PC_OTHER);
 

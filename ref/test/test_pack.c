@@ -406,6 +406,60 @@ static void test_negative(void)
             fail = 1;
     }
 
+    /* sk_decode rejects b1 >= ceil(q/alpha_b) across both SIMD body and
+     * scalar tail indices, matching unpack_pk. */
+    {
+        int rej_ok = 1;
+        const uint32_t ceilq = ((uint32_t)Q + ALPHA_B - 1) / ALPHA_B;
+        if ((1u << DB_BITS) <= ceilq) {
+            rej_ok = 0;
+        } else {
+            const unsigned probe_ks[4] = {0u, 7u, (unsigned)N - 8u,
+                                          (unsigned)N - 1u};
+            for (int t = 0; t < 200; ++t) {
+                uint8_t seedA[SEEDBYTES], seedA2[SEEDBYTES];
+                uint8_t mseed[CHALLENGESEEDBYTES],
+                    mseed2[CHALLENGESEEDBYTES];
+                uint8_t tr[CHALLENGESEEDBYTES], tr2[CHALLENGESEEDBYTES];
+                uint8_t sk[CRYPTO_SECRETKEYBYTES];
+                poly b[EM], b1[EM], b2[EM], s[ELL], s2[ELL], ep[EM],
+                    ep2[EM];
+                for (unsigned i = 0; i < SEEDBYTES; ++i)
+                    seedA[i] = (uint8_t)rng_u32();
+                for (unsigned i = 0; i < CHALLENGESEEDBYTES; ++i) {
+                    mseed[i] = (uint8_t)rng_u32();
+                    tr[i] = (uint8_t)rng_u32();
+                }
+                rand_b(b);
+                for (unsigned i = 0; i < (unsigned)ELL; ++i)
+                    for (unsigned k = 0; k < N; ++k)
+                        s[i].coeffs[k] =
+                            (int32_t)rng_range(2 * BS_ENC + 1) - BS_ENC;
+                for (unsigned i = 0; i < (unsigned)EM; ++i)
+                    for (unsigned k = 0; k < N; ++k)
+                        ep[i].coeffs[k] =
+                            (int32_t)rng_range(2 * BE_ENC + 1) - BE_ENC;
+                pack_sk(sk, seedA, b, mseed, tr, s, ep);
+                for (unsigned i = 0; i < (unsigned)EM; ++i)
+                    for (unsigned k = 0; k < N; ++k)
+                        b1[i].coeffs[k] =
+                            (int32_t)(b[i].coeffs[k] / ALPHA_B);
+                unsigned pi = (t < 4) ? (unsigned)(EM - 1) : rng_range(EM);
+                unsigned ki = (t < 4) ? probe_ks[t] : rng_range(N);
+                uint32_t gap = (1u << DB_BITS) - ceilq;
+                b1[pi].coeffs[ki] = (int32_t)(ceilq + rng_range(gap));
+                poly_to_bytes(
+                    sk + SEEDBYTES + (size_t)pi * POLYPK_PACKEDBYTES,
+                    &b1[pi], DB_BITS);
+                if (unpack_sk(seedA2, b2, mseed2, tr2, s2, ep2, sk) != -1)
+                    rej_ok = 0;
+            }
+        }
+        report("sk_decode REJECTS b1 >= ceil(q/ab)", rej_ok ? 0 : 1);
+        if (!rej_ok)
+            fail = 1;
+    }
+
     (void)fail;
 }
 

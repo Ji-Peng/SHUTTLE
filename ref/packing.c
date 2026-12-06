@@ -355,16 +355,15 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
     memcpy(seedA, sk + cur, SEEDBYTES);
     cur += SEEDBYTES;
 
-    /* (2) b/alpha_b -> rescale *alpha_b.  The sk is locally produced, so
-     * this is the trusted path; we still rescale via the shift.  (A
-     * malformed sk is a local-only fault; we do not range-check b here
-     * since the same bytes also appear in the pk which pk_decode does
-     * check.) */
+    /* (2) b/alpha_b -> range-check < ceil(q/alpha_b) like unpack_pk, then
+     * rescale *alpha_b. */
     for (i = 0; i < (unsigned)EM; ++i) {
         poly b1;
         bytes_to_poly(&b1, sk + cur, DB_BITS);
-        for (k = 0; k < N; ++k)
+        for (k = 0; k < N; ++k) {
+            fail |= ct_range_reject(b1.coeffs[k], 0, CEIL_Q_ALPHA_B - 1);
             b[i].coeffs[k] = b1.coeffs[k] << LOG2_ALPHA_B;
+        }
         cur += POLYPK_PACKEDBYTES;
     }
 

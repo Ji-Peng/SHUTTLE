@@ -750,6 +750,7 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
 
 #ifdef SHUTTLE_PACK_AVX512
     if (DB_BITS <= 15 && DS_BITS <= 15 && DE_BITS <= 15) {
+        const __m512i vhi_b = _mm512_set1_epi32(CEIL_Q_ALPHA_B - 1);
         const __m512i vbs = _mm512_set1_epi32((int)BS_ENC);
         const __m512i vhi_s = _mm512_set1_epi32((int)(2 * BS_ENC));
         const __m512i vbe = _mm512_set1_epi32((int)BE_ENC);
@@ -757,12 +758,15 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
         __mmask16 mfail = 0;
         __m512i lo, hi;
 
-        /* (2) b/alpha_b -> rescale *alpha_b directly into b[i]. */
+        /* (2) b/alpha_b -> range-check < ceil(q/alpha_b), rescale
+         * *alpha_b. */
         for (i = 0; i < (unsigned)EM; ++i) {
             const uint8_t *in = sk + cur;
             for (k = 0; k < N; k += 32u) {
                 unpack32_avx512(&lo, &hi, in + (k / 8u) * DB_BITS,
                                 DB_BITS);
+                mfail |= _mm512_cmpgt_epi32_mask(lo, vhi_b) |
+                         _mm512_cmpgt_epi32_mask(hi, vhi_b);
                 _mm512_storeu_si512((void *)&b[i].coeffs[k],
                                     _mm512_slli_epi32(lo, LOG2_ALPHA_B));
                 _mm512_storeu_si512((void *)&b[i].coeffs[k + 16],
@@ -819,6 +823,7 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
 #endif
 #ifdef SHUTTLE_PACK_SIMD
     if ((DB_BITS == 12 || DB_BITS == 14) && DS_BITS == 5 && DE_BITS == 5) {
+        const __m256i vhi_b = _mm256_set1_epi32(CEIL_Q_ALPHA_B - 1);
         const __m256i vbs = _mm256_set1_epi32((int)BS_ENC);
         const __m256i vhi_s = _mm256_set1_epi32((int)(2 * BS_ENC));
         const __m256i vbe = _mm256_set1_epi32((int)BE_ENC);
@@ -826,13 +831,16 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
         __m256i vfail = _mm256_setzero_si256();
         int32_t tail8[8];
 
-        /* (2) b/alpha_b -> rescale *alpha_b directly into b[i]. */
+        /* (2) b/alpha_b -> range-check < ceil(q/alpha_b), rescale
+         * *alpha_b. */
         for (i = 0; i < (unsigned)EM; ++i) {
             const uint8_t *in = sk + cur;
             for (k = 0; k + 16u <= N; k += 8u) {
                 __m256i u = (DB_BITS == 12)
                                 ? unpack_d12_vec8(in + (k / 8u) * 12u)
                                 : unpack_d14_vec8(in + (k / 8u) * 14u);
+                vfail =
+                    _mm256_or_si256(vfail, _mm256_cmpgt_epi32(u, vhi_b));
                 _mm256_storeu_si256((__m256i *)&b[i].coeffs[k],
                                     _mm256_slli_epi32(u, LOG2_ALPHA_B));
             }
@@ -840,8 +848,11 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
                 unsigned j;
                 unpack_group8(tail8, in + (k / 8u) * (unsigned)DB_BITS,
                               DB_BITS);
-                for (j = 0; j < 8u; ++j)
+                for (j = 0; j < 8u; ++j) {
+                    fail |=
+                        ct_range_reject(tail8[j], 0, CEIL_Q_ALPHA_B - 1);
                     b[i].coeffs[k + j] = tail8[j] << LOG2_ALPHA_B;
+                }
             }
             cur += POLYPK_PACKEDBYTES;
         }
@@ -910,12 +921,16 @@ int unpack_sk(uint8_t seedA[SEEDBYTES], poly b[EM],
     {
         poly t; /* scratch for decoded secret fields, wiped on return */
 
-        /* (2) b/alpha_b -> rescale *alpha_b. */
+        /* (2) b/alpha_b -> range-check < ceil(q/alpha_b), rescale
+         * *alpha_b. */
         for (i = 0; i < (unsigned)EM; ++i) {
             poly b1;
             bytes_to_poly(&b1, sk + cur, DB_BITS);
-            for (k = 0; k < N; ++k)
+            for (k = 0; k < N; ++k) {
+                fail |=
+                    ct_range_reject(b1.coeffs[k], 0, CEIL_Q_ALPHA_B - 1);
                 b[i].coeffs[k] = b1.coeffs[k] << LOG2_ALPHA_B;
+            }
             cur += POLYPK_PACKEDBYTES;
         }
 

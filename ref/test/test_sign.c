@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "api.h"
+#include "packing.h"
 #include "params.h"
 #include "rans.h" /* SIG_RAW_PACKED_BYTES / SIG_PACKED_BYTES */
 #include "zeroize.h"
@@ -465,6 +466,54 @@ int main(void)
             fails++;
         else
             printf("[k] sk HashPK(pk)==tr consistency check OK\n");
+    }
+
+    /* ---- (l) Sign rejects sk with ||StretchS(1,s,e')||^2 outside
+     *          [BK_LOW_SQ, BK_SQ] even when tr == HashPK(pk) ---- */
+    {
+        uint8_t *sk_bad = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
+        uint8_t seedA_u[SEEDBYTES];
+        uint8_t mseed_u[CHALLENGESEEDBYTES], tr_u[CHALLENGESEEDBYTES];
+        poly b_u[EM], s_u[ELL], ep_u[EM];
+        size_t sl = 0;
+        int l_fail = 0;
+        if (unpack_sk(seedA_u, b_u, mseed_u, tr_u, s_u, ep_u, sk) != 0) {
+            l_fail = 1;
+        } else {
+            /* Sub-window: s = 0, e' = 0 => V = ALPHA_1^2 < BK_LOW_SQ */
+            memset(s_u, 0, sizeof s_u);
+            memset(ep_u, 0, sizeof ep_u);
+            pack_sk(sk_bad, seedA_u, b_u, mseed_u, tr_u, s_u, ep_u);
+            if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk_bad) !=
+                    -2 ||
+                crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg,
+                                          sk_bad, rnd) != -2) {
+                printf(
+                    "[l] FAIL: Sign accepted sub-window V < BK_LOW_SQ\n");
+                l_fail = 1;
+            }
+            /* Super-window: |s| = 3 <= BS_ENC => V > BK_SQ */
+            for (int pi = 0; pi < ELL; ++pi)
+                for (unsigned kk = 0; kk < N; ++kk)
+                    s_u[pi].coeffs[kk] = 3;
+            pack_sk(sk_bad, seedA_u, b_u, mseed_u, tr_u, s_u, ep_u);
+            if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk_bad) !=
+                    -2 ||
+                crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg,
+                                          sk_bad, rnd) != -2) {
+                printf("[l] FAIL: Sign accepted super-window V > BK_SQ\n");
+                l_fail = 1;
+            }
+        }
+        shuttle_zeroize(sk_bad, CRYPTO_SECRETKEYBYTES);
+        shuttle_zeroize(mseed_u, sizeof mseed_u);
+        shuttle_zeroize(s_u, sizeof s_u);
+        shuttle_zeroize(ep_u, sizeof ep_u);
+        free(sk_bad);
+        if (l_fail)
+            fails++;
+        else
+            printf("[l] sk norm-window [BK_LOW_SQ, BK_SQ] check OK\n");
     }
 
     shuttle_zeroize(sk, CRYPTO_SECRETKEYBYTES);

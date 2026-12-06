@@ -139,18 +139,22 @@ class Pack:
     def unpack_sk(self, sk):
         p = self.p
         cur = 0
+        fail = 0
         seedA = bytes(sk[cur:cur + p["SEEDBYTES"]]); cur += p["SEEDBYTES"]
         sh = p["LOG2_ALPHA_B"]
         b = []
         for _ in range(p["EM"]):
             b1 = bytes_to_poly(sk[cur:cur + p["POLYPK_PACKEDBYTES"]],
                                p["DB_BITS"], p["N"])
-            b.append([v << sh for v in b1])
+            bi = []
+            for v in b1:
+                fail |= ct_range_reject(v, 0, p["CEIL_Q_ALPHA_B"] - 1)
+                bi.append(v << sh)
+            b.append(bi)
             cur += p["POLYPK_PACKEDBYTES"]
         cs = p["CHALLENGESEEDBYTES"]
         masterSeed = bytes(sk[cur:cur + cs]); cur += cs
         tr = bytes(sk[cur:cur + cs]); cur += cs
-        fail = 0
         s = []
         for _ in range(p["ELL"]):
             t = bytes_to_poly(sk[cur:cur + p["POLYS_PACKEDBYTES"]],

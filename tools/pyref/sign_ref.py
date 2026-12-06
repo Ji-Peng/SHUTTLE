@@ -287,6 +287,8 @@ class Shuttle:
         mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
                                p["CHALLENGESEEDBYTES"])
         sk_tilde = self.rnd.stretch_s(sk_full)
+        if not self.rnd.keygen_norm_ok(sk_tilde):
+            raise ValueError("skDecode norm outside [BK_LOW_SQ, BK_SQ]")
         kappa = 0
         for _ in range(1000):
             seedY = self.expand_signing_seeds(masterK, rnd, mu, kappa)
