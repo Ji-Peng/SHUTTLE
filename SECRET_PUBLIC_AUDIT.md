@@ -1,8 +1,8 @@
 # Secret/Public Audit Baseline (SHUTTLE-NGCC)
 
-This note is the secret/public classification baseline for SHUTTLE. Any future division, modulus, lookup, branch, gather allowlist, rejection-timing decision, or declassification in secret-handling code must cite one of the entries below, or extend this note in the same style, before the code change lands. It is the human-auditable source of truth that every `tools/ct_scan.py` allowlisted forbidden-instruction exemption points at.
+This note is the secret/public classification baseline for SHUTTLE. Any division, modulus, lookup, branch, gather allowlist, rejection-timing decision, or declassification in secret-handling code must cite one of the entries below, or extend this note in the same style, before the code change lands. It is the human-auditable source of truth that every `tools/ct_scan.py` allowlisted forbidden-instruction exemption points at.
 
-SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6`), the default XOF is the NGCC SM3 Hash-DRBG (a `XOF / DRNG` section, replacing a SHAKE-only path), and the core rejection sampler is the rejection-FREE Iterated Rejection Sampler (IRS), so the per-message iteration count is NOT a secret-dependent loop count (see the IRS section).
+SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6`), the default XOF is the NGCC SM3 Hash-DRBG (see the `XOF / DRNG` section), and the core rejection sampler is the rejection-FREE Iterated Rejection Sampler (IRS), so the per-message iteration count is NOT a secret-dependent loop count (see the IRS section).
 
 ## Classification Labels
 
@@ -16,7 +16,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 - The keygen seed `xi`, expanded sub-seeds, the master/key seed, the secret factors `f0`, `f`, `s0`, `e`, the assembled secret vector `s` (the `ELL` secret polys and `EM` secret error polys), the keygen 2-norm `nrm`, and the norm-window / invertibility retry state are `secret` until `pk` and `sk` are packed.
 - `seedA`, the expanded public matrix `A` (NTT domain), loop bounds, module dims (`ELL`, `EM`, `KVEC`), polynomial dimension `N`, and pack sizes are `public` or `public length`.
 - `b` and the canonical cached `bn` are `declassified` when packed into `pk` (`seedA || EM * POLYPK_PACKEDBYTES`) and copied into `sk`; after that point `bn` may be treated as public cached key material.
-- Keygen rejection timing (the `B_k' <= ||.||_2 <= B_k` norm-window gate, ~34/47/38 % accept per set) is deployment-classified as a **provisioning-time** retry, not a per-message side channel, but the arithmetic inside each attempt still follows `secret` rules (constant-time per attempt, accepted or not).
+- Keygen rejection timing (the `B_k' <= ||.||_2 <= B_k` norm-window gate) is deployment-classified as a **provisioning-time** retry, not a per-message side channel, but the arithmetic inside each attempt still follows `secret` rules (constant-time per attempt, accepted or not).
 
 ## Sign
 
@@ -33,15 +33,15 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 
 ## Sampler
 
-- Gaussian and noise sample values, sign bits, CDT decisions, ApproxExp acceptance values, refill state that depends on accepted samples, and the generated secret-key / signing vectors are `secret`.
-- XOF output block counts derived from fixed sampler batch sizes, initial refill sizes, lane counts, and mode constants are `public length`.
+- Gaussian and noise sample values, sign bits, CDT decisions, ApproxExp acceptance values, pool state that depends on accepted samples, and the generated secret-key / signing vectors are `secret`.
+- XOF output block counts derived from fixed sampler batch sizes, fixed squeeze sizes, lane counts, and mode constants are `public length`.
 - The 96-bit RCDT tables, the ApproxExp / ApproxLog polynomial tables, and the fixed distribution tables are `public`; indexes into them are allowed only through full scans (the branchless 96-bit `cdt_scan96` full-table scan + borrow-fold equality mask), fixed-lane SIMD selection, or documented constant-time table selection. SamplerU's `__builtin_clzll` (MSB-first bit extraction) lowers to `lzcnt`/`bsr` (NOT in the forbidden set) and consumes no float conversion (SHUTTLE is integer-only).
 
 ## IRS (see the "ISOCHRONY / LEAKAGE" notes in irs.h)
 
 - `seed_y`, the stretched secret `sk_tilde`, the IRS accumulator `t`, the state `V`, `ell`, and `flag`, the random bits from the IRS RNG, and the adjusted `z` values are `secret` until signature packing declassifies the accepted output.
 - The challenge weight `tau` (the support size), the polynomial dimension `N`, and the IRS loop trip count are `public length`.
-- **The IRS is rejection-FREE: RejectSample applies EXACTLY `tau` R-transitions per call and never aborts, so there is NO secret-dependent loop count and the SamplerU byte consumption is a fixed `18*tau` bytes (deterministic).** The single documented public-branch exception is the ascending-`j` `if (c[j])` test inside RejectSample: `c` is recomputed by the verifier from `seedC`, so the challenge support pattern is `public`; gating on `c[j]` reveals only the public challenge support, not secret data. The only timing observable in the whole signing path is the **outer** Sign-loop iteration count driven by the PUBLIC norm test `||(z1,z2')||_2 <= B_v` — that count is a function of public/declassified quantities. Any future shortcut in IRS rejection or coefficient adjustment must cite this section and prove it does not expose secret-dependent variable latency.
+- **The IRS is rejection-FREE: RejectSample applies EXACTLY `tau` R-transitions per call and never aborts, so there is NO secret-dependent loop count and the SamplerU byte consumption is a fixed `18*tau` bytes (deterministic).** The single documented public-branch exception is the ascending-`j` `if (c[j])` test inside RejectSample: `c` is recomputed by the verifier from `seedC`, so the challenge support pattern is `public`; gating on `c[j]` reveals only the public challenge support, not secret data. The only timing observable in the whole signing path is the **outer** Sign-loop iteration count driven by the PUBLIC norm test `||(z1,z2')||_2 <= B_v` — that count is a function of public/declassified quantities. Any shortcut in IRS rejection or coefficient adjustment must cite this section and prove it does not expose secret-dependent variable latency.
 
 ## Challenge
 
@@ -57,7 +57,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 
 ## Packing
 
-- Key packing treats the secret-key seed and the secret polynomials (`s`, `e'`) as `secret`; public-key bytes and the cached `bn` are `declassified` public-key material. The SHUTTLE `skEncode` layout is `seedA (SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b body) + masterSeed (CHALLENGESEEDBYTES) + tr (CHALLENGESEEDBYTES) + ELL*(secret s) + EM*(secret e')`, summing to `CRYPTO_SECRETKEYBYTES = 2288 / 3680 / 7104`.
+- Key packing treats the secret-key seed and the secret polynomials (`s`, `e'`) as `secret`; public-key bytes and the cached `bn` are `declassified` public-key material. The SHUTTLE `skEncode` layout is `seedA (SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b body) + masterSeed (CHALLENGESEEDBYTES) + tr (CHALLENGESEEDBYTES) + ELL*(secret s) + EM*(secret e')`, summing to `CRYPTO_SECRETKEYBYTES = 2192 / 3552 / 7104`.
 - Sign-side signature packing handles secret-derived `c`, `h`, and `z1` until the complete signature is emitted; zero padding is `declassified` and authenticated by verify.
 - Verify-side unpacking treats all signature bytes as attacker-controlled `public`; branches on malformed lengths, padding, rANS decode failure, the non-power-of-2 hint range (a decoded hint `>= H_h = 30/120/58` must REJECT, never `mod H_h`-wrap), and signature size are public parser behavior.
 
@@ -90,7 +90,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 | rnd/seed derivation order | KAT (deterministic SM3 DRBG) + diff-fuzz |
 | SamplerU MSB-first CLZ | ct_scan (no `cvtsi2sd`; `lzcnt`/`bsr` not forbidden) + KAT |
 | keygen kappa timing | provisioning-time classification (Keygen) + dudect-sign |
-| XOF refill cursor determinism | `check-refill` + KAT |
+| XOF squeeze schedule determinism | KAT + Python reference sign replay |
 | sampler bit-consumption | trace-KAT + KAT |
 | sign-bit fold | KAT + diff-fuzz |
 | SIMD == scalar byte-exact + division-free | KAT cross-backend equality + ct_scan (all 3 backends) + trace-KAT + diff-fuzz |

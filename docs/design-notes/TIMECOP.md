@@ -1,6 +1,6 @@
 # TIMECOP / Valgrind Variable-Latency Notes (SHUTTLE-NGCC)
 
-This note records the TIMECOP setup for SHUTTLE and its methodology. Patched Valgrind is **dynamic** confirmation of the KyberSlash variable-latency property; it complements, and does NOT replace, the **static** object-code constant-time scan (`ct_scan_matrix.sh` -> `tools/ct_scan.py`) and the statistical `dudect-sign` harness.
+This note describes the TIMECOP setup for SHUTTLE and its methodology. Patched Valgrind is **dynamic** confirmation of the KyberSlash variable-latency property; it complements, and does NOT replace, the **static** object-code constant-time scan (`ct_scan_matrix.sh` -> `tools/ct_scan.py`) and the statistical `dudect-sign` harness.
 
 The `ref` and `avx2` backends run under Valgrind; the `avx512` backend cannot (Valgrind 3.23 SIGILLs on EVEX/AVX-512/VBMI2) and is covered statically instead.
 
@@ -23,7 +23,7 @@ The patched Memcheck (KyberSlash `valgrind-varlat` patch) adds `--variable-laten
 - **`--undef-value-errors` must stay at its default (`yes`).** The variable-latency check is implemented on top of Memcheck's undefined-value instrumentation; `--undef-value-errors=no` silently disables it (tests nothing).
 - **`Memcheck:Cond` is suppressed; `Memcheck:Value` is not.** SHUTTLE's sampler / ApproxExp / ApproxLog / IRS / packing use branchless constant-time idioms (the 96-bit `cdt_scan96` full-table scan, masked selects, `ct_lt_u32` / `ct_sel_i32` / `ct_is_zero_u32`) that GCC `-O2`/`-O3` lowers to `cmov`/`setcc`. Memcheck reports each secret-conditioned `cmov` as `Conditional jump or move depends on uninitialised value` — a known false positive on constant-time code — so those are suppressed via `shuttle-ct.supp`. The patched Valgrind records a variable-latency hit as an `Err_Value` (same kind as a plain use-of-uninitialised value), so a blanket `Memcheck:Value` suppression would blind the gate; we keep `Memcheck:Value` un-suppressed and let the message-text grep isolate the variable-latency signal. Each smoke run saves the **unsuppressed** stderr as an audit artifact.
 
-## Smoke Taint Scope (SHUTTLE re-key)
+## Smoke Taint Scope
 
 `tools/dudect/timecop_smoke.c` marks the signing-secret region of the packed `sk` and the fresh signing randomness as undefined/secret; sampler and IRS inputs are tainted by propagation through the normal signing data flow. SHUTTLE's `skEncode` layout is
 
@@ -37,7 +37,7 @@ so the harness marks `masterSeed` and the trailing `ELL*(secret s) + EM*(secret 
 
 ## avx512 = SKIP (exit 3), not FAIL
 
-Valgrind 3.23's AVX-512 support is incomplete; it cannot decode the EVEX/VBMI2 instructions the backend emits (and `-march=native` even auto-vectorizes scalar Keccak/SM3 to AVX-512). The native binary runs fine, but under Valgrind the guest aborts with `SIGILL — Illegal opcode` before signing starts. This is a Valgrind limitation, not a code finding, and is not fixed by a newer Valgrind (AVX512IFMA/VBMI2 remain unsupported) — so `run_sign_smoke.sh --backend avx512` reports **SKIP** (exit 3). The avx512 no-variable-latency-division property is enforced statically: `tools/ct_scan.py` disassembles the avx512 objects across `-O3`/`-Os` and `gcc`/`clang`, and `make -C avx512 dudect-sign` (when wired) measures the avx512 signing path statistically with real `rdtsc`. SHUTTLE-512's avx512 superblock (`q59393n1024`) makes the SIGILL even more certain.
+Valgrind 3.23's AVX-512 support is incomplete; it cannot decode the EVEX/VBMI2 instructions the backend emits (and `-march=native` even auto-vectorizes scalar Keccak/SM3 to AVX-512). The native binary runs fine, but under Valgrind the guest aborts with `SIGILL — Illegal opcode` before signing starts. This is a Valgrind limitation, not a code finding, and is not fixed by a newer Valgrind (AVX512IFMA/VBMI2 remain unsupported) — so `run_sign_smoke.sh --backend avx512` reports **SKIP** (exit 3). The avx512 no-variable-latency-division property is enforced statically: `tools/ct_scan.py` disassembles the avx512 objects across `-O2`/`-O3`/`-Os` and `gcc`/`clang`, and `./run_dudect_all.sh` measures the avx512 signing path statistically with real `rdtsc`. SHUTTLE-512's avx512 superblock (`q59393n1024`) makes the SIGILL even more certain.
 
 ## Patch Sources
 
@@ -55,22 +55,9 @@ TIMECOP is an **optional, integrated** audit workflow:
 - It is wired in as an **opt-in**: `TIMECOP=1 ./run_tests.sh` appends `tools/timecop/run_all.sh` (ref + avx2 across all modes) after the standard gates.
 - The static object-code CT scan remains the mandatory owner of the no-variable-latency-division and no-secret-gather properties for **all** backends; the TIMECOP smoke is the dynamic cross-check for the backends Valgrind can run (`ref`, `avx2`).
 
-## Float-exp variant note
+## Build dependencies
 
-SHUTTLE is integer-only by default. There is **no opt-in float / IFMA exp path**: no `approx_exp_avx2.c` / `approx_exp_avx512ifma.c`, no `-DAVX2_EXP` / `-DAVX512IFMA_EXP`. Therefore `tools/ct_scan.py --include-optional` is a documented no-op (adds no variant), and the `check-kat-avx2exp` / `check-kat-avx512ifma` gates do not exist for SHUTTLE.
-
-## Environment
-
-Recorded on the machine where this harness was authored (2026-06-24).
-
-| Component | Value |
-|---|---|
-| OS | Ubuntu 22.04 (WSL2) |
-| Kernel | Linux 5.15.153.1-microsoft-standard-WSL2 |
-| Compilers | gcc 11.4.0, clang 14 |
-| ISA | AVX2 + AVX-512 present |
-
-Build dependencies for the patched Valgrind (`apt-get install`): `build-essential`, `automake`, `autoconf`, `libtool`, `libc6-dbg`, `pkg-config`.
+The patched Valgrind needs `build-essential`, `automake`, `autoconf`, `libtool`, `libc6-dbg` and `pkg-config`. SHUTTLE has no floating-point exp variant, so there is no optional build to cover beyond the default one.
 
 ## Result Report
 

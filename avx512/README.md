@@ -1,6 +1,6 @@
 # 16-way AVX512 SM3 / KDF-SM3 (pseudoXOF)
 
-The AVX-512 sibling of `../avx2`. Same design, twice the width: each call evaluates **16 independent SM3 instances at once** by packing one 32-bit SM3 word per lane of a 512-bit register. Output is **byte-identical** to the scalar reference (`../ref/auxfunc.c`) run 16 times.
+This note covers the SM3 kernels of the AVX-512 backend (`auxfunc_avx512.{c,h}`, `drng_avx512.{c,h}`); the backend as a whole is described in `../README.md` and `../BUILD.md`. Same design as `../avx2/README.md`, twice the width: each call evaluates **16 independent SM3 instances at once** by packing one 32-bit SM3 word per lane of a 512-bit register. Output is **byte-identical** to the scalar reference (`../ref/auxfunc.c`) run 16 times.
 
 ## API
 
@@ -19,7 +19,7 @@ int sm3hash_avx512(const unsigned char *const msg[16],
 
 ## Differences from the AVX2 build
 
-- **16×16 dword transpose.** A 64-byte block of each message is a single ZMM load; the 16 loads are transposed to the message words $W[0..15]$ by a four-stage `unpack32 → unpack64 → shuffle_i32x4 → shuffle_i32x4` sequence. The stage configuration and the resulting column order were verified against simulated intrinsic semantics before use.
+- **16×16 dword transpose.** A 64-byte block of each message is a single ZMM load; the 16 loads are transposed to the message words $W[0..15]$ by a four-stage `unpack32 → unpack64 → shuffle_i32x4 → shuffle_i32x4` sequence.
 - **`ternarylogic` boolean functions.** The XOR-of-three folds ($FF_1, GG_1, P_0, P_1$, and both message-expansion XORs) become a single `_mm512_ternarylogic_epi32` with immediate `0x96`; majority ($FF_2$) uses `0xE8`; $GG_2 = ((f\oplus g)\,\&\,e)\oplus g$ uses `0xCA`. The truth tables are derived in the source comments.
 - **Native rotate.** Rotations use `_mm512_rol_epi32` directly instead of the `slli | srli` pair.
 - **Digest extraction.** The 8 byte-swapped state words are split into their low (lanes 0–7) and high (lanes 8–15) 256-bit halves and transposed with two 8×8 routines — the digest size matches a 256-bit half exactly, so unlike a zero-padded 16×16 transpose nothing is computed and discarded.
@@ -33,12 +33,8 @@ The scalar trailing-block / counter / padding logic and the constant-prefix prec
 ## Build & test
 
 ```sh
-make test          # XOF (vs ../ref/auxfunc.c) + DRNG (vs ../ref/drng.c)
-make check-const   # audit SM3_T[]/SM3_IV[] against gen_sm3_const.py
+make sm3-test                      # XOF (vs ../ref/auxfunc.c) + DRBG XOF (vs ../ref/sm3xof.c)
+python3 gen_sm3_const.py --check   # audit SM3_T[]/SM3_IV[] in sm3_const.h
 ```
 
-`sm3_const.h` and `gen_sm3_const.py` are relative symlinks into `../avx2` (single source of truth for the SM3 constants). On an i7-11700K the small-message XOF case runs ~17–19× faster than 16 scalar calls; large messages are far faster thanks to the prefix precompute.
-
-## Requirements
-
-Needs `AVX512F`, `AVX512BW`, `AVX512DQ`, `AVX512VL` (the Makefile passes the matching `-m` flags). The i7-11700K (Rocket Lake) used for development has all of these.
+`sm3_const.h` and `gen_sm3_const.py` are relative symlinks into `../avx2` (single source of truth for the SM3 constants). The SM3 kernels need `AVX512F`, `AVX512BW`, `AVX512DQ` and `AVX512VL`; the full backend additionally needs `AVX512VBMI2` and `AVX512VNNI` (see `../BUILD.md`).

@@ -1,10 +1,8 @@
 # 8-way AVX2 SM3 / KDF-SM3 (pseudoXOF)
 
-Vectorised drop-in companions for the scalar auxiliary functions in `../ref/auxfunc.c`. Each call evaluates **8 independent SM3 instances at once** by packing one 32-bit SM3 word per lane of a 256-bit register. The output is **byte-identical** to running the scalar reference 8 times — this is what keeps the future signature scheme KAT-compatible regardless of which lane width actually runs.
+This note covers the SM3 kernels of the AVX2 backend; the backend as a whole is described in `../README.md` and `../BUILD.md`.
 
-## Why 8-way (and not, say, 4-way)
-
-SM3's state and message words are 32 bit. AVX2 holds eight 32-bit lanes per `__m256i`, so the natural width is 8. The design note in `agent/Prompts/SHUTTLE-Impl-Design.md` fixes the algorithm flow at an 8-way XOF on purpose: an 8-way batch is the common denominator that both AVX2 (one register) and a future AVX-512 8-of-16 path can serve without changing the pseudo-random byte sequence the signature consumes.
+`auxfunc_avx2.{c,h}` are vectorized companions of the scalar auxiliary functions in `../ref/auxfunc.c`. Each call evaluates **8 independent SM3 instances at once** by packing one 32-bit SM3 word per lane of a 256-bit register. SM3's state and message words are 32 bit and AVX2 holds eight 32-bit lanes per `__m256i`, so 8 is the natural width. The output is **byte-identical** to running the scalar reference 8 times, so the signature KAT does not depend on the lane width.
 
 ## API
 
@@ -38,7 +36,7 @@ void sm3xof_avx2_squeeze(sm3xof_ctx_avx2 *ctx,
 
 ## How it works
 
-- **Load + transpose.** A 64-byte block of each of the 8 messages is loaded as two 256-bit vectors and turned into the 16 message words $W[0..15]$ by an 8×8 dword transpose (`unpacklo/hi` + `permute2x128`) followed by a per-dword byte swap, because SM3 reads words big-endian. The transpose sequence was verified against simulated intrinsic semantics before being committed.
+- **Load + transpose.** A 64-byte block of each of the 8 messages is loaded as two 256-bit vectors and turned into the 16 message words $W[0..15]$ by an 8×8 dword transpose (`unpacklo/hi` + `permute2x128`) followed by a per-dword byte swap, because SM3 reads words big-endian.
 - **Rounds.** Message expansion and all 64 rounds are a direct lane-wise translation of the reference; rotations are synthesised as `slli | srli`.
 - **Constant-prefix precompute.** Because `msg` is identical across the $ct$ iterations, the complete 512-bit blocks that consist purely of message bits are compressed **once** into a cached state; only the trailing block(s) carrying $ct$ + padding are rebuilt per counter value. For a short seed (single block) this is a no-op; for multi-block messages it removes the reference's redundant re-hashing of the message prefix.
 - **Trailing block.** The counter insertion, `normalize`, the `0x80` padding bit and the 64-bit length field are reproduced with the **exact** byte arithmetic of `../ref/auxfunc.c` (including its length-encoding split), so the result is bit-for-bit equal even for non-byte-aligned message lengths.
@@ -46,11 +44,11 @@ void sm3xof_avx2_squeeze(sm3xof_ctx_avx2 *ctx,
 ## Build & test
 
 ```sh
-make test          # XOF (vs ../ref/auxfunc.c) + DRNG (vs ../ref/drng.c)
-make check-const   # re-derives SM3_T[]/SM3_IV[] from the spec and diffs the header
+make sm3-test                      # XOF (vs ../ref/auxfunc.c) + DRBG XOF (vs ../ref/sm3xof.c)
+python3 gen_sm3_const.py --check   # re-derive SM3_T[]/SM3_IV[] and diff sm3_const.h
 ```
 
-`make test` builds and runs two checkers. `test_avx2` compares `pseudoXOF_avx2` / `sm3hash_avx2` against the scalar reference across a sweep of message lengths (empty, sub-byte, byte-aligned, block-boundary, multi-block, and the two-final-block window where $\text{msg\_tail\_bits} > 415$) and output lengths, then prints cycle counts. `test_drng_avx2` drives 8 reference DRBG contexts and the 8-way context through the same instantiate + sequences of generate calls and checks both output and internal state. On an i7-11700K (Rocket Lake) the small-message XOF case is ~8× faster than 8 scalar calls (pure SIMD width) and large messages are much faster still thanks to the prefix precompute.
+`make sm3-test` builds and runs two checkers. `test_avx2` compares `pseudoXOF_avx2` / `sm3hash_avx2` against the scalar reference across a sweep of message lengths (empty, sub-byte, byte-aligned, block-boundary, multi-block, and the two-final-block window where $\text{msg\_tail\_bits} > 415$) and output lengths, then prints cycle counts. `test_drng_avx2` drives 8 reference DRBG XOF contexts and the 8-way context through the same instantiate + sequences of generate calls and checks both output and internal state.
 
 ## Auditable constants
 

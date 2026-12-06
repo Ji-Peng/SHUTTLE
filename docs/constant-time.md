@@ -1,6 +1,6 @@
-# SHUTTLE Constant-Time Implementation & Audit Forensics
+# SHUTTLE Constant-Time Implementation and Audit
 
-This document records the low-level constant-time implementation rules, per-kernel data-oblivious constructions, build-matrix verification details, and compiler/harness forensics extracted verbatim from the SHUTTLE specification (Section 4.4).
+This document records the low-level constant-time implementation rules, the per-kernel data-oblivious constructions, and the verification matrix of the SHUTTLE implementation (it follows Section 4.4 of the specification).
 
 ## 1. Backend Implementation Rules
 
@@ -15,7 +15,7 @@ Three classes of branch are public by design and are allowlisted after review:
 - The placement of an accepted candidate in the samplers, where rejection sampling makes the accepted values independent of the rejection pattern.
 - The parsing and encoding of public data (`ExpandA`, `SampleC`, the key and signature decoders, and the rANS encoder on the final response).
 
-## 2. Data-Oblivious Kernel Forensics
+## 2. Data-Oblivious Kernels
 
 ### Discrete-Gaussian Sampling (`SampleY` / `SampleDGauss`)
 - The wide coefficient is formed by the straight-line convolution `z = k*x + y` (a fixed multiply-add, no branch).
@@ -44,8 +44,8 @@ Three classes of branch are public by design and are allowlisted after review:
 - This is the precise countermeasure to the *Flush, Gauss, and Reload* cache attack on the BLISS CDT sampler, whose binary search touched a cache line determined by the secret sample.
 
 ### Bernoulli Evaluation (`ApproxExp`)
-- SHUTTLE is integer-only. `ApproxExp` uses no table, no branch, no division, and no floating point: it is a fully unrolled degree-8 Horner polynomial in a Q64 `__int128` accumulator followed by seven squarings (a fixed 15 multiplies) to realize the 128th power, with a certified worst-case relative error of `2^-54.49` and the degree/squaring count pinned by static assertions.
-- Because there is no data-dependent address and no compare-jump, the acceptance threshold is computed by the identical instruction stream for every `(x, y)`.
+- SHUTTLE is integer-only. `ApproxExp` uses no branch, no division, and no floating point. It splits the exponent by a fixed-point reciprocal multiply into a power of two `2^-n`, a table index `j` and a residual; fetches `T[j] = 2^(-j/16)` from the 16-entry table by a masked full scan; evaluates a degree-6 polynomial in the residual with 32x32->64 partial products; and applies `2^-n` by a shift. The certified worst-case relative error over all 9472 reachable inputs is `2^-56.57`.
+- Because the table fetch reads every entry and there is no compare-jump, the acceptance threshold is computed by the identical instruction stream and memory trace for every `(x, y)`.
 
 ### IRS Transition Test (`ApproxLog` / `SamplerU` / `RejectSample`)
 - The IRS is rejection-free: `RejectSample` applies exactly `tau` R-transitions per call and never aborts, so there is no secret-dependent loop count and `SamplerU` consumes a fixed `18 * tau` pseudorandom bytes drawn in a single bulk squeeze.
@@ -73,7 +73,7 @@ Three classes of branch are public by design and are allowlisted after review:
 - One hard rule is nonetheless enforced because rANS renormalization is a division acting on the symbol stream (the KyberSlash class): it must be a precomputed-reciprocal multiply, and the object-code scanner forbids *every* division mnemonic in the rANS translation unit with no allowlist exception.
 - Hint decoding range-checks each value into `[0, H_h)` and rejects out-of-range hints (never reduces `mod H_h`, which would forge a hint), accumulating the per-coefficient reject bits and branching once at the end.
 
-## 3. Multi-Tool Audit Matrix & Forensics
+## 3. Multi-Tool Audit Matrix
 
 Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3, -Os} x {ngcc, sha3}`.
 
@@ -93,7 +93,7 @@ Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3,
 - Covers `ref` and `avx2` across 72 build cells (`2 backends x 3 modes x 2 compilers x 3 opt levels x 2 hash modes`).
 - `avx512` is checked statically only because Valgrind cannot decode AVX-512 instructions; its kernels share the source structure of the `avx2` kernels.
 
-### Compiler & Object-Code Disassembly Forensics (`gcc -Os` `idiv`)
+### Object-Code Disassembly Scan
 - Source-level constant-time code is insufficient because `gcc -Os` re-emits a genuine hardware `idiv` for a divide-by-constant that `-O3` would lower to a reciprocal multiply.
 - The object-code forbidden-mnemonic scanner compiles every secret-handling translation unit (the samplers, the IRS, the rANS and packing code, the NTT and reduction layer, and the active XOF backend) across the entire matrix, disassembles them, and flags any instruction in:
   - variable-latency divide (`div`, `idiv`),
@@ -107,12 +107,9 @@ Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3,
 - Additionally, the scan fails on any conditional jump compiled from a barrier-protected select or from a source line marked as branch-free, on all three backends.
 - Result: zero flagged instructions in every secret object across the entire matrix. Because the branch check covers only marked code, discovery of new secret branches relies on the dynamic taint gate.
 
-### `dudect` Harness Post-Mortem
+### `dudect` Harness
 - The `dudect` harness applies Welch's `t`-test online over fixed-versus-random secret inputs, with a cropped-percentile family to suppress tail outliers.
-- **Harness artifact post-mortem:** Earlier SIMD-only `|t| = 10-26` readings were *harness artifacts* from class-correlated work executed before the timing window:
-  1. A buffer write triggering store-to-load-forwarding and 4K-aliasing penalties on wide loads.
-  2. Constant-folded fixed-class literals racing a modulo operation on the random class.
-- Pre-generating all inputs outside the timed loop removed both artifacts, after which every per-kernel cell passes (worst `|t| ~= 2.5`).
+- All inputs are pre-generated outside the timed loop. Class-correlated work before the timing window otherwise produces spurious `|t|` values on the SIMD kernels: a buffer write triggers store-to-load-forwarding and 4K-aliasing penalties on wide loads, and constant-folded fixed-class literals race a modulo operation on the random class. With pre-generated inputs every per-kernel cell passes (worst `|t| ~= 2.5`).
 - `dudect` is treated as a smoke test on a shared host; the taint gate and the object-code scan, not the `t`-statistic, are the authoritative gates.
 
 ### Cross-Backend Equivalence, Faults, Negative Parser, and Memory Safety
