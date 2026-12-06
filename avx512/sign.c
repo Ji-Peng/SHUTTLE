@@ -868,6 +868,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         if (exhausted)
             continue;
 
+        /* Mask lower-norm gate: require ||y'||^2 >= BY_LOW_SQ (honest
+         * failure probability <= 2^-128).  A failure indicates a faulted
+         * or truncated mask; wipe all secrets and abort without
+         * restarting. */
+        {
+            int ok = mask_norm_ok(sec.yp);
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
+            if (!ok) {
+                ret = -6;
+                goto cleanup;
+            }
+        }
+
         /* Steps e-g: commitment via the FULL matrix.  mat_mul_2q does
          *   bar_w = iNTT(A-hat o NTT(y')) mod q, then
          *   w = LiftToModTwoQ(bar_w, LSB(y'_0)*j), in [0,2q). */

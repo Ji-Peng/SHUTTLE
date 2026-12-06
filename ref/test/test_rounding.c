@@ -666,12 +666,12 @@ static void set_sqnorm(poly *v, unsigned len, int64_t target)
 {
     unsigned p, i;
     int64_t rem = target;
-    int32_t step = 90;
+    int32_t step = 1000;
     for (p = 0; p < len; ++p)
         for (i = 0; i < N; ++i)
             v[p].coeffs[i] = 0;
-    /* greedily place squares of small magnitudes (<= 90, well under q/2).
-     */
+    /* greedily place squares of small magnitudes (<= 1000, well under
+     * q/2). */
     p = 0;
     i = 0;
     while (rem > 0) {
@@ -746,6 +746,36 @@ static int test_norm(void)
         if (poly_array_sqnorm(v, KVEC) == BK_LOW_SQ - 1 &&
             keygen_norm_ok(v)) {
             printf("  [kn] nsq==BK_LOW_SQ-1 accepted\n");
+            fails++;
+        }
+    }
+
+    /* mask_norm_ok: lower bound BY_LOW_SQ inclusivity and zero/small
+     * mask rejection. */
+    {
+        poly v[KVEC];
+        /* all-zero mask : reject */
+        memset(v, 0, sizeof(v));
+        if (mask_norm_ok(v)) {
+            printf("  [mn] zero mask accepted\n");
+            fails++;
+        }
+        /* nsq == BY_LOW_SQ : accept */
+        set_sqnorm(v, KVEC, BY_LOW_SQ);
+        if (poly_array_sqnorm(v, KVEC) != BY_LOW_SQ) {
+            printf("  [mn] set_sqnorm failed to reach BY_LOW_SQ\n");
+            fails++;
+        } else if (!mask_norm_ok(v)) {
+            printf("  [mn] nsq==BY_LOW_SQ rejected\n");
+            fails++;
+        }
+        /* nsq == BY_LOW_SQ - 1 : reject */
+        set_sqnorm(v, KVEC, BY_LOW_SQ - 1);
+        if (poly_array_sqnorm(v, KVEC) != BY_LOW_SQ - 1) {
+            printf("  [mn] set_sqnorm failed to reach BY_LOW_SQ-1\n");
+            fails++;
+        } else if (mask_norm_ok(v)) {
+            printf("  [mn] nsq==BY_LOW_SQ-1 accepted\n");
             fails++;
         }
     }

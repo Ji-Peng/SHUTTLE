@@ -264,6 +264,10 @@ class Rounding:
         nsq = sum(self._poly_sqnorm(p) for p in stretched)
         return self.p["BK_LOW_SQ"] <= nsq <= self.p["BK_SQ"]
 
+    def mask_norm_ok(self, yp):
+        nsq = sum(self._poly_sqnorm(p) for p in yp)
+        return nsq >= self.p["BY_LOW_SQ"]
+
     def response_norm_ok(self, z1, z2p):
         nsq = sum(self._poly_sqnorm(p) for p in z1)
         nsq += sum(self._poly_sqnorm(p) for p in z2p)

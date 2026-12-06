@@ -200,14 +200,17 @@
 /* EXACT integer squared-norm thresholds (see tools/gen_bounds.py +
  * tools/log/bounds_derivation.txt).  Inclusive-gate rule:
  *   KeyGen accept iff BK_LOW_SQ <= norm_sq <= BK_SQ  (B_k' <= ||.|| <=
- * B_k) Sign/Verify accept iff norm_sq <= BV_SQ          (||.|| <= B_v,
+ * B_k) Sign mask check iff ||y'||^2 >= BY_LOW_SQ        (Chernoff <=
+ * 2^-130) Sign/Verify accept iff norm_sq <= BV_SQ          (||.|| <= B_v,
  * SHARED) SHUTTLE-128: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=87592,
- * BV_SQ=57229073 SHUTTLE-256: BK_LOW_SQ=85264 <= ||.||^2 <= BK_SQ=88411,
- * BV_SQ=105278065 SHUTTLE-512: BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=86024,
- * BV_SQ=526226165
+ * BV_SQ=57229073, BY_LOW_SQ=16501514 SHUTTLE-256: BK_LOW_SQ=85264 <=
+ * ||.||^2 <= BK_SQ=88411, BV_SQ=105278065, BY_LOW_SQ=41524851 SHUTTLE-512:
+ * BK_LOW_SQ=84100 <= ||.||^2 <= BK_SQ=86024, BV_SQ=526226165,
+ * BY_LOW_SQ=214220815
  */
 #if SHUTTLE_MODE == 128
-/* B_k = 295.96  B_k' = 290  B_v = 7564.99 */
+/* B_k = 295.96  B_k' = 290  B_v = 7564.99  BY_LOW_SQ (Chernoff <= 2^-130)
+ */
 #    define BK_SQ                                                        \
         INT64_C(87592) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
@@ -217,10 +220,14 @@
 #    define BV_SQ                                                       \
         INT64_C(57229073) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                              <= BV_SQ */
+#    define BY_LOW_SQ                                                \
+        INT64_C(16501514) /* Chernoff lower bound on ||y'||^2 (Pr <= \
+                             2^-130) */
 #endif
 
 #if SHUTTLE_MODE == 256
-/* B_k = 297.34  B_k' = 292  B_v = 10260.51 */
+/* B_k = 297.34  B_k' = 292  B_v = 10260.51  BY_LOW_SQ (Chernoff <= 2^-130)
+ */
 #    define BK_SQ                                                        \
         INT64_C(88411) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
@@ -230,10 +237,14 @@
 #    define BV_SQ                                                        \
         INT64_C(105278065) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                               <= BV_SQ */
+#    define BY_LOW_SQ                                                \
+        INT64_C(41524851) /* Chernoff lower bound on ||y'||^2 (Pr <= \
+                             2^-130) */
 #endif
 
 #if SHUTTLE_MODE == 512
-/* B_k = 293.30  B_k' = 290  B_v = 22939.62 */
+/* B_k = 293.30  B_k' = 290  B_v = 22939.62  BY_LOW_SQ (Chernoff <= 2^-130)
+ */
 #    define BK_SQ                                                        \
         INT64_C(86024) /* floor(B_k^2):  KeyGen upper, accept iff nsq <= \
                           BK_SQ */
@@ -243,6 +254,9 @@
 #    define BV_SQ                                                        \
         INT64_C(526226165) /* floor(B_v^2):  Sign+Verify, accept iff nsq \
                               <= BV_SQ */
+#    define BY_LOW_SQ                                                 \
+        INT64_C(214220815) /* Chernoff lower bound on ||y'||^2 (Pr <= \
+                              2^-130) */
 #endif
 /* @@AUTOGEN:bounds@@ END */
 

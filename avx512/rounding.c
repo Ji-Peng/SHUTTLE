@@ -956,6 +956,16 @@ int keygen_norm_ok(const poly stretched[KVEC])
     return ge_lo & le_hi;
 }
 
+int mask_norm_ok(const poly yp[KVEC])
+{
+    int64_t nsq = poly_array_sqnorm(yp, (unsigned)KVEC);
+    /* Mask lower-norm gate: accept iff ||y'||^2 >= BY_LOW_SQ.
+     * Both nsq >= 0 and BY_LOW_SQ > 0 are well below 2^62, so unsigned
+     * subtraction sets bit 63 iff nsq < BY_LOW_SQ. */
+    uint64_t diff = (uint64_t)nsq - (uint64_t)BY_LOW_SQ;
+    return (int)(1u ^ (ct_barrier_u32((uint32_t)(diff >> 63)) & 1u));
+}
+
 int response_norm_ok(const poly z1[Z1LEN], const poly z2p[EM])
 {
     int64_t nsq = poly_array_sqnorm(z1, (unsigned)Z1LEN);
