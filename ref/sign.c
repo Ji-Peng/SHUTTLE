@@ -597,24 +597,11 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             ret = -2;
             goto cleanup;
         }
-        /* Verify cached tr matches HashPK(seedA || pkb) stored in
-         * sk[0..pk) before using any decoded key material. */
-        _Static_assert(SEEDBYTES + (size_t)EM * POLYPK_PACKEDBYTES ==
-                           CRYPTO_PUBLICKEYBYTES,
-                       "sk prefix must match packed pk");
-        {
-            uint8_t tr_check[CHALLENGESEEDBYTES];
-            int ok;
-            hash_pk(tr_check, sk);
-            ok = ct_bytes_equal(tr, tr_check, CHALLENGESEEDBYTES);
-            shuttle_zeroize(tr_check, sizeof tr_check);
-            /* A tr mismatch reports a corrupted key, a public status. */
-            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
-            if (!ok) {
-                ret = -2;
-                goto cleanup;
-            }
-        }
+        /* Cached tr is NOT recomputed via HashPK(pk) on each signature:
+         * the key-relation check below binds (seedA, b, s, e') to the
+         * public key, and a fault in cached tr alone only alters mu,
+         * which in turn alters seed_y and the derived mask, yielding
+         * neither a differential signing pair nor a valid signature. */
 
         /* Pre-loop step 2: sk_full = [1, s, e']^T. */
         poly_set_one(&sk_full[0]);

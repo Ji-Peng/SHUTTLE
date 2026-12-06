@@ -20,7 +20,6 @@ from sampler_ref import cdt_scan96, rcdt_tables
 from gauss_ref import (noise_minibatch, sample_y_vec,
                        NOISE_MINIBATCH_RAND_BYTES)
 from irs_ref import IRS
-import hmac
 import math
 import xof_ref
 import rans_ref
@@ -283,9 +282,10 @@ class Shuttle:
         KVEC, Z1LEN = p["KVEC"], p["Z1LEN"]
         seedA, b, masterK, tr, s, ep, fail = self.pack.unpack_sk(sk)
         assert fail == 0, "skDecode failed"
-        tr_check = self.hash_pk(sk[:p["CRYPTO_PUBLICKEYBYTES"]])
-        if not hmac.compare_digest(bytes(tr_check), bytes(tr)):
-            raise ValueError("skDecode tr mismatch")
+        # Cached tr is not recomputed via HashPK(pk) on each signature: the
+        # key-relation check below binds (seedA, b, s, e') to pk, and a fault
+        # in tr alone only changes mu and hence seed_y/the derived mask,
+        # yielding neither a differential pair nor a valid signature.
         # sk_full = [1, s, e']^T
         sk_full = [[1] + [0] * (n - 1)] + [list(s[j]) for j in range(ELL)] \
             + [list(ep[j]) for j in range(EM)]

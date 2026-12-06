@@ -449,23 +449,24 @@ int main(void)
         }
     }
 
-    /* ---- (k) sk public-key / tr / key-relation consistency check ---- */
+    /* ---- (k) sk key-relation consistency and cached-tr fault check ----
+     */
     {
         uint8_t *sk_bad = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
         size_t sl = 0;
+        const size_t tr_off =
+            (size_t)CRYPTO_PUBLICKEYBYTES + (size_t)CHALLENGESEEDBYTES;
         const size_t s_off = (size_t)CRYPTO_PUBLICKEYBYTES +
                              2u * (size_t)CHALLENGESEEDBYTES;
         const size_t ep_off = s_off + (size_t)ELL * POLYS_PACKEDBYTES;
-        const size_t flip_offs[5] = {
+        const size_t flip_offs[4] = {
             0,                 /* seedA */
             (size_t)SEEDBYTES, /* pkb */
-            (size_t)CRYPTO_PUBLICKEYBYTES +
-                (size_t)CHALLENGESEEDBYTES, /* cached tr */
-            s_off,                          /* secret s */
-            ep_off                          /* secret e' */
+            s_off,             /* secret s */
+            ep_off             /* secret e' */
         };
         int k_fail = 0;
-        for (size_t t = 0; t < 5; ++t) {
+        for (size_t t = 0; t < 4; ++t) {
             memcpy(sk_bad, sk, CRYPTO_SECRETKEYBYTES);
             sk_bad[flip_offs[t]] ^= 0x01u;
             if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk_bad) !=
@@ -477,6 +478,19 @@ int main(void)
                     flip_offs[t]);
                 k_fail = 1;
             }
+        }
+        /* Flipping cached tr alone changes mu (and hence seed_y/mask)
+         * rather than failing with -2; the produced signature must NOT
+         * verify under pk. */
+        memcpy(sk_bad, sk, CRYPTO_SECRETKEYBYTES);
+        sk_bad[tr_off] ^= 0x01u;
+        if (crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg, sk_bad,
+                                      rnd) != 0 ||
+            crypto_sign_verify(sig, sl, msg, sizeof msg, pk) == 0) {
+            printf(
+                "[k] FAIL: cached-tr flip produced a verifying "
+                "signature or unexpected error\n");
+            k_fail = 1;
         }
         /* Also flip individual bits across s and e' to verify even flips
          * staying inside [BK_LOW_SQ, BK_SQ] are rejected with -2. */
@@ -502,12 +516,12 @@ int main(void)
             fails++;
         else
             printf(
-                "[k] sk HashPK(pk)==tr & key-relation consistency check "
+                "[k] sk key-relation consistency & cached-tr fault check "
                 "OK\n");
     }
 
     /* ---- (l) Sign rejects sk with ||StretchS(1,s,e')||^2 outside
-     *          [BK_LOW_SQ, BK_SQ] even when tr == HashPK(pk) ---- */
+     *          [BK_LOW_SQ, BK_SQ] ---- */
     {
         uint8_t *sk_bad = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
         uint8_t seedA_u[SEEDBYTES];
