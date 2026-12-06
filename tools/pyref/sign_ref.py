@@ -336,7 +336,7 @@ class Shuttle:
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
         Z1LEN = p["Z1LEN"]
         exp_len = self._sig_raw_len() if self.raw else self._sig_packed_len()
-        if len(sig) != exp_len:
+        if len(sig) != exp_len or len(pk) != p["CRYPTO_PUBLICKEYBYTES"]:
             return False
         seedA, b, rc = self.pack.unpack_pk(pk)
         if rc != 0:
@@ -560,8 +560,15 @@ _REF_RANS_H = _os.path.normpath(_os.path.join(
 
 
 def _selftest():
-    print("sign_ref.py: import OK (run xcheck_sign.py for the byte-exact "
-          "cross-check against the C oracle)")
+    for sha3 in (False, True):
+        st = Shuttle(128, sha3=sha3)
+        pk, sk = st.keygen(bytes(range(st.p["SECRETSEEDBYTES"])))
+        msg = b"SHUTTLE pyref pk-len selftest"
+        sig = st.sign(sk, msg, bytes(st.p["SEEDBYTES"]))
+        assert st.verify(pk, msg, sig) is True
+        for bad_pk in (b"", pk[:10], pk[:-1], pk + b"\x00", pk + b"\x00" * 4):
+            assert st.verify(bad_pk, msg, sig) is False, (sha3, len(bad_pk))
+    print("sign_ref.py: self-test OK (pk-length checks + sign/verify)")
     return 0
 
 

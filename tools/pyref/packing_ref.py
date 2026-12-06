@@ -104,6 +104,8 @@ class Pack:
 
     def unpack_pk(self, pk):
         p = self.p
+        if len(pk) != p["CRYPTO_PUBLICKEYBYTES"]:
+            return b"", [], -1
         seedA = bytes(pk[:p["SEEDBYTES"]])
         b = []
         fail = 0
@@ -138,6 +140,8 @@ class Pack:
 
     def unpack_sk(self, sk):
         p = self.p
+        if len(sk) != p["CRYPTO_SECRETKEYBYTES"]:
+            return b"", [], b"", b"", [], [], -1
         cur = 0
         fail = 0
         seedA = bytes(sk[cur:cur + p["SEEDBYTES"]]); cur += p["SEEDBYTES"]
@@ -236,6 +240,8 @@ def _selftest():
         pkb = pk.pack_pk(seedA, b)
         sA2, b2, rc = pk.unpack_pk(pkb)
         assert rc == 0 and sA2 == seedA and b2 == b, (s, "pk")
+        for bad_pk in (b"", pkb[:10], pkb[:-1], pkb + b"\x00"):
+            assert pk.unpack_pk(bad_pk)[2] == -1, (s, "bad_pk", len(bad_pk))
         # sk round-trip
         cs = p["CHALLENGESEEDBYTES"]
         ms = bytes(rng.randrange(256) for _ in range(cs))
@@ -248,6 +254,8 @@ def _selftest():
         sA3, b3, ms3, tr3, s3, e3, rc = pk.unpack_sk(skb)
         assert rc == 0 and (sA3, b3, ms3, tr3, s3, e3) == \
             (seedA, b, ms, tr, ss, ep), (s, "sk")
+        for bad_sk in (b"", skb[:10], skb[:-1], skb + b"\x00"):
+            assert pk.unpack_sk(bad_sk)[6] == -1, (s, "bad_sk", len(bad_sk))
         # com round-trip + range reject
         wh = [rng.randrange(0, p["HH"]) for _ in range(p["N"])]
         w0 = [rng.randrange(0, 2) for _ in range(p["N"])]
