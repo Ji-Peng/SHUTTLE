@@ -256,19 +256,9 @@ class Rounding:
             comY_tilde.append(ci)
         return comY_tilde
 
-    # ---- norm gates (centered sqnorm via poly_sqnorm window) ----
+    # ---- norm gates (exact integer sqnorm, no mod-q folding) ----
     def _poly_sqnorm(self, poly):
-        red = self.red
-        hi = (self.Q - 1) // 2
-        acc = 0
-        for x in poly:
-            r = red.reduce32(x)
-            if r > hi:
-                r -= self.Q
-            if r < -hi:
-                r += self.Q
-            acc += r * r
-        return acc
+        return sum(x * x for x in poly)
 
     def keygen_norm_ok(self, stretched):
         nsq = sum(self._poly_sqnorm(p) for p in stretched)

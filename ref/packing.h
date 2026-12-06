@@ -184,11 +184,24 @@ int unpack_com(poly *comY_h, poly *comY_0,
  *  guaranteed byte-for-byte equal to pack_sig(seedC, z1, hint).
  */
 
+/* Exact integer per-coefficient bound floor(sqrt(BV_SQ)) for z1 in the
+ * RAW signature test path: any valid signature has ||z1||_2^2 <= BV_SQ, so
+ * every valid coefficient satisfies |z1[i][k]| <= SIG_RAW_Z1_BOUND < q/2.
+ */
+#if SHUTTLE_MODE == 128
+#    define SIG_RAW_Z1_BOUND 7564
+#elif SHUTTLE_MODE == 256
+#    define SIG_RAW_Z1_BOUND 10260
+#elif SHUTTLE_MODE == 512
+#    define SIG_RAW_Z1_BOUND 22939
+#endif
+
 /* RAW (un-rANS'd) packers.  pack_sig_raw never fails. */
 void pack_sig_raw(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
                   const poly z1[Z1LEN], const poly h[EM]);
-/* unpack_sig_raw: range-checks each hint into [0,H_h); returns 0 on
- * success, -1 on an out-of-range hint (outputs zeroed on reject). */
+/* unpack_sig_raw: range-checks each z1 coeff into [-SIG_RAW_Z1_BOUND,
+ * SIG_RAW_Z1_BOUND] and each hint into [0,H_h); returns 0 on success, -1
+ * on any out-of-range coefficient (outputs zeroed on reject). */
 int unpack_sig_raw(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
                    poly h[EM], const uint8_t *sig);
 

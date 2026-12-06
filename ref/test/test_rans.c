@@ -378,6 +378,38 @@ static int test_raw(void)
         fail = 1;
     report("pack_sig_raw / unpack_sig_raw round-trip", fail);
 
+    /* range-reject negative: corrupt a z1 coeff outside
+     * [-SIG_RAW_Z1_BOUND, SIG_RAW_Z1_BOUND] (and +/-Q when it fits int16);
+     * unpack_sig_raw must reject. */
+    int z1_neg_fail = 0;
+    {
+        static const int32_t bad_vals[] = {
+            SIG_RAW_Z1_BOUND + 1, -(SIG_RAW_Z1_BOUND + 1), 32767, -32768};
+        for (size_t b = 0; b < sizeof(bad_vals) / sizeof(bad_vals[0]);
+             b++) {
+            int32_t saved = z1[0].coeffs[0];
+            z1[0].coeffs[0] = bad_vals[b];
+            pack_sig_raw(sig, seedC, z1, h);
+            if (unpack_sig_raw(seedCb, z1b, hb, sig) != -1)
+                z1_neg_fail = 1;
+            z1[0].coeffs[0] = saved;
+        }
+        if (Q <= 32767) {
+            int32_t saved = z1[1].coeffs[0];
+            z1[1].coeffs[0] = Q;
+            pack_sig_raw(sig, seedC, z1, h);
+            if (unpack_sig_raw(seedCb, z1b, hb, sig) != -1)
+                z1_neg_fail = 1;
+            z1[1].coeffs[0] = -Q;
+            pack_sig_raw(sig, seedC, z1, h);
+            if (unpack_sig_raw(seedCb, z1b, hb, sig) != -1)
+                z1_neg_fail = 1;
+            z1[1].coeffs[0] = saved;
+        }
+    }
+    report("RAW z1 range-check (|z1|>floor(sqrt(BV_SQ)) rejected)",
+           z1_neg_fail);
+
     /* range-reject negative: corrupt the FIRST hint field to a value in
      * [H_h, 2^d_h), which the d_h-bit pack can represent; unpack_sig_raw
      * must reject. */
@@ -389,7 +421,7 @@ static int test_raw(void)
             neg_fail = 1;
     }
     report("RAW hint range-check (h>=H_h rejected)", neg_fail);
-    return fail | neg_fail;
+    return fail | z1_neg_fail | neg_fail;
 }
 
 /* ---- (e) C-vs-Python byte-exactness (read recorded vector) ---- */

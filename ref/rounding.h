@@ -76,9 +76,9 @@ int32_t lift_to_mod2q_coeff(int32_t xbar, int32_t b);
  * of KVEC, NOT secret data -- compress_y/stretch_s branch on the block
  * index only, never on a coefficient value.
  *
- * CompressY = round-to-nearest, TIES UP toward +inf (shift-invariant; see the
- * translation-identity note below).  StretchS = exact integer multiply, NO
- * modular reduction. */
+ * CompressY = round-to-nearest, TIES UP toward +inf (shift-invariant; see
+ * the translation-identity note below).  StretchS = exact integer
+ * multiply, NO modular reduction. */
 void compress_y(poly out[KVEC], const poly in[KVEC]);
 void stretch_s(poly out[KVEC], const poly in[KVEC]);
 
@@ -106,13 +106,16 @@ void stretch_s(poly out[KVEC], const poly in[KVEC]);
  *   CompressY(StretchS(x))      = x
  *   CompressY(y + StretchS(x))  = CompressY(y) + x
  * hold for ALL divisors PRECISELY BECAUSE CompressY rounds half-UP (toward
- * +inf), which is shift-invariant: round((v + alpha*x)/alpha) = round(v/alpha)
- * + x for every integer x.  (Round-half-AWAY-from-zero is NOT shift-invariant
+ * +inf), which is shift-invariant: round((v + alpha*x)/alpha) =
+ * round(v/alpha)
+ * + x for every integer x.  (Round-half-AWAY-from-zero is NOT
+ * shift-invariant
  * -- at a tie the round direction depends on the sign -- and breaks the
- * identity whenever a divisor alpha is even, e.g. alpha_1=90/alpha_s=10 for
- * SHUTTLE-128, which silently made Sign reject ~81% of attempts at the B_v
- * gate.  See gen_rounding.py.)  This identity is what makes the verifier's
- * commitment reconstruction from z = CompressY(y) + sk*c' consistent in Sign.
+ * identity whenever a divisor alpha is even, e.g. alpha_1=90/alpha_s=10
+ * for SHUTTLE-128, which silently made Sign reject ~81% of attempts at the
+ * B_v gate.  See gen_rounding.py.)  This identity is what makes the
+ * verifier's commitment reconstruction from z = CompressY(y) + sk*c'
+ * consistent in Sign.
  * ======================================================================
  */
 
@@ -242,9 +245,9 @@ void recon_comY0p(poly *comY0p, const poly *z0, const poly *c);
  * ----------------------------------------------------------------------
  */
 
-/* int64 centered squared L2 of a `len`-long poly array (each coeff
- * centered mod q before squaring; for the StretchS / response coeffs this
- * centering is a no-op since they are already small/centered). */
+/* int64 exact squared L2 of a `len`-long poly array (no mod-q folding;
+ * each |c_k| is clamped at 32767 so arbitrary int32 inputs never
+ * overflow int64). */
 int64_t poly_array_sqnorm(const poly *v, unsigned int len);
 
 /* KeyGen window: returns 1 iff BK_LOW_SQ <= ||StretchS(1,s,e')||^2 <=
@@ -259,23 +262,18 @@ int response_norm_ok(const poly z1[Z1LEN], const poly z2p[EM]);
 /* ====================================================================== *
  *  Norm int64-overflow analysis *
  * ====================================================================== *
- * poly_array_sqnorm accumulates sum_k c_k^2 over all polys in int64.
+ * poly_array_sqnorm accumulates sum_k min(|c_k|, 32767)^2 over all polys
+ * in int64 with no modular reduction.
  *
  * (a) KeyGen window: input StretchS(1,s,e'), per-coeff |.| <= alpha_e*
- *     B_{e,enc} <= 60 (worst 256), so per-coeff square <= 3600; over <=
- *     KVEC*n <= 3072 coeffs the sum <= ~1.1e7 -- but the ACTUAL norm is
- *     ~B_k^2 ~ 88000 (the accept window is a thin band).  Far below 2^63.
+ *     B_{e,enc} <= 60 (worst 256), so clamping is a no-op and the sum is
+ *     exact.
  *
- * (b) Sign/Verify gate ||(z1,z2')||^2 <= B_v^2 ~ 6.3e8.  The VERIFIER sees
- *     attacker-chosen z, so the bound must hold over ALL int32 coeffs that
- *     survive sigDecode's per-coeff range checks.  With each z coeff
- *     bounded to its modelled support (~2^15), c_k^2 < 2^30, and over <=
- *     (1+ELL+EM)*n = 6144 coeffs the sum < 2^43 -- no int64 overflow.
- *     OVERFLOW GUARD: even at the full int32 range |c_k| < 2^31 a single
- *     c_k^2 < 2^62 and a few terms would overflow int64; the
- * implementation therefore RELIES on sigDecode's per-coeff range bound to
- * keep the running sum < 2^53.  The
- * norm gate is NOT a substitute for the decode-side range checks.
+ * (b) Sign/Verify gate ||(z1,z2')||^2 <= B_v^2 ~ 5.26e8.  Since
+ *     32767^2 = 1073676289 > BV_SQ in all parameter sets, any single
+ *     coordinate with |c_k| >= 32768 already forces the sum strictly above
+ *     BV_SQ, while the total over <= (1+ELL+EM)*n = 7168 coeffs is at most
+ *     7.7e12 << 2^63-1, so arbitrary int32 inputs can never overflow.
  *
  * Inclusivity: Sign rejects on strict `> B_v` => response_norm_ok
  * returns 1 iff sqnorm <= BV_SQ; Verify accepts on `<=` -- same boundary.

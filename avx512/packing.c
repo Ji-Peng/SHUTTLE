@@ -1088,6 +1088,11 @@ void pack_sig_raw(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
 int unpack_sig_raw(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
                    poly h[EM], const uint8_t *sig)
 {
+    _Static_assert(
+        (int64_t)SIG_RAW_Z1_BOUND * SIG_RAW_Z1_BOUND <= BV_SQ &&
+            (int64_t)(SIG_RAW_Z1_BOUND + 1) * (SIG_RAW_Z1_BOUND + 1) >
+                BV_SQ,
+        "SIG_RAW_Z1_BOUND must equal floor(sqrt(BV_SQ))");
     const uint8_t *p = sig;
     int i, k;
     uint32_t fail = 0;
@@ -1097,7 +1102,10 @@ int unpack_sig_raw(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],
         for (k = 0; k < N; k++) {
             uint16_t u =
                 (uint16_t)p[2 * k] | ((uint16_t)p[2 * k + 1] << 8);
-            z1[i].coeffs[k] = (int32_t)(int16_t)u;
+            int32_t v = (int32_t)(int16_t)u;
+            z1[i].coeffs[k] = v;
+            fail |= ct_range_reject(v, -(int32_t)SIG_RAW_Z1_BOUND,
+                                    (int32_t)SIG_RAW_Z1_BOUND);
         }
         p += SIG_RAW_Z1_PACKEDBYTES;
     }

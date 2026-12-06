@@ -354,11 +354,12 @@ static inline int64_t simd_sign_hint_z2p_poly(
     return _mm512_reduce_add_epi64(acc);
 }
 
-/* Squared norm of the signer's z1 (Z1LEN polys): by the signer bounds
- * every coefficient is already its centered representative mod q and
- * fits int16, so the squares are summed directly. */
+/* Exact integer squared norm of z1 (Z1LEN polys) with |c_k| clamped at
+ * 32767 (32767^2 > BV_SQ across all modes) so arbitrary int32 inputs
+ * cannot overflow vpmaddwd or int64. */
 static inline int64_t simd_sign_sqnorm_z1(const poly *z1)
 {
+    const __m512i vcap = _mm512_set1_epi32(32767);
     const __m512i vmask32 = _mm512_set1_epi64(0xFFFFFFFFLL);
     __m512i acc = _mm512_setzero_si512();
     unsigned p, k;
@@ -368,7 +369,9 @@ static inline int64_t simd_sign_sqnorm_z1(const poly *z1)
                 _mm512_loadu_si512((const void *)&z1[p].coeffs[k]);
             __m512i c1 =
                 _mm512_loadu_si512((const void *)&z1[p].coeffs[k + 16]);
-            __m512i r16 = _mm512_packs_epi32(c0, c1);
+            __m512i r0 = _mm512_min_epu32(_mm512_abs_epi32(c0), vcap);
+            __m512i r1 = _mm512_min_epu32(_mm512_abs_epi32(c1), vcap);
+            __m512i r16 = _mm512_packs_epi32(r0, r1);
             __m512i sq = _mm512_madd_epi16(r16, r16);
             acc = _mm512_add_epi64(
                 acc, _mm512_add_epi64(_mm512_and_si512(sq, vmask32),

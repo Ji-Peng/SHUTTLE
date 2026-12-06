@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ct.h"
 #include "params.h"
 #include "reduce.h"
 
@@ -63,32 +64,30 @@ void poly16_add(poly16 *c, const poly16 *a, const poly16 *b)
 /*************************************************
  * Name:        poly_sqnorm
  *
- * Description: Centered squared L2 norm of a, accumulated in int64.
- *              Each coeff is centered mod q to the representative in
- *              (-q/2, q/2] before squaring (so the result is the scheme's
- *              geometric norm for ANY input representative).  int64 cannot
- *              overflow: N*(q/2)^2 <= 1024*30721^2 ~ 9.66e11 << 2^63.
- *
- *              The centering is done division-free: reduce32 lands the
- *coeff in (-q, q), then a single masked add/subtract of q folds it into
- *the centered window.  No branch on the coeff value.
+ * Description: Exact integer squared L2 norm of a, accumulated in int64
+ *              with no modular reduction.  Each |a[i]| is clamped in
+ *              constant time to 32767 (32767^2 > BV_SQ in all modes) so
+ *              arbitrary int32 inputs never overflow int64 and scalar /
+ *              SIMD backends agree bit-for-bit.
  **************************************************/
 int64_t poly_sqnorm(const poly *a)
 {
 #ifdef SHUTTLE_POLY_SIMD
-    /* 16 coeffs / iteration: center mod q into [-(q-1)/2, (q-1)/2] (fits
-     * signed int16 since (q-1)/2 <= 30720 < 2^15), pack two ymm into 16
-     * int16, square-and-add adjacent pairs via vpmaddwd (each pair sum <=
-     * 2*30720^2 < 2^31, no signed int32 overflow), then widen to int64. */
+    /* 16 coeffs / iteration: unsigned |c_k| clamped to [0, 32767] via
+     * vpabsd + vpminud (handles INT32_MIN = 0x80000000 -> 32767 without
+     * UB), packed into 16 non-negative int16 lanes, squared and pairwise
+     * summed via vpmaddwd (2*32767^2 = 2147352578 < INT32_MAX, no signed
+     * 32-bit overflow), then widened to int64. */
     __m256i acc = _mm256_setzero_si256();
+    const __m256i vcap = _mm256_set1_epi32(32767);
     const __m256i vmask32 = _mm256_set1_epi64x(0xFFFFFFFFLL);
     unsigned k;
     for (k = 0; k < N; k += 16) {
         __m256i c0 = _mm256_loadu_si256((const __m256i *)&a->coeffs[k]);
         __m256i c1 =
             _mm256_loadu_si256((const __m256i *)&a->coeffs[k + 8]);
-        __m256i r0 = simd_bmodpm_q(c0);
-        __m256i r1 = simd_bmodpm_q(c1);
+        __m256i r0 = _mm256_min_epu32(_mm256_abs_epi32(c0), vcap);
+        __m256i r1 = _mm256_min_epu32(_mm256_abs_epi32(c1), vcap);
         __m256i r16 = _mm256_packs_epi32(r0, r1);
         __m256i sq = _mm256_madd_epi16(r16, r16);
         __m256i lo = _mm256_and_si256(sq, vmask32);
@@ -100,20 +99,12 @@ int64_t poly_sqnorm(const poly *a)
     int64_t acc = 0;
     unsigned i;
     for (i = 0; i < N; ++i) {
-        /* r in (-q, q) */
-        int32_t r = reduce32(a->coeffs[i]);
-        /* Fold into the centered window (-q/2, q/2].  For the centered
-         * representative we want r in (-(q-1)/2 .. (q-1)/2] (q is odd for
-         * all three sets).  If r > q/2 subtract q; if r <= -q/2 add q.
-         * Branchless via sign-extended comparisons. */
-        int32_t hi = (int32_t)((Q - 1) / 2); /* q is odd: (q-1)/2 */
-        /* if r > hi : r -= q  (mask = -1 when r > hi) */
-        int32_t mgt = -(int32_t)(r > hi);
-        r -= mgt & Q;
-        /* if r < -hi : r += q  (mask = -1 when r < -hi) */
-        int32_t mlt = -(int32_t)(r < -hi);
-        r += mlt & Q;
-        acc += (int64_t)r * (int64_t)r;
+        uint32_t ux = (uint32_t)a->coeffs[i];
+        uint32_t neg = ct_barrier_u32(0u - (ux >> 31));
+        uint32_t ax = (ux ^ neg) - neg;
+        uint32_t gt = ct_mask_u32((32767u - ax) >> 31);
+        uint32_t c = (gt & 32767u) | (~gt & ax);
+        acc += (int64_t)((uint64_t)c * (uint64_t)c);
     }
     return acc;
 #endif

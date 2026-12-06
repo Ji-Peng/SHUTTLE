@@ -20,6 +20,7 @@ from sampler_ref import cdt_scan96, rcdt_tables
 from gauss_ref import (noise_minibatch, sample_y_vec,
                        NOISE_MINIBATCH_RAND_BYTES)
 from irs_ref import IRS
+import math
 import xof_ref
 import rans_ref
 
@@ -377,16 +378,19 @@ class Shuttle:
         cur = 0
         seedC = bytes(sig[cur:cur + p["CHALLENGESEEDBYTES"]])
         cur += p["CHALLENGESEEDBYTES"]
+        bv_bound = math.isqrt(p["BV_SQ"])
         z1 = []
+        fail = 0
         for i in range(p["Z1LEN"]):
             poly = []
             for k in range(p["N"]):
                 u = sig[cur + 2 * k] | (sig[cur + 2 * k + 1] << 8)
-                poly.append(u - (1 << 16) if u >= (1 << 15) else u)
+                v = u - (1 << 16) if u >= (1 << 15) else u
+                fail |= ct_range_reject(v, -bv_bound, bv_bound)
+                poly.append(v)
             z1.append(poly)
             cur += 2 * p["N"]
         hint = []
-        fail = 0
         whb = p["POLYWH_PACKEDBYTES"]
         for i in range(p["EM"]):
             h = bytes_to_poly(sig[cur:cur + whb], p["DH_BITS"], p["N"])

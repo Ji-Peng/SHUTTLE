@@ -104,16 +104,12 @@ _Static_assert(sizeof(poly) == 4 * N,
 /* poly16 add in the canonical [0,q) NTT domain (addm16 per coeff). */
 void poly16_add(poly16 *c, const poly16 *a, const poly16 *b);
 
-/* Centered squared L2 norm, summed as int64.  Each coeff is first centered
- * mod q (representative in (-q/2, q/2]) so that the squared norm is the
- * scheme's geometric norm regardless of the input representative.  Used by
- * the KeyGen norm-window gate (compare against BK_SQ / BK_LOW_SQ) and the
- * Sign/Verify gate (BV_SQ); int64 cannot overflow (max ~N*(q/2)^2 <<
- * 2^63).
- *
- * NOTE: this centers mod q.  The KeyGen/Sign callers feed it the centered
- * StretchS / response coefficients directly, so the centering is a no-op
- * there; it is included so the helper is correct for any representative.
+/* Exact integer squared L2 norm, summed as int64 without modular
+ * reduction.  Each coefficient's magnitude is clamped in constant time at
+ * 32767 (32767^2 > BV_SQ for all parameter sets) before squaring, so the
+ * sum matches the exact integer norm on all in-range inputs and cannot
+ * overflow int64 on arbitrary int32 inputs.  Used by the KeyGen
+ * norm-window gate (BK_LOW_SQ / BK_SQ) and the Sign/Verify gate (BV_SQ).
  */
 int64_t poly_sqnorm(const poly *a);
 

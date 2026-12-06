@@ -24,6 +24,7 @@
  *  (e) the norm gates accept/reject at the boundary (nsq==BK_SQ accepts,
  *      nsq==BK_SQ+1 rejects; same for BV_SQ and BK_LOW_SQ).
  */
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -770,6 +771,36 @@ static int test_norm(void)
             response_norm_ok(z1, z2p)) {
             printf("  [rn] nsq==BV_SQ+1 accepted\n");
             fails++;
+        }
+        /* Exact integer norm: no mod-q folding before squaring (+/-Q,
+         * +/-2*Q must be rejected, not folded to 0). */
+        {
+            static const int32_t extreme_vals[] = {
+                Q,      -Q,    2 * Q,  -2 * Q,    32767,
+                -32767, 32768, -32768, INT32_MAX, INT32_MIN};
+            for (size_t e = 0;
+                 e < sizeof(extreme_vals) / sizeof(extreme_vals[0]); ++e) {
+                memset(z1, 0, sizeof(z1));
+                memset(z2p, 0, sizeof(z2p));
+                z1[0].coeffs[0] = extreme_vals[e];
+                if (response_norm_ok(z1, z2p)) {
+                    printf("  [rn] exact-norm accepted z1[0][0]=%d\n",
+                           extreme_vals[e]);
+                    fails++;
+                }
+            }
+            /* Overflow safety: all-INT32_MIN across z1 and z2p must not
+             * wrap int64 and must be rejected. */
+            for (unsigned p = 0; p < (unsigned)Z1LEN; ++p)
+                for (unsigned k = 0; k < N; ++k)
+                    z1[p].coeffs[k] = INT32_MIN;
+            for (unsigned p = 0; p < (unsigned)EM; ++p)
+                for (unsigned k = 0; k < N; ++k)
+                    z2p[p].coeffs[k] = INT32_MIN;
+            if (response_norm_ok(z1, z2p)) {
+                printf("  [rn] all-INT32_MIN accepted (overflow!)\n");
+                fails++;
+            }
         }
     }
 
