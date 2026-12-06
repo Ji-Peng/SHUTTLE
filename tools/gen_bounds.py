@@ -33,7 +33,7 @@ BY_LOW_SQ derivation (rigorous lower-tail Chernoff bound):
   bisection finds the unique t* with F(t*) = -130 * ln(2), sets
   BY_LOW_SQ = floor(-Lambda'(t*)), and certifies t* * BY_LOW_SQ + Lambda(t*)
   <= -130 * ln(2) in 80-digit Decimal arithmetic.  The 2-bit margin below
-  2^-128 absorbs the finite-precision SampleY Renyi divergence (order 1045),
+  2^-128 absorbs the finite-precision SampleY Renyi divergence (order 1025),
   guaranteeing honest Pr[||y'||^2 < BY_LOW_SQ] <= 2^-128.
 
 Unlike schemes with distinct sign/verify thresholds, SHUTTLE's Sign and Verify

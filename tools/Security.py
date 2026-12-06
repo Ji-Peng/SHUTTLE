@@ -102,10 +102,10 @@ def report(name, lam, n, l, m):
 
 
 def main():
-    # (name, lambda, n, L, M)
-    report("SHUTTLE-NGCC-SUF 128", 166, 256, 3, 3)
-    report("SHUTTLE-NGCC-SUF 256", 267, 512, 3, 2)
-    report("SHUTTLE-NGCC-SUF 512", 523, 1024, 3, 2)
+    # (name, lambda, n, L, M) -- matches tab:gauss-querybudget
+    report("SHUTTLE-NGCC-SUF 128", 128, 256, 3, 3)
+    report("SHUTTLE-NGCC-SUF 256", 256, 512, 3, 2)
+    report("SHUTTLE-NGCC-SUF 512", 512, 1024, 3, 2)
 
 
 if __name__ == "__main__":

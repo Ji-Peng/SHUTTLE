@@ -275,9 +275,8 @@ def run_pk_gaussian_sampler():
     """PK Gaussian sampler tables and divergence analysis for SHUTTLE-NGCC-SUF 128, 256, and 512."""
     SIGMA = 825 / 256
     THETA = 96
-    # For SHUTTLE-NGCC-SUF 512
-    SIS_Security = 523
-    A_ORDER = SIS_Security * 2 - 1
+    # Binding SUF-512 Renyi order a = 2*512 + 1 = 1025
+    A_ORDER = 512 * 2 + 1
     target_w = math.ceil(11 * SIGMA)
 
     print(f"=== SHUTTLE-NGCC-SUF 128/256/512: sigma={SIGMA}, theta={THETA} bits, a={A_ORDER} ===")
@@ -302,7 +301,7 @@ def run_pk_gaussian_sampler():
 
 def run_sk_gaussian_sampler():
     """SK Gaussian sampler tables, divergence analysis, and actual standard deviation for SHUTTLE-NGCC-SUF."""
-    SIGMA = [0.85, 0.9, 1]
+    SIGMA = [0.8, 0.85, 0.9]
     THETA = 96
     # We did not care about the Renyi divergence for the sk Gaussian sampler.
     A_ORDER = 512 * 2 - 1

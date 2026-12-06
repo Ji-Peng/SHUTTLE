@@ -1,4 +1,4 @@
-=== SHUTTLE-NGCC-SUF 128/256/512: sigma=3.22265625, theta=96 bits, a=1045 ===
+=== SHUTTLE-NGCC-SUF 128/256/512: sigma=3.22265625, theta=96 bits, a=1025 ===
 
 /* 96-bit RCDT -> 3x32-bit limbs */
 const uint32_t GAUSS0_96_3x32[36][3] = {
@@ -40,18 +40,45 @@ const uint32_t GAUSS0_96_3x32[36][3] = {
     {0x0000000DU, 0x00000000U, 0x00000000U}
 };
 
-Renyi divergence R_1045: 1 + 2^(-95.40)
+Renyi divergence R_1025: 1 + 2^(-95.40)
 Renyi divergence R_inf:  1 + 2^(-89.55)
-w = 30 | R_1045: 1 + 2^(-68.86) | R_inf: 1 + 2^(-68.86)
-w = 31 | R_1045: 1 + 2^(-73.24) | R_inf: 1 + 2^(-73.24)
-w = 32 | R_1045: 1 + 2^(-77.76) | R_inf: 1 + 2^(-77.76)
-w = 33 | R_1045: 1 + 2^(-82.42) | R_inf: 1 + 2^(-82.41)
-w = 34 | R_1045: 1 + 2^(-87.22) | R_inf: 1 + 2^(-86.99)
-w = 35 | R_1045: 1 + 2^(-92.14) | R_inf: 1 + 2^(-89.28)
-w = 36 | R_1045: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.55)
-w = 37 | R_1045: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.48)
-w = 38 | R_1045: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.48)
+w = 30 | R_1025: 1 + 2^(-68.86) | R_inf: 1 + 2^(-68.86)
+w = 31 | R_1025: 1 + 2^(-73.24) | R_inf: 1 + 2^(-73.24)
+w = 32 | R_1025: 1 + 2^(-77.76) | R_inf: 1 + 2^(-77.76)
+w = 33 | R_1025: 1 + 2^(-82.42) | R_inf: 1 + 2^(-82.41)
+w = 34 | R_1025: 1 + 2^(-87.22) | R_inf: 1 + 2^(-86.99)
+w = 35 | R_1025: 1 + 2^(-92.14) | R_inf: 1 + 2^(-89.28)
+w = 36 | R_1025: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.55)
+w = 37 | R_1025: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.48)
+w = 38 | R_1025: 1 + 2^(-95.40) | R_inf: 1 + 2^(-89.48)
 
+=== SHUTTLE-NGCC-SUF sk Gaussian Sampler: sigma=0.8, theta=96 bits, a=1023 ===
+
+/* 96-bit RCDT -> 3x32-bit limbs */
+const uint32_t GAUSS0_96_3x32[9][3] = {
+    {0xAF6E24E8U, 0x55C7198FU, 0x55A29CA8U},
+    {0xD9C185E8U, 0xB470A854U, 0x07A2F2A7U},
+    {0x0F14B6DAU, 0x0052BE23U, 0x0026B597U},
+    {0x58FE47B7U, 0x1C7A4215U, 0x000029A5U},
+    {0xD52A52CFU, 0x6A7E7E21U, 0x00000009U},
+    {0x936EA83BU, 0x00724E03U, 0x00000000U},
+    {0xE39F18EEU, 0x00000122U, 0x00000000U},
+    {0x009B2C4AU, 0x00000000U, 0x00000000U},
+    {0x00000011U, 0x00000000U, 0x00000000U}
+};
+
+Renyi divergence R_1023: 1 + 2^(-97.58)
+Renyi divergence R_inf:  1 + 2^(-94.02)
+w =  8 | R_1023: 1 + 2^(-91.88) | R_inf: 1 + 2^(-91.54)
+w =  9 | R_1023: 1 + 2^(-97.58) | R_inf: 1 + 2^(-94.02)
+
+--- Actual RCDT standard deviation (keygen sigma=1 noise sampler) ---
+RCDT support range: [-9, 9]
+zero-fold acceptance probability: 0.667256255673136244597133692675
+actual variance: 0.639894497198378833718357087156
+actual standard deviation: 0.799934058031272246266441085678
+absolute gap from ideal standard deviation 0.8: -6.594197E-5 (-2^(-13.89))
+absolute gap from ideal standard deviation 0.8 relative gap: -8.242746E-5 (-2^(-13.57))
 === SHUTTLE-NGCC-SUF sk Gaussian Sampler: sigma=0.85, theta=96 bits, a=1023 ===
 
 /* 96-bit RCDT -> 3x32-bit limbs */
@@ -108,33 +135,3 @@ actual variance: 0.809994104375584195798940437721
 actual standard deviation: 0.899996724647142366364962010338
 absolute gap from ideal standard deviation 0.9: -3.275353E-6 (-2^(-18.22))
 absolute gap from ideal standard deviation 0.9 relative gap: -3.639281E-6 (-2^(-18.07))
-=== SHUTTLE-NGCC-SUF sk Gaussian Sampler: sigma=1, theta=96 bits, a=1023 ===
-
-/* 96-bit RCDT -> 3x32-bit limbs */
-const uint32_t GAUSS0_96_3x32[11][3] = {
-    {0x2BFDBDFCU, 0xB7D318D4U, 0x6DFDA4E6U},
-    {0x2AA2B001U, 0xB85F106CU, 0x156E867AU},
-    {0x15454C5FU, 0x1625B451U, 0x01ABEA39U},
-    {0x26C842F8U, 0xE66F73EEU, 0x000CADCCU},
-    {0xB773BC08U, 0x4710A6BDU, 0x000023CEU},
-    {0x0F92A8ADU, 0x5D28DCBBU, 0x00000025U},
-    {0xD8D1C6D8U, 0x0E5DF25BU, 0x00000000U},
-    {0xB536290EU, 0x00020893U, 0x00000000U},
-    {0x1CBE1E4DU, 0x0000001BU, 0x00000000U},
-    {0x0084FE20U, 0x00000000U, 0x00000000U},
-    {0x000000EFU, 0x00000000U, 0x00000000U}
-};
-
-Renyi divergence R_1023: 1 + 2^(-96.38)
-Renyi divergence R_inf:  1 + 2^(-92.66)
-w =  9 | R_1023: 1 + 2^(-72.94) | R_inf: 1 + 2^(-72.94)
-w = 10 | R_1023: 1 + 2^(-88.09) | R_inf: 1 + 2^(-88.04)
-w = 11 | R_1023: 1 + 2^(-96.38) | R_inf: 1 + 2^(-92.66)
-
---- Actual RCDT standard deviation (keygen sigma=1 noise sampler) ---
-RCDT support range: [-11, 11]
-zero-fold acceptance probability: 0.714825776256395601015976666158
-actual variance: 0.999999788767728083111723042976
-actual standard deviation: 0.999999894383858464171185063376
-absolute gap from ideal standard deviation 1: -1.056161E-7 (-2^(-23.17))
-absolute gap from ideal standard deviation 1 relative gap: -1.056161E-7 (-2^(-23.17))

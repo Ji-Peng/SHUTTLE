@@ -18,7 +18,7 @@ fill, RCDT = total - CDT, drop terminal zeros -- and additionally:
       threshold (a ~2^-96 probability change, negligible for the Renyi /
       stddev quality) followed by re-running this generator's assert -- see the
       ULP_FIX note below;
-  (c) re-checks the QUALITY metrics: the wide table's Renyi order a=2*SIS-1=1045
+  (c) re-checks the QUALITY metrics: the wide table's Renyi order a=2*512+1=1025
       and the noise tables' a=2*512-1=1023, plus the induced post-zero-fold
       stddev of every noise table against the pinned value and against the
       exact stddev of D_{Z,sigma} (the table's own precision, asserted below
@@ -42,9 +42,10 @@ LIMBS = 3
 BASE_BITS = 32
 LIMB_MASK = (1 << BASE_BITS) - 1
 
-# Renyi orders (the same provenance as BaseSampler.py).
-SIS_SECURITY = 523            # SHUTTLE-512 SIS hardness (the binding wide order)
-A_ORDER_WIDE = SIS_SECURITY * 2 - 1   # = 1045
+# Renyi orders matching the specification's binding SUF-512 analysis:
+# wide sampler uses a = 2*512 + 1 = 1025; secret-key noise tables use
+# a = 2*512 - 1 = 1023 (and R_inf).
+A_ORDER_WIDE = 512 * 2 + 1            # = 1025
 A_ORDER_NOISE = 512 * 2 - 1           # = 1023
 
 # The (sigma -> final symbol name, expected row count) the suite needs.
