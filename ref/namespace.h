@@ -77,6 +77,13 @@
 #    define xof128_avx512_squeeze SHUTTLE_NAMESPACE(xof128_avx512_squeeze)
 #    define xof256_avx512_init SHUTTLE_NAMESPACE(xof256_avx512_init)
 #    define xof256_avx512_squeeze SHUTTLE_NAMESPACE(xof256_avx512_squeeze)
+/* ---- AVX2/AVX512 SM3 auxiliary helpers (auxfunc_avx{2,512}.c) ---- */
+#    define sm3hash_avx2 SHUTTLE_NAMESPACE(sm3hash_avx2)
+#    define pseudoXOF_avx2 SHUTTLE_NAMESPACE(pseudoXOF_avx2)
+#    define sm3_ctr_blocks_avx2 SHUTTLE_NAMESPACE(sm3_ctr_blocks_avx2)
+#    define sm3hash_avx512 SHUTTLE_NAMESPACE(sm3hash_avx512)
+#    define pseudoXOF_avx512 SHUTTLE_NAMESPACE(pseudoXOF_avx512)
+#    define sm3_ctr_blocks_avx512 SHUTTLE_NAMESPACE(sm3_ctr_blocks_avx512)
 
 /* ---- reduce.h ---- */
 #    define reduce32 SHUTTLE_NAMESPACE(reduce32)
@@ -124,6 +131,45 @@
  * unit. */
 #    define poly_ntt_canonical SHUTTLE_NAMESPACE(poly_ntt_canonical)
 #    define poly_ntt_import SHUTTLE_NAMESPACE(poly_ntt_import)
+#    define poly_ntt_cache SHUTTLE_NAMESPACE(poly_ntt_cache)
+#    define poly_ntt_simd SHUTTLE_NAMESPACE(poly_ntt_simd)
+#    define poly_invntt_tomont_simd \
+        SHUTTLE_NAMESPACE(poly_invntt_tomont_simd)
+#    define poly_pointwise_montgomery_simd \
+        SHUTTLE_NAMESPACE(poly_pointwise_montgomery_simd)
+#    define poly_ntt_simd_import SHUTTLE_NAMESPACE(poly_ntt_simd_import)
+#    define poly_ntt_simd_import_from \
+        SHUTTLE_NAMESPACE(poly_ntt_simd_import_from)
+#    define poly_ntt_simd_import_asm \
+        SHUTTLE_NAMESPACE(poly_ntt_simd_import_asm)
+/* ---- scalar NTT reference symbols (ref/ntt/<qset>/ntt_ref.{c,h}) ---- */
+#    define s256_ntt_ref_R2 SHUTTLE_NAMESPACE(s256_ntt_ref_R2)
+#    define s256_ntt_ref_init SHUTTLE_NAMESPACE(s256_ntt_ref_init)
+#    define s256_ntt_ref_fqmul SHUTTLE_NAMESPACE(s256_ntt_ref_fqmul)
+#    define s256_ntt_ref SHUTTLE_NAMESPACE(s256_ntt_ref)
+#    define s256_invntt_tomont_ref \
+        SHUTTLE_NAMESPACE(s256_invntt_tomont_ref)
+#    define s256_pointwise_ref SHUTTLE_NAMESPACE(s256_pointwise_ref)
+#    define s256_polymul_schoolbook \
+        SHUTTLE_NAMESPACE(s256_polymul_schoolbook)
+#    define s512_ntt_ref_R2 SHUTTLE_NAMESPACE(s512_ntt_ref_R2)
+#    define s512_ntt_ref_init SHUTTLE_NAMESPACE(s512_ntt_ref_init)
+#    define s512_ntt_ref_fqmul SHUTTLE_NAMESPACE(s512_ntt_ref_fqmul)
+#    define s512_ntt_ref SHUTTLE_NAMESPACE(s512_ntt_ref)
+#    define s512_invntt_tomont_ref \
+        SHUTTLE_NAMESPACE(s512_invntt_tomont_ref)
+#    define s512_pointwise_ref SHUTTLE_NAMESPACE(s512_pointwise_ref)
+#    define s512_polymul_schoolbook \
+        SHUTTLE_NAMESPACE(s512_polymul_schoolbook)
+#    define s1024_ntt_ref_R2 SHUTTLE_NAMESPACE(s1024_ntt_ref_R2)
+#    define s1024_ntt_ref_init SHUTTLE_NAMESPACE(s1024_ntt_ref_init)
+#    define s1024_ntt_ref_fqmul SHUTTLE_NAMESPACE(s1024_ntt_ref_fqmul)
+#    define s1024_ntt_ref SHUTTLE_NAMESPACE(s1024_ntt_ref)
+#    define s1024_invntt_tomont_ref \
+        SHUTTLE_NAMESPACE(s1024_invntt_tomont_ref)
+#    define s1024_pointwise_ref SHUTTLE_NAMESPACE(s1024_pointwise_ref)
+#    define s1024_polymul_schoolbook \
+        SHUTTLE_NAMESPACE(s1024_polymul_schoolbook)
 /* ---- sampler group ----
  * BaseSampler external-linkage symbols (sampler.c).  The
  * ApproxExp/ApproxLog entry points are `static inline` in
@@ -168,6 +214,7 @@
 #    define compress_y SHUTTLE_NAMESPACE(compress_y)
 #    define stretch_s SHUTTLE_NAMESPACE(stretch_s)
 #    define roundB_update_s2 SHUTTLE_NAMESPACE(roundB_update_s2)
+#    define keygen_bproduct SHUTTLE_NAMESPACE(keygen_bproduct)
 #    define mat_mul_2q SHUTTLE_NAMESPACE(mat_mul_2q)
 #    define mat_mul_z1_2q SHUTTLE_NAMESPACE(mat_mul_z1_2q)
 #    define highbits_reduced SHUTTLE_NAMESPACE(highbits_reduced)

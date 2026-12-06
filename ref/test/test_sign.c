@@ -516,6 +516,84 @@ int main(void)
             printf("[l] sk norm-window [BK_LOW_SQ, BK_SQ] check OK\n");
     }
 
+    /* ---- (m) combined crypto_sign / crypto_sign_open (bounds + aliasing)
+     * ---- */
+    {
+        size_t mlen_in = sizeof msg;
+        uint8_t *sm = (uint8_t *)malloc(SIG_BYTES + mlen_in);
+        uint8_t *opened = (uint8_t *)malloc(SIG_BYTES + mlen_in);
+        size_t smlen = 0, omlen = 0;
+        int m_fail = 0;
+
+        /* Normal round-trip */
+        if (crypto_sign(sm, &smlen, msg, mlen_in, sk) != 0 ||
+            smlen != SIG_BYTES + mlen_in ||
+            crypto_sign_open(opened, &omlen, sm, smlen, pk) != 0 ||
+            omlen != mlen_in || memcmp(opened, msg, mlen_in) != 0) {
+            printf("[m] FAIL: crypto_sign/open round-trip\n");
+            m_fail = 1;
+        }
+        /* Empty message (m == NULL, mlen == 0) */
+        if (crypto_sign(sm, &smlen, NULL, 0, sk) != 0 ||
+            smlen != SIG_BYTES ||
+            crypto_sign_open(opened, &omlen, sm, smlen, pk) != 0 ||
+            omlen != 0) {
+            printf("[m] FAIL: crypto_sign/open empty message\n");
+            m_fail = 1;
+        }
+        /* In-place aliasing: sm == m on sign, m == sm on open */
+        memcpy(opened, msg, mlen_in);
+        if (crypto_sign(opened, &smlen, opened, mlen_in, sk) != 0 ||
+            smlen != SIG_BYTES + mlen_in ||
+            crypto_sign_open(opened, &omlen, opened, smlen, pk) != 0 ||
+            omlen != mlen_in || memcmp(opened, msg, mlen_in) != 0) {
+            printf("[m] FAIL: crypto_sign/open in-place aliasing\n");
+            m_fail = 1;
+        }
+        /* Tampered signed message: open returns -1, zeros m, sets *mlen=0
+         */
+        if (crypto_sign(sm, &smlen, msg, mlen_in, sk) != 0) {
+            m_fail = 1;
+        } else {
+            uint8_t zeros[sizeof msg];
+            memset(zeros, 0, sizeof zeros);
+            memset(opened, 0xA5, mlen_in);
+            sm[0] ^= 0x01u;
+            omlen = 999;
+            if (crypto_sign_open(opened, &omlen, sm, smlen, pk) != -1 ||
+                omlen != 0 || memcmp(opened, zeros, mlen_in) != 0) {
+                printf("[m] FAIL: tampered open did not fail+wipe\n");
+                m_fail = 1;
+            }
+            /* Truncated smlen < SIG_BYTES */
+            omlen = 999;
+            if (crypto_sign_open(opened, &omlen, sm, SIG_BYTES - 1, pk) !=
+                    -1 ||
+                omlen != 0) {
+                printf("[m] FAIL: short smlen not rejected\n");
+                m_fail = 1;
+            }
+        }
+        /* NULL pointer guards */
+        if (crypto_sign(NULL, &smlen, msg, mlen_in, sk) != -2 ||
+            crypto_sign(sm, NULL, msg, mlen_in, sk) != -2 ||
+            crypto_sign(sm, &smlen, NULL, mlen_in, sk) != -2 ||
+            crypto_sign(sm, &smlen, msg, mlen_in, NULL) != -2 ||
+            crypto_sign_open(NULL, &omlen, sm, SIG_BYTES, pk) != -2 ||
+            crypto_sign_open(opened, NULL, sm, SIG_BYTES, pk) != -2 ||
+            crypto_sign_open(opened, &omlen, NULL, SIG_BYTES, pk) != -2 ||
+            crypto_sign_open(opened, &omlen, sm, SIG_BYTES, NULL) != -2) {
+            printf("[m] FAIL: crypto_sign/open NULL guards\n");
+            m_fail = 1;
+        }
+        free(sm);
+        free(opened);
+        if (m_fail)
+            fails++;
+        else
+            printf("[m] crypto_sign / crypto_sign_open OK\n");
+    }
+
     shuttle_zeroize(sk, CRYPTO_SECRETKEYBYTES);
     shuttle_zeroize(sk2, CRYPTO_SECRETKEYBYTES);
     free(pk);

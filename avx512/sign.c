@@ -1193,3 +1193,60 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     }
     return 0;
 }
+
+#if defined(SIG_RAW)
+#    define SHUTTLE_SIGN_BYTES ((size_t)SIG_RAW_PACKED_BYTES)
+#else
+#    define SHUTTLE_SIGN_BYTES ((size_t)CRYPTO_BYTES)
+#endif
+
+int crypto_sign(uint8_t *sm, size_t *smlen, const uint8_t *m, size_t mlen,
+                const uint8_t *sk)
+{
+    size_t siglen = 0;
+    int rc;
+
+    if (smlen != NULL)
+        *smlen = 0;
+    if (sm == NULL || smlen == NULL || sk == NULL ||
+        (mlen != 0 && m == NULL))
+        return -2;
+    if (mlen > SIZE_MAX - SHUTTLE_SIGN_BYTES)
+        return -2;
+
+    if (mlen > 0)
+        memmove(sm + SHUTTLE_SIGN_BYTES, m, mlen);
+    rc = crypto_sign_signature(sm, &siglen, sm + SHUTTLE_SIGN_BYTES, mlen,
+                               sk);
+    if (rc != 0)
+        return rc;
+    *smlen = siglen + mlen;
+    return 0;
+}
+
+int crypto_sign_open(uint8_t *m, size_t *mlen, const uint8_t *sm,
+                     size_t smlen, const uint8_t *pk)
+{
+    size_t msg_len;
+    int rc;
+
+    if (mlen != NULL)
+        *mlen = 0;
+    if (m == NULL || mlen == NULL || sm == NULL || pk == NULL)
+        return -2;
+    if (smlen < SHUTTLE_SIGN_BYTES)
+        return -1;
+
+    msg_len = smlen - SHUTTLE_SIGN_BYTES;
+    rc = crypto_sign_verify(sm, SHUTTLE_SIGN_BYTES,
+                            sm + SHUTTLE_SIGN_BYTES, msg_len, pk);
+    if (rc != 0) {
+        if (msg_len > 0)
+            memset(m, 0, msg_len);
+        return -1;
+    }
+    if (msg_len > 0)
+        memmove(m, sm + SHUTTLE_SIGN_BYTES, msg_len);
+    *mlen = msg_len;
+    return 0;
+}

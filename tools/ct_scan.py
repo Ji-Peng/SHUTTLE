@@ -127,7 +127,8 @@ ALLOW_PUBLIC_DIVS = [
     (
         ("ref", "avx2", "avx512"),
         {"ntt_ref.c"},
-        re.compile(r"^(?:s\d+_ntt_ref_init|powmod|mod_order|prim_root)"
+        re.compile(r"^(?:(?:shuttle\d+_(?:ref|avx2|avx512)_)?s\d+_ntt_ref_init|"
+                   r"powmod|mod_order|prim_root)"
                    r"(?:\.part\.\d+|\.constprop\.\d+|\.isra\.\d+)*$"),
         "one-time twiddle-table setup from the public modulus (no secret input)",
     ),

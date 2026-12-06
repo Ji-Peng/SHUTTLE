@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "config.h"
+
 /* SHUTTLE namespacing: every public scalar NTT symbol carries the
  * s256_ prefix so the three vendored configs co-link in one process.  This
  * mirrors the s256_ prefix the AVX2/AVX512 generators thread through their

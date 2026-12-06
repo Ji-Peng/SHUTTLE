@@ -32,6 +32,8 @@ software is used for any other purposes.
 
 #include <stddef.h>
 
+#include "config.h"
+
 #define SM3_WAY_AVX512 16
 
 #ifdef __cplusplus
