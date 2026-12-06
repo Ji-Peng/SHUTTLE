@@ -122,14 +122,6 @@ int32_t lift_to_mod2q_coeff(int32_t xbar, int32_t b)
     return xbar + (-(int32_t)diff & (int32_t)Q);
 }
 
-void poly_lift_to_mod2q(poly *x, const poly *xbar, const poly *bpar)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        x->coeffs[i] =
-            lift_to_mod2q_coeff(xbar->coeffs[i], bpar->coeffs[i]);
-}
-
 /* ====================================================================== *
  *  CompressY / StretchS (alg:compress-y, alg:stretch-s) *
  * ======================================================================

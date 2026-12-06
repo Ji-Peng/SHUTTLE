@@ -4,7 +4,7 @@
  *
  * These wrap the per-coefficient reduce.{c,h} primitives over the signed
  * int32 `poly` type.  Every loop is fixed-length (N) and the underlying
- * reduce32 / caddq / freeze are division-free, masked-correction Barrett
+ * reduce32 / addm16 helpers are division-free, masked-correction Barrett
  * (constant-time): so the helpers contain NO data-dependent branch, index,
  * shift count, or hardware divide -- they run on possibly-secret s/e'/NTT
  * residues and must satisfy the constant-time scan.
@@ -20,68 +20,6 @@
 
 #include "params.h"
 #include "reduce.h"
-
-/*************************************************
- * Name:        poly_reduce
- *
- * Description: Coefficient-wise reduce32: each coeff -> (-q, q).
- **************************************************/
-void poly_reduce(poly *a)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        a->coeffs[i] = reduce32(a->coeffs[i]);
-}
-
-/*************************************************
- * Name:        poly_caddq
- *
- * Description: Coefficient-wise conditional add q (sign-bit mask).
- *              Precondition: each coeff already in (-q, q); output [0, q).
- **************************************************/
-void poly_caddq(poly *a)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        a->coeffs[i] = caddq(a->coeffs[i]);
-}
-
-/*************************************************
- * Name:        poly_freeze
- *
- * Description: Coefficient-wise standard representative in [0, q)
- *              (reduce32 then caddq == freeze).
- **************************************************/
-void poly_freeze(poly *a)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        a->coeffs[i] = freeze(a->coeffs[i]);
-}
-
-/*************************************************
- * Name:        poly_add
- *
- * Description: c = a + b coefficient-wise (no modular reduction).
- **************************************************/
-void poly_add(poly *c, const poly *a, const poly *b)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        c->coeffs[i] = a->coeffs[i] + b->coeffs[i];
-}
-
-/*************************************************
- * Name:        poly_sub
- *
- * Description: c = a - b coefficient-wise (no modular reduction).
- **************************************************/
-void poly_sub(poly *c, const poly *a, const poly *b)
-{
-    unsigned i;
-    for (i = 0; i < N; ++i)
-        c->coeffs[i] = a->coeffs[i] - b->coeffs[i];
-}
 
 /*************************************************
  * Name:        poly16_add

@@ -63,12 +63,6 @@ int32_t lsb_coeff(int32_t x);
  * bijection Z_{2q} -> Z_q x Z_2 and the lift is exact. */
 int32_t lift_to_mod2q_coeff(int32_t xbar, int32_t b);
 
-/* Vector lift: x[k] = LiftToModTwoQ(xbar[k], bpar[k]).  bpar is LSB(.)*j,
- * so only the first poly slot of a commitment vector carries a nonzero
- * parity bit (j = [1,0,...,0]); the caller passes the per-coeff parity
- * poly. */
-void poly_lift_to_mod2q(poly *x, const poly *xbar, const poly *bpar);
-
 /* ---------------------------------------------------------------------- *
  *  CompressY / StretchS (alg:compress-y, alg:stretch-s) *
  * ----------------------------------------------------------------------

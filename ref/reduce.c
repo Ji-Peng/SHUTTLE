@@ -7,7 +7,7 @@
 /* The uint16 Montgomery core (montgomery_reduce16 / fqmul16 / addm16 /
  * subm16, R = 2^16) lives as static inline in reduce.h.  This file carries
  * the signed centered / mod-2q helpers used by the SCHEME domain
- * (poly_reduce/freeze, rounding/LiftToModTwoQ).  Bodies are
+ * (norm centering, freeze, rounding).  Bodies are
  * byte-for-byte the standard Barrett forms (verified bit-identical to a%q
  * / a%2q over the full int32 range); only Q / DQ are re-pointed at the
  * SHUTTLE per-set values. */

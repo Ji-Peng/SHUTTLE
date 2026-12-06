@@ -5,8 +5,8 @@
  *   - The TWO poly types below and the poly_ntt /
  *     poly_invntt_tomont / poly_pointwise / poly_ntt_canonical /
  *     poly_ntt_import shim prototypes (implemented in poly_ntt.{c,h}).
- *   - The scheme-domain arithmetic helpers (poly_add, poly_sub,
- *     poly_reduce, poly_freeze, poly_sqnorm, packing, ...) are APPENDED
+ *   - The scheme-domain arithmetic helpers (poly16_add, poly_sqnorm,
+ *     packing, ...) are APPENDED
  * below the marker comment at the end of this file.
  *
  * TWO coefficient representations coexist:
@@ -100,24 +100,6 @@ _Static_assert(sizeof(poly) == 4 * N,
  *  Barrett/masked helpers are constant-time; the loops are fixed-length).*
  * ----------------------------------------------------------------------
  */
-
-/* Coefficient-wise reduce32: every coeff -> (-q, q) (truncating a % q). */
-void poly_reduce(poly *a);
-
-/* Coefficient-wise conditional +q: negatives -> +q (precondition: input
- * already in (-q, q), i.e. post-poly_reduce).  Lands in [0, q). */
-void poly_caddq(poly *a);
-
-/* Coefficient-wise standard representative in [0, q)  (reduce32 then
- * caddq).
- * == freeze() per coeff. */
-void poly_freeze(poly *a);
-
-/* c = a + b coefficient-wise (no reduction; caller reduces if needed). */
-void poly_add(poly *c, const poly *a, const poly *b);
-
-/* c = a - b coefficient-wise (no reduction; caller reduces if needed). */
-void poly_sub(poly *c, const poly *a, const poly *b);
 
 /* poly16 add in the canonical [0,q) NTT domain (addm16 per coeff). */
 void poly16_add(poly16 *c, const poly16 *a, const poly16 *b);

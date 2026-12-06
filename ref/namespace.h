@@ -86,11 +86,6 @@
 #    define reduce_mod_2q SHUTTLE_NAMESPACE(reduce_mod_2q)
 
 /* ---- poly.h (scheme-domain arithmetic helpers + unpack_pk_bn) ---- */
-#    define poly_reduce SHUTTLE_NAMESPACE(poly_reduce)
-#    define poly_caddq SHUTTLE_NAMESPACE(poly_caddq)
-#    define poly_freeze SHUTTLE_NAMESPACE(poly_freeze)
-#    define poly_add SHUTTLE_NAMESPACE(poly_add)
-#    define poly_sub SHUTTLE_NAMESPACE(poly_sub)
 #    define poly16_add SHUTTLE_NAMESPACE(poly16_add)
 #    define poly_ntt SHUTTLE_NAMESPACE(poly_ntt)
 #    define poly_invntt_tomont SHUTTLE_NAMESPACE(poly_invntt_tomont)
@@ -170,7 +165,6 @@
 /* ---- rounding group ---- */
 #    define lsb_coeff SHUTTLE_NAMESPACE(lsb_coeff)
 #    define lift_to_mod2q_coeff SHUTTLE_NAMESPACE(lift_to_mod2q_coeff)
-#    define poly_lift_to_mod2q SHUTTLE_NAMESPACE(poly_lift_to_mod2q)
 #    define compress_y SHUTTLE_NAMESPACE(compress_y)
 #    define stretch_s SHUTTLE_NAMESPACE(stretch_s)
 #    define roundB_update_s2 SHUTTLE_NAMESPACE(roundB_update_s2)
