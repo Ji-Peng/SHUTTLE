@@ -324,29 +324,6 @@ static inline unsigned ct_select_nth_bit_u32(uint32_t x, unsigned k)
     return pos;
 }
 
-/* Inclusive prefix sum of eight small non-negative dword lanes. */
-/* Pool word indices of 8 lanes with ambiguity mask amb (all-ones lanes)
- * over `words` pool entries: advances *cnt by the group's ambiguous count
- * and ORs overflowed ambiguous lanes into *exh. */
-static inline __m256i pool_indices8_epi32(__m256i amb, __m256i *cnt,
-                                          __m256i *exh, int words)
-{
-    const __m256i last = _mm256_set1_epi32(words - 1);
-    __m256i a = _mm256_srli_epi32(amb, 31);
-    __m256i s = _mm256_add_epi32(a, _mm256_slli_si256(a, 4));
-    __m256i sh, lo_up, excl, idx, tot;
-    s = _mm256_add_epi32(s, _mm256_slli_si256(s, 8));
-    sh = _mm256_shuffle_epi32(s, 0xFF);
-    lo_up = _mm256_permute2x128_si256(sh, sh, 0x08);
-    excl = _mm256_add_epi32(_mm256_slli_si256(s, 4), *cnt);
-    idx = _mm256_add_epi32(excl, lo_up);
-    tot = _mm256_add_epi32(sh, _mm256_permute4x64_epi64(sh, 0x4E));
-    *exh = _mm256_or_si256(
-        *exh, _mm256_and_si256(amb, _mm256_cmpgt_epi32(idx, last)));
-    *cnt = _mm256_add_epi32(*cnt, tot);
-    return idx;
-}
-
 static inline __m256i pool_blend_epi32(__m256i a, __m256i b,
                                        __m256i signmask)
 {
@@ -415,27 +392,6 @@ static inline __m256i pool_perm_s_mem_epi32(const uint32_t *p, __m256i idx)
         (((1u << RCDT_Z_NONZERO_TOP) - 1u) |              \
          ((uint32_t)(RCDT_Z_ENTRIES - RCDT_Z_NONZERO_TOP) \
           << RCDT_Z_NONZERO_TOP))
-
-/* Unzip two 4-qword YMM vectors (8 uint64_t values) into low and high
- * 32-bit dword lanes in ascending lane order 0..7. */
-static inline void u64x8_unzip32_regs(__m256i va, __m256i vb, __m256i *lo,
-                                      __m256i *hi)
-{
-    __m256 a = _mm256_castsi256_ps(va);
-    __m256 b = _mm256_castsi256_ps(vb);
-    *lo = _mm256_permute4x64_epi64(
-        _mm256_castps_si256(_mm256_shuffle_ps(a, b, 0x88)), 0xD8);
-    *hi = _mm256_permute4x64_epi64(
-        _mm256_castps_si256(_mm256_shuffle_ps(a, b, 0xDD)), 0xD8);
-}
-
-static inline void u64x8_unzip32(const uint64_t *src, __m256i *lo,
-                                 __m256i *hi)
-{
-    u64x8_unzip32_regs(_mm256_loadu_si256((const __m256i *)(src + 0)),
-                       _mm256_loadu_si256((const __m256i *)(src + 4)), lo,
-                       hi);
-}
 
 /* Precompute per-pool-word CDT tie corrections across all
  * SAMPLE_Y_POOL_S_WORDS 80-bit pool words in 16-lane blocks, padding slots
@@ -1047,174 +1003,274 @@ static inline void pack32_lanes8_avx2(__m256i *p01, __m256i *p23,
             q23, _mm256_adds_epu8(_mm256_sub_epi8(iota16, ce23), x78)));
 }
 
-/* Transpose four 8-dword YMM vectors (lanes 0..7, 8..15, 16..23, 24..31)
- * into four 32-byte YMM vectors holding bytes 0, 1, 2, and 3 across all 32
- * lanes in ascending lane order 0..31. */
-static inline void transpose4x8_bytes_avx2(__m256i v0, __m256i v1,
-                                           __m256i v2, __m256i v3,
-                                           __m256i *b0, __m256i *b1,
-                                           __m256i *b2, __m256i *b3)
+/* Finish a 4-group byte-plane transpose: each qg holds
+ * [B0(8g..8g+3), B1(..), B2(..), B3(..) | B0(8g+4..8g+7), B1(..), B2(..),
+ * B3(..)] and outputs b0..b3 hold bytes 0..3 across all 32 lanes in order
+ * 0..31. */
+static inline void finish_planes4_avx2(__m256i q0, __m256i q1, __m256i q2,
+                                       __m256i q3, __m256i *b0,
+                                       __m256i *b1, __m256i *b2,
+                                       __m256i *b3)
 {
-    const __m256i sh4 = _mm256_setr_epi8(
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12,
-        1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    const __m256i p4 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    __m256i q0 =
-        _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v0, sh4), p4);
-    __m256i q1 =
-        _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v1, sh4), p4);
-    __m256i q2 =
-        _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v2, sh4), p4);
-    __m256i q3 =
-        _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v3, sh4), p4);
-    __m256i u01_lo = _mm256_unpacklo_epi64(q0, q1);
-    __m256i u01_hi = _mm256_unpackhi_epi64(q0, q1);
-    __m256i u23_lo = _mm256_unpacklo_epi64(q2, q3);
-    __m256i u23_hi = _mm256_unpackhi_epi64(q2, q3);
-    *b0 = _mm256_permute2x128_si256(u01_lo, u23_lo, 0x20);
-    *b2 = _mm256_permute2x128_si256(u01_lo, u23_lo, 0x31);
-    *b1 = _mm256_permute2x128_si256(u01_hi, u23_hi, 0x20);
-    *b3 = _mm256_permute2x128_si256(u01_hi, u23_hi, 0x31);
+    __m256i p0 = _mm256_permute2x128_si256(q0, q2, 0x20);
+    __m256i p1 = _mm256_permute2x128_si256(q0, q2, 0x31);
+    __m256i p2 = _mm256_permute2x128_si256(q1, q3, 0x20);
+    __m256i p3 = _mm256_permute2x128_si256(q1, q3, 0x31);
+    __m256i r0 = _mm256_unpacklo_epi32(p0, p1);
+    __m256i r1 = _mm256_unpackhi_epi32(p0, p1);
+    __m256i r2 = _mm256_unpacklo_epi32(p2, p3);
+    __m256i r3 = _mm256_unpackhi_epi32(p2, p3);
+    *b0 = _mm256_unpacklo_epi64(r0, r2);
+    *b1 = _mm256_unpackhi_epi64(r0, r2);
+    *b2 = _mm256_unpacklo_epi64(r1, r3);
+    *b3 = _mm256_unpackhi_epi64(r1, r3);
 }
 
-/* Resolve 32 zero-fold pool draws across zbyte (0xFF where z_j == 0, 0x00
- * otherwise) from pool->fw32[0..7] via a single 8-word vpermd + vpsrlvd
- * per 8-lane group; returns 32-bit mask (z_j == 0 && fold_j == 1). */
-static inline uint32_t fold32_eval_avx2(__m256i zbyte,
-                                        const gauss_pool *pool,
-                                        uint32_t *z0_out,
-                                        uint32_t *exf_out)
+/* Pair even/odd 4-qword threshold vectors tv_ev = [t0, t2 | t4, t6] and
+ * tv_od = [t1, t3 | t5, t7] into grouped low-dword (ql) and high-dword
+ * (qh) byte vectors ready for finish_planes4_avx2. */
+static inline void split_eo_qwords_avx2(__m256i tv_ev, __m256i tv_od,
+                                        __m256i *ql, __m256i *qh)
 {
-    const __m256i vfw = _mm256_loadu_si256((const __m256i *)pool->fw32);
-    const __m256i m31 = _mm256_set1_epi32(31);
-    const __m256i c255 = _mm256_set1_epi32(255);
-    __m128i zlo = _mm256_castsi256_si128(zbyte);
-    __m128i zhi = _mm256_extracti128_si256(zbyte, 1);
-    __m256i cnt_f = _mm256_set1_epi32((int)pool->cnt_f);
-    uint32_t foldb = 0, exf = 0;
-    int g;
-
-    *z0_out = (uint32_t)_mm256_movemask_epi8(zbyte);
-    for (g = 0; g < 4; g++) {
-        __m128i sub = (g < 2) ? zlo : zhi;
-        __m256i zm =
-            _mm256_cvtepi8_epi32((g & 1) ? _mm_bsrli_si128(sub, 8) : sub);
-        __m256i ex = _mm256_setzero_si256();
-        __m256i idf =
-            pool_indices8_epi32(zm, &cnt_f, &ex, SAMPLE_Y_POOL_F_BITS);
-        __m256i idfc = _mm256_min_epu32(idf, c255);
-        __m256i w =
-            _mm256_permutevar8x32_epi32(vfw, _mm256_srli_epi32(idfc, 5));
-        __m256i sh = _mm256_srlv_epi32(w, _mm256_and_si256(idfc, m31));
-        __m256i zf = _mm256_andnot_si256(
-            ex, _mm256_and_si256(zm, _mm256_slli_epi32(sh, 31)));
-        foldb |= (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(zf))
-                 << (8 * g);
-        exf |= (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(ex))
-               << (8 * g);
-    }
-    *exf_out = exf;
-    return foldb;
+    __m256i u_lo = _mm256_unpacklo_epi8(tv_ev, tv_od);
+    __m256i u_hi = _mm256_unpackhi_epi8(tv_ev, tv_od);
+    *ql = _mm256_unpacklo_epi16(u_lo, u_hi);
+    *qh = _mm256_unpackhi_epi16(u_lo, u_hi);
 }
 
-/* 32-lane Q63 Bernoulli evaluation U = (u_h << 55) | w_t <_u thr63 using
- * 16-byte vpshufb planes across pool->t_plane[0..6] (zero gathers, zero
- * secret branches, Port 1+5 dual-issue vpshufb). */
-#    if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#    endif
-static uint32_t
-bernoulli32_avx2(const __m256i t_lo[4], const __m256i t_hi[4],
-                 __m256i uh32, const gauss_pool *pool, uint32_t *eq_out,
-                 uint32_t *ex_out)
+/* Split 8 contiguous uint64_t thresholds thr[0..7] into grouped low-dword
+ * (ql) and high-dword (qh) byte vectors ready for finish_planes4_avx2. */
+static inline void split_contig_qwords_avx2(const uint64_t *src,
+                                            __m256i *ql, __m256i *qh)
+{
+    const __m256i sh8 = _mm256_setr_epi8(
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 0, 8, 1, 9,
+        2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+    __m256i va = _mm256_loadu_si256((const __m256i *)(src + 0));
+    __m256i vb = _mm256_loadu_si256((const __m256i *)(src + 4));
+    __m256i u_lo =
+        _mm256_shuffle_epi8(_mm256_permute2x128_si256(va, vb, 0x20), sh8);
+    __m256i u_hi =
+        _mm256_shuffle_epi8(_mm256_permute2x128_si256(va, vb, 0x31), sh8);
+    *ql = _mm256_unpacklo_epi16(u_lo, u_hi);
+    *qh = _mm256_unpackhi_epi16(u_lo, u_hi);
+}
+
+/* Exclusive 32-lane byte prefix sum of all-ones mask `m` (0xFF/0x00) plus
+ * clamped base counter `base_c` (saturated at 255). */
+static inline __m256i prefix_indices32_epi8(__m256i m, uint32_t cnt_raw)
 {
     const __m256i zero = _mm256_setzero_si256();
-    const __m256i k80 = _mm256_set1_epi8((char)0x80u);
-    const __m256i x0f = _mm256_set1_epi8(0x0F);
-    __m256i tb0, tb1, tb2, tb3, tb4, tb5, tb6, tb7;
-    __m256i y0_mask, thi8, eq32, lt_hi32, a, s, excl, lo_tot, idx32, ex32;
-    __m256i idx_eff, idx_lo4, idx_hi4, lt;
-    uint32_t base_m = ct_mask_u32(ct_lt_u32(pool->cnt_t, 200u));
-    uint32_t base_c = (base_m & pool->cnt_t) | (~base_m & 200u);
-    int blk;
-
-    transpose4x8_bytes_avx2(t_hi[0], t_hi[1], t_hi[2], t_hi[3], &tb4, &tb5,
-                            &tb6, &tb7);
-
-    y0_mask = _mm256_cmpgt_epi8(zero, tb7);
-    thi8 = _mm256_or_si256(
-        _mm256_add_epi8(tb7, tb7),
-        _mm256_and_si256(_mm256_srli_epi16(tb6, 7), _mm256_set1_epi8(1)));
-    tb6 = _mm256_and_si256(tb6, _mm256_set1_epi8(0x7F));
-
-    eq32 = _mm256_andnot_si256(y0_mask, _mm256_cmpeq_epi8(uh32, thi8));
-    lt_hi32 = _mm256_or_si256(
-        y0_mask, _mm256_cmpgt_epi8(_mm256_xor_si256(thi8, k80),
-                                   _mm256_xor_si256(uh32, k80)));
-    *eq_out = (uint32_t)_mm256_movemask_epi8(eq32);
-
-    a = _mm256_sub_epi8(zero, eq32);
-    s = _mm256_add_epi8(a, _mm256_slli_si256(a, 1));
+    uint32_t base_m = ct_mask_u32(ct_lt_u32(cnt_raw, 200u));
+    uint32_t base_c = (base_m & cnt_raw) | (~base_m & 200u);
+    __m256i a = _mm256_sub_epi8(zero, m);
+    __m256i s = _mm256_add_epi8(a, _mm256_slli_si256(a, 1));
+    __m256i excl, lo_tot;
     s = _mm256_add_epi8(s, _mm256_slli_si256(s, 2));
     s = _mm256_add_epi8(s, _mm256_slli_si256(s, 4));
     s = _mm256_add_epi8(s, _mm256_slli_si256(s, 8));
     excl = _mm256_sub_epi8(s, a);
     lo_tot = _mm256_shuffle_epi8(_mm256_permute2x128_si256(s, s, 0x08),
                                  _mm256_set1_epi8(15));
-    idx32 = _mm256_adds_epu8(_mm256_add_epi8(excl, lo_tot),
-                             _mm256_set1_epi8((char)base_c));
-    ex32 = _mm256_and_si256(
-        eq32, _mm256_cmpgt_epi8(
-                  _mm256_xor_si256(idx32, k80),
-                  _mm256_set1_epi8(
-                      (char)((SAMPLE_Y_POOL_T_WORDS - 1u) ^ 0x80u))));
-    *ex_out = (uint32_t)_mm256_movemask_epi8(ex32);
+    return _mm256_adds_epu8(_mm256_add_epi8(excl, lo_tot),
+                            _mm256_set1_epi8((char)base_c));
+}
 
-    idx_eff = _mm256_or_si256(idx32, ex32);
-    idx_lo4 = _mm256_and_si256(idx_eff, x0f);
-    idx_hi4 = _mm256_and_si256(_mm256_srli_epi16(idx_eff, 4), x0f);
+/* Resolve 32 zero-fold pool draws across zbyte (0xFF where z_j == 0, 0x00
+ * otherwise) in a single 32-byte pass using one 16-byte vpshufb lookup
+ * over pool->fw32; returns 32-bit mask (z_j == 0 && fold_j == 1). */
+static inline uint32_t fold32_eval_avx2(__m256i zbyte,
+                                        const gauss_pool *pool,
+                                        uint32_t *z0_out,
+                                        uint32_t *exf_out)
+{
+    const __m256i bit_lut =
+        _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char)0x80u, 1, 2, 4, 8,
+                         16, 32, 64, (char)0x80u, 1, 2, 4, 8, 16, 32, 64,
+                         (char)0x80u, 1, 2, 4, 8, 16, 32, 64, (char)0x80u);
+    const __m256i f_tbl = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128((const __m128i *)pool->fw32));
+    __m256i idx32 = prefix_indices32_epi8(zbyte, pool->cnt_f);
+    __m256i ge_lim = _mm256_cmpeq_epi8(
+        _mm256_max_epu8(idx32,
+                        _mm256_set1_epi8((char)SAMPLE_Y_POOL_F_BITS)),
+        idx32);
+    __m256i ex = _mm256_and_si256(zbyte, ge_lim);
+    __m256i bidx = _mm256_and_si256(_mm256_srli_epi16(idx32, 3),
+                                    _mm256_set1_epi8(15));
+    __m256i fbyte = _mm256_shuffle_epi8(f_tbl, bidx);
+    __m256i bmask = _mm256_shuffle_epi8(bit_lut, idx32);
+    __m256i hit = _mm256_cmpeq_epi8(_mm256_and_si256(fbyte, bmask), bmask);
+    __m256i zf = _mm256_andnot_si256(ex, _mm256_and_si256(zbyte, hit));
 
-    transpose4x8_bytes_avx2(t_lo[0], t_lo[1], t_lo[2], t_lo[3], &tb0, &tb1,
-                            &tb2, &tb3);
+    *z0_out = (uint32_t)_mm256_movemask_epi8(zbyte);
+    *exf_out = (uint32_t)_mm256_movemask_epi8(ex);
+    return (uint32_t)_mm256_movemask_epi8(zf);
+}
 
-#    define BERN_PLANE_STEP(b_idx, tbyte_reg)                             \
-        do {                                                              \
-            const uint8_t *pl_ = pool->t_plane[(b_idx)];                  \
-            __m256i wb_ = zero;                                           \
-            for (blk = 0; blk < SAMPLE_Y_POOL_T_STRIDE / 16; blk++) {     \
-                __m256i tbl_ = _mm256_broadcastsi128_si256(               \
-                    _mm_loadu_si128((const __m128i *)(pl_ + 16 * blk)));  \
-                __m256i in_b_ = _mm256_cmpeq_epi8(                        \
-                    idx_hi4, _mm256_set1_epi8((char)blk));                \
-                __m256i ctrl_ = _mm256_or_si256(                          \
-                    idx_lo4, _mm256_andnot_si256(in_b_, k80));            \
-                wb_ = _mm256_or_si256(wb_,                                \
-                                      _mm256_shuffle_epi8(tbl_, ctrl_));  \
-            }                                                             \
-            {                                                             \
-                __m256i blt_ =                                            \
-                    _mm256_cmpgt_epi8(_mm256_xor_si256((tbyte_reg), k80), \
-                                      _mm256_xor_si256(wb_, k80));        \
-                __m256i beq_ = _mm256_cmpeq_epi8((tbyte_reg), wb_);       \
-                lt = ((b_idx) == 0)                                       \
-                         ? blt_                                           \
-                         : _mm256_or_si256(blt_,                          \
-                                           _mm256_and_si256(beq_, lt));   \
-            }                                                             \
+/* 32-lane Q63 Bernoulli evaluation U = (u_h << 55) | w_t <_u thr63 using
+ * two block-outer vpshufb passes (planes 0..3 then planes 4..6) with
+ * vpaddusb window controls and unsigned vpmaxub/vpcmpeqb borrow folding,
+ * keeping peak YMM live count <= 13 (zero stack spills, zero gathers). */
+#    if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#    endif
+static uint32_t
+bernoulli32_avx2(const __m256i ql[4], __m256i qh0, __m256i qh1,
+                 __m256i qh2, __m256i qh3, __m256i uh32,
+                 const gauss_pool *pool, uint32_t *eq_out,
+                 uint32_t *ex_out)
+{
+    const int nblk = SAMPLE_Y_POOL_T_STRIDE / 16;
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i x70 = _mm256_set1_epi8(0x70);
+    const __m256i x10 = _mm256_set1_epi8(0x10);
+    __m256i tb0, tb1, tb2, tb3, tb4, tb5, tb6, tb7;
+    __m256i wb0, wb1, wb2, wb3, wb4, wb5, wb6;
+    __m256i d, ge;
+    uint32_t eq_bits, lt_hi_bits, ge_low_bits;
+    int blk;
+
+    finish_planes4_avx2(qh0, qh1, qh2, qh3, &tb4, &tb5, &tb6, &tb7);
+    {
+        __m256i y0_mask = _mm256_cmpgt_epi8(zero, tb7);
+        __m256i thi8 =
+            _mm256_or_si256(_mm256_add_epi8(tb7, tb7),
+                            _mm256_and_si256(_mm256_srli_epi16(tb6, 7),
+                                             _mm256_set1_epi8(1)));
+        __m256i eq32 =
+            _mm256_andnot_si256(y0_mask, _mm256_cmpeq_epi8(uh32, thi8));
+        __m256i ge_hi =
+            _mm256_cmpeq_epi8(_mm256_max_epu8(uh32, thi8), uh32);
+        __m256i idx32 = prefix_indices32_epi8(eq32, pool->cnt_t);
+        __m256i ex32 = _mm256_and_si256(
+            eq32,
+            _mm256_cmpeq_epi8(
+                _mm256_max_epu8(
+                    idx32, _mm256_set1_epi8((char)SAMPLE_Y_POOL_T_WORDS)),
+                idx32));
+        tb6 = _mm256_and_si256(tb6, _mm256_set1_epi8(0x7F));
+        eq_bits = (uint32_t)_mm256_movemask_epi8(eq32);
+        lt_hi_bits = (uint32_t)_mm256_movemask_epi8(y0_mask) |
+                     ~(uint32_t)_mm256_movemask_epi8(ge_hi);
+        *eq_out = eq_bits;
+        *ex_out = (uint32_t)_mm256_movemask_epi8(ex32);
+        d = _mm256_or_si256(idx32, ex32);
+    }
+
+    {
+        __m256i ctrl = _mm256_adds_epu8(d, x70);
+        d = _mm256_sub_epi8(d, x10);
+        wb0 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[0]))),
+            ctrl);
+        wb1 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[1]))),
+            ctrl);
+        wb2 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[2]))),
+            ctrl);
+        wb3 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[3]))),
+            ctrl);
+        for (blk = 1; blk < nblk; blk++) {
+            ctrl = _mm256_adds_epu8(d, x70);
+            d = _mm256_sub_epi8(d, x10);
+            wb0 = _mm256_or_si256(
+                wb0,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[0] + 16 * blk))),
+                    ctrl));
+            wb1 = _mm256_or_si256(
+                wb1,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[1] + 16 * blk))),
+                    ctrl));
+            wb2 = _mm256_or_si256(
+                wb2,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[2] + 16 * blk))),
+                    ctrl));
+            wb3 = _mm256_or_si256(
+                wb3,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[3] + 16 * blk))),
+                    ctrl));
+            __asm__("" : "+x"(wb0), "+x"(wb1), "+x"(wb2), "+x"(wb3));
+        }
+    }
+
+    finish_planes4_avx2(ql[0], ql[1], ql[2], ql[3], &tb0, &tb1, &tb2,
+                        &tb3);
+    ge = _mm256_cmpeq_epi8(_mm256_max_epu8(wb0, tb0), wb0);
+#    define BERN_FOLD_GE(wb_reg, tb_reg)                             \
+        do {                                                         \
+            __m256i ge_b_ = _mm256_cmpeq_epi8(                       \
+                _mm256_max_epu8((wb_reg), (tb_reg)), (wb_reg));      \
+            __m256i eq_b_ = _mm256_cmpeq_epi8((wb_reg), (tb_reg));   \
+            ge = _mm256_andnot_si256(_mm256_andnot_si256(ge, eq_b_), \
+                                     ge_b_);                         \
         } while (0)
+    BERN_FOLD_GE(wb1, tb1);
+    BERN_FOLD_GE(wb2, tb2);
+    BERN_FOLD_GE(wb3, tb3);
+    __asm__("" : "+x"(ge));
 
-    lt = zero;
-    BERN_PLANE_STEP(0, tb0);
-    BERN_PLANE_STEP(1, tb1);
-    BERN_PLANE_STEP(2, tb2);
-    BERN_PLANE_STEP(3, tb3);
-    BERN_PLANE_STEP(4, tb4);
-    BERN_PLANE_STEP(5, tb5);
-    BERN_PLANE_STEP(6, tb6);
-#    undef BERN_PLANE_STEP
+    d = _mm256_add_epi8(d, _mm256_set1_epi8((char)(16 * nblk)));
+    {
+        __m256i ctrl = _mm256_adds_epu8(d, x70);
+        d = _mm256_sub_epi8(d, x10);
+        wb4 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[4]))),
+            ctrl);
+        wb5 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[5]))),
+            ctrl);
+        wb6 = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(
+                _mm_loadu_si128((const __m128i *)(pool->t_plane[6]))),
+            ctrl);
+        for (blk = 1; blk < nblk; blk++) {
+            ctrl = _mm256_adds_epu8(d, x70);
+            d = _mm256_sub_epi8(d, x10);
+            wb4 = _mm256_or_si256(
+                wb4,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[4] + 16 * blk))),
+                    ctrl));
+            wb5 = _mm256_or_si256(
+                wb5,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[5] + 16 * blk))),
+                    ctrl));
+            wb6 = _mm256_or_si256(
+                wb6,
+                _mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        (const __m128i *)(pool->t_plane[6] + 16 * blk))),
+                    ctrl));
+            __asm__("" : "+x"(wb4), "+x"(wb5), "+x"(wb6));
+        }
+    }
+    BERN_FOLD_GE(wb4, tb4);
+    BERN_FOLD_GE(wb5, tb5);
+    BERN_FOLD_GE(wb6, tb6);
+#    undef BERN_FOLD_GE
 
-    return (uint32_t)_mm256_movemask_epi8(
-        _mm256_or_si256(lt_hi32, _mm256_and_si256(eq32, lt)));
+    ge_low_bits = (uint32_t)_mm256_movemask_epi8(ge);
+    return lt_hi_bits | (eq_bits & ~ge_low_bits);
 }
 
 /* Compact up to 32 accepted int16_t magnitudes across two YMM registers
@@ -1351,26 +1407,28 @@ static inline int gauss_finalize_batch_avx2(
     const uint8_t *signs, gauss_pool *pool)
 {
     const __m256i zero = _mm256_setzero_si256();
-    __m256i c01 = pack16_cand_avx2(
-        _mm256_loadu_si256((const __m256i *)(x + 0)),
-        _mm256_loadu_si256((const __m256i *)(x + 8)), y + 0);
-    __m256i c23 = pack16_cand_avx2(
-        _mm256_loadu_si256((const __m256i *)(x + 16)),
-        _mm256_loadu_si256((const __m256i *)(x + 24)), y + 16);
-    __m256i zbyte = _mm256_permute4x64_epi64(
+    __m256i ql[4], qh0, qh1, qh2, qh3, c01, c23, zbyte;
+    uint32_t z0b, exfb, zfold, eqb, exb, acc;
+
+    split_contig_qwords_avx2(thr + 0, &ql[0], &qh0);
+    split_contig_qwords_avx2(thr + 8, &ql[1], &qh1);
+    split_contig_qwords_avx2(thr + 16, &ql[2], &qh2);
+    split_contig_qwords_avx2(thr + 24, &ql[3], &qh3);
+    acc = bernoulli32_avx2(ql, qh0, qh1, qh2, qh3,
+                           _mm256_loadu_si256((const __m256i *)rej), pool,
+                           &eqb, &exb);
+
+    c01 = pack16_cand_avx2(_mm256_loadu_si256((const __m256i *)(x + 0)),
+                           _mm256_loadu_si256((const __m256i *)(x + 8)),
+                           y + 0);
+    c23 = pack16_cand_avx2(_mm256_loadu_si256((const __m256i *)(x + 16)),
+                           _mm256_loadu_si256((const __m256i *)(x + 24)),
+                           y + 16);
+    zbyte = _mm256_permute4x64_epi64(
         _mm256_packs_epi16(_mm256_cmpeq_epi16(c01, zero),
                            _mm256_cmpeq_epi16(c23, zero)),
         0xD8);
-    __m256i uh32 = _mm256_loadu_si256((const __m256i *)rej);
-    __m256i t_lo[4], t_hi[4];
-    uint32_t z0b, exfb, zfold, eqb, exb, acc;
-    int g;
-
-    for (g = 0; g < 4; g++) {
-        u64x8_unzip32(thr + 8 * g, &t_lo[g], &t_hi[g]);
-    }
     zfold = fold32_eval_avx2(zbyte, pool, &z0b, &exfb);
-    acc = bernoulli32_avx2(t_lo, t_hi, uh32, pool, &eqb, &exb);
 
     return gauss_pack_emit16_avx2(r, coefcnt, len, c01, c23, acc & ~zfold,
                                   z0b, exfb, eqb, exb, signs, pool);
@@ -1390,7 +1448,7 @@ static inline int gauss_minibatch_fused_avx2(int32_t *r, size_t *coefcnt,
     const uint8_t *yp = batch + SAMPLE_Y_CDT_RAND_BYTES;
     const uint8_t *rej =
         batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES;
-    __m256i c_half[2], t_lo[4], t_hi[4], zbyte;
+    __m256i c_half[2], ql[4], qh[4], zbyte;
     uint32_t old_s = pool->cnt_s, new_s;
     __m256i cnt_s = _mm256_set1_epi32((int)old_s);
     uint32_t z0b, exfb, zfold, eqb, exb, acc;
@@ -1400,13 +1458,11 @@ static inline int gauss_minibatch_fused_avx2(int32_t *r, size_t *coefcnt,
 #        pragma GCC unroll 1
 #    endif
     for (half = 0; half < 2; half++) {
-        __m256i xv0, xv1;
+        __m256i xv0, xv1, tv0, tv1, tv2, tv3;
         __m256i yv0 = _mm256_cvtepu8_epi32(
             _mm_loadl_epi64((const __m128i *)(yp + 16 * half + 0)));
         __m256i yv1 = _mm256_cvtepu8_epi32(
             _mm_loadl_epi64((const __m128i *)(yp + 16 * half + 8)));
-        __m256i tv0, tv1, tv2, tv3;
-
         {
             __m256i f0 = _mm256_cvtepu16_epi32(
                 _mm_loadu_si128((const __m128i *)(batch + 32 * half + 0)));
@@ -1419,18 +1475,12 @@ static inline int gauss_minibatch_fused_avx2(int32_t *r, size_t *coefcnt,
             xv0 = resolve8_z(c0, amb0, fz0, idx0, pool->cb);
             xv1 = resolve8_z(c1, amb1, fz1, idx1, pool->cb);
         }
-
         c_half[half] = pack16_cand_avx2(xv0, xv1, yp + 16 * half);
         exp63_eo16_avx2(&tv0, &tv1, &tv2, &tv3, xv0, yv0, xv1, yv1);
-
-        t_lo[2 * half + 0] =
-            _mm256_blend_epi32(tv0, _mm256_slli_epi64(tv1, 32), 0xAA);
-        t_hi[2 * half + 0] =
-            _mm256_blend_epi32(_mm256_srli_epi64(tv0, 32), tv1, 0xAA);
-        t_lo[2 * half + 1] =
-            _mm256_blend_epi32(tv2, _mm256_slli_epi64(tv3, 32), 0xAA);
-        t_hi[2 * half + 1] =
-            _mm256_blend_epi32(_mm256_srli_epi64(tv2, 32), tv3, 0xAA);
+        split_eo_qwords_avx2(tv0, tv1, &ql[2 * half + 0],
+                             &qh[2 * half + 0]);
+        split_eo_qwords_avx2(tv2, tv3, &ql[2 * half + 1],
+                             &qh[2 * half + 1]);
     }
 
     new_s = (uint32_t)_mm_cvtsi128_si32(_mm256_castsi256_si128(cnt_s));
@@ -1444,7 +1494,7 @@ static inline int gauss_minibatch_fused_avx2(int32_t *r, size_t *coefcnt,
                            _mm256_cmpeq_epi16(c_half[1], zero)),
         0xD8);
     zfold = fold32_eval_avx2(zbyte, pool, &z0b, &exfb);
-    acc = bernoulli32_avx2(t_lo, t_hi,
+    acc = bernoulli32_avx2(ql, qh[0], qh[1], qh[2], qh[3],
                            _mm256_loadu_si256((const __m256i *)rej), pool,
                            &eqb, &exb);
 
