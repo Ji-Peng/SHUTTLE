@@ -72,14 +72,21 @@ def macro(path, name):
     return int(m.group(1))
 
 
-def mode_macro(path, name, mode):
+def mode_macros_block(path, name):
     txt = open(path).read()
-    m = re.search(
-        r"SHUTTLE_MODE == %d\s*\n#\s*define\s+%s\s+(\d+)" % (mode, name), txt
-    )
-    if not m:
-        raise SystemExit("macro %s (mode %d) not found" % (name, mode))
-    return int(m.group(1))
+    out = {}
+    for blk in re.split(r"#(?:if|elif)\s+SHUTTLE_MODE\s*==\s*", txt)[1:]:
+        m_id = re.match(r"(\d+)", blk)
+        if not m_id:
+            continue
+        mode = int(m_id.group(1))
+        body = blk.split("#else")[0].split("#endif")[0]
+        m = re.search(r"#\s*define\s+%s\s+(\d+)" % name, body)
+        if m:
+            out[mode] = int(m.group(1))
+    if set(out) != set(MODES):
+        raise SystemExit("macro %s not found for all modes in %s: %r" % (name, path, out))
+    return out
 
 
 def sample_y_unit_macros(path):
@@ -184,33 +191,41 @@ def main():
     args = ap.parse_args()
 
     unit_bytes = sample_y_unit_macros(SAMPLER_H)
-    ws_by_mode = {
-        m: mode_macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS", m) for m in MODES
-    }
+    ws_by_mode = mode_macros_block(SAMPLER_H, "SAMPLE_Y_POOL_S_WORDS")
+    wt_by_mode = mode_macros_block(SAMPLER_H, "SAMPLE_Y_POOL_T_WORDS")
+    wf_words_by_mode = mode_macros_block(SAMPLER_H, "SAMPLE_Y_POOL_F_WORDS")
+    cap_by_mode = mode_macros_block(SAMPLER_H, "SAMPLE_Y_BATCH_CAP")
     ws_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_S_WORD_BYTES")
-    wt = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORDS")
     wt_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_T_WORD_BYTES")
+    wf_word_bytes = macro(SAMPLER_H, "SAMPLE_Y_POOL_F_WORD_BYTES")
     sfresh = macro(SAMPLER_H, "SAMPLE_Y_CDT_FRESH_BITS")
     tfresh = macro(SAMPLER_H, "SAMPLE_Y_TAIL_FRESH_BITS")
     tpool = macro(SAMPLER_H, "SAMPLE_Y_TAIL_POOL_BITS")
     tbits = tfresh + tpool
 
-    batch_bytes = BATCH * (sfresh // 8 + 1 + (tfresh + 1) // 8)
+    batch_bytes = BATCH * (sfresh // 8 + 1 + tfresh // 8)
     if (
         ws_by_mode[128],
         ws_by_mode[256],
         ws_by_mode[512],
         ws_bytes,
-        wt,
+        wt_by_mode[128],
+        wt_by_mode[256],
+        wt_by_mode[512],
         wt_bytes,
+        wf_words_by_mode[128],
+        wf_words_by_mode[256],
+        wf_words_by_mode[512],
+        wf_word_bytes,
         sfresh,
         tfresh,
         tpool,
         batch_bytes,
-    ) != (33, 37, 45, 10, 32, 6, 16, 15, 48, 160):
+    ) != (33, 37, 45, 10, 80, 99, 136, 7, 1, 1, 2, 8, 16, 8, 55, 128):
         raise SystemExit(
             f"unexpected sampler.h layout constants: "
-            f"ws={ws_by_mode}x{ws_bytes}B wt={wt}x{wt_bytes}B sfresh={sfresh} "
+            f"ws={ws_by_mode}x{ws_bytes}B wt={wt_by_mode}x{wt_bytes}B "
+            f"wf={wf_words_by_mode}x{wf_word_bytes}B sfresh={sfresh} "
             f"tfresh={tfresh} tpool={tpool} batch={batch_bytes}"
         )
 
@@ -226,12 +241,17 @@ def main():
     p_s = Fraction(len(tops), 1 << sfresh)
     p_t = Fraction(1, 1 << tfresh)
 
-    # Exact acceptance probability of one candidate under min(thr63, 2^63) / 2^63.
+    # Exact acceptance probability of one candidate under min(thr63, 2^63) / 2^63
+    # and exact zero-candidate probability p_z0 = P(x=0, y=0) = (2^96 - Z[0]) / 2^104,
+    # bounded above by p_z0_hi = ceil(p_z0 * 2^40) / 2^40 for fast rational Horner.
     px = []
     prev = 1 << 96
     for v in vals + [0]:
         px.append(prev - v)
         prev = v
+
+    p_z0 = Fraction(px[0], (1 << 96) * 256)
+    p_z0_hi = Fraction((p_z0.numerator * (1 << 40) + p_z0.denominator - 1) // p_z0.denominator, 1 << 40)
 
     scale_u = 1 << tbits  # 2^63
     num = Fraction(0)
@@ -244,36 +264,53 @@ def main():
     acc = num / ((1 << 96) * 256 * scale_u)
     acc_lo = Fraction(math.floor(acc * (1 << 40)), 1 << 40)
 
+    wf_bits_by_mode = {m: 8 * wf_word_bytes * wf_words_by_mode[m] for m in MODES}
+    pool_bytes_by_mode = {
+        m: ws_by_mode[m] * ws_bytes
+        + wt_by_mode[m] * wt_bytes
+        + wf_words_by_mode[m] * wf_word_bytes
+        for m in MODES
+    }
+
     out = []
     out.append("=== SHUTTLE SampleY single-stream pool-format certification ===")
     out.append(
-        "pool: W_s = %d/%d/%d CDT words (%d bit, %d B), W_t = %d Bernoulli words "
-        "(%d bit, %d B); %d/%d/%d B total"
+        "pool: W_s = %d/%d/%d CDT words (%d bit, %d B), "
+        "W_t = %d/%d/%d Bernoulli words (%d bit in %d B), "
+        "W_f = %d/%d/%d zero-fold bits (%d/%d/%d B); %d/%d/%d B total"
         % (
             ws_by_mode[128],
             ws_by_mode[256],
             ws_by_mode[512],
             96 - sfresh,
             ws_bytes,
-            wt,
+            wt_by_mode[128],
+            wt_by_mode[256],
+            wt_by_mode[512],
             tpool,
             wt_bytes,
-            ws_by_mode[128] * ws_bytes + wt * wt_bytes,
-            ws_by_mode[256] * ws_bytes + wt * wt_bytes,
-            ws_by_mode[512] * ws_bytes + wt * wt_bytes,
+            wf_bits_by_mode[128],
+            wf_bits_by_mode[256],
+            wf_bits_by_mode[512],
+            wf_words_by_mode[128] * wf_word_bytes,
+            wf_words_by_mode[256] * wf_word_bytes,
+            wf_words_by_mode[512] * wf_word_bytes,
+            pool_bytes_by_mode[128],
+            pool_bytes_by_mode[256],
+            pool_bytes_by_mode[512],
         )
     )
     out.append(
-        "mini-batch: %d candidates, %d B ([32x%dB f:%d] [32x1B y:8] [32x2B fold|u_h:%d])"
-        % (BATCH, batch_bytes, sfresh // 8, sfresh, tfresh)
+        "mini-batch: %d candidates, %d B ([32x%dB f:%d] [32x1B y:8] [32x%dB u_h:%d])"
+        % (BATCH, batch_bytes, sfresh // 8, sfresh, tfresh // 8, tfresh)
     )
     out.append(
         "RCDT_Z: %d rows, %d distinct nonzero top%d + zero -> %d distinct values"
         % (len(vals), len(nz_tops), sfresh, len(tops))
     )
     out.append(
-        "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d"
-        % (len(tops), sfresh, log2(p_s), tfresh)
+        "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d, p_{z=0} = 2^%.3f (certified upper: %d/2^40)"
+        % (len(tops), sfresh, log2(p_s), tfresh, log2(p_z0), p_z0_hi.numerator)
     )
     out.append(
         "acceptance acc = %.12f (certified lower bound: %d/2^40)"
@@ -285,8 +322,10 @@ def main():
         T = d["KVEC"] * d["N"]
         B = d["B"]
         ws = ws_by_mode[mode]
-        pool_bytes = ws * ws_bytes + wt * wt_bytes
-        c_hdr = mode_macro(SAMPLER_H, "SAMPLE_Y_BATCH_CAP", mode)
+        wt = wt_by_mode[mode]
+        wf = wf_bits_by_mode[mode]
+        pool_bytes = pool_bytes_by_mode[mode]
+        c_hdr = cap_by_mode[mode]
         c_min = math.ceil(T / (BATCH * float(acc)))
         best = None
         for c in range(max(c_hdr - 4, c_min), c_hdr + 6):
@@ -294,15 +333,16 @@ def main():
             ecap = lower_tail(n_cand, acc_lo, T)
             es = upper_tail(n_cand, p_s, ws + 1)
             et = upper_tail(n_cand, p_t, wt + 1)
-            tot = ecap + es + et
+            ef = upper_tail(n_cand, p_z0_hi, wf + 1)
+            tot = ecap + es + et + ef
             if c == c_hdr:
-                hdr_eval = (tot, c, ecap, es, et)
+                hdr_eval = (tot, c, ecap, es, et, ef)
             if best is None or tot < best[0]:
-                best = (tot, c, ecap, es, et)
+                best = (tot, c, ecap, es, et, ef)
 
-        att, c, ecap, es, et = hdr_eval
+        att, c, ecap, es, et, ef = hdr_eval
         sig_eps = B * att
-        opt_att, opt_c, _, _, _ = best
+        opt_att, opt_c, _, _, _, _ = best
         opt_sig = B * opt_att
         sign_bytes = (T + 7) // 8
         mean_batches = T / (BATCH * float(acc))
@@ -319,12 +359,13 @@ def main():
             "unconstrained optimum c = %d, log2 eps_attempt = %.2f, log2 eps_sig = %.2f)"
             % (c, BATCH * c, opt_c, log2(opt_att), log2(opt_sig))
         )
-        out.append("  log2 P[Bin(%d, acc_lo) < %d]   = %.2f" % (BATCH * c, T, log2(ecap)))
-        out.append("  log2 P[Bin(%d, p_s) > %d]       = %.2f" % (BATCH * c, ws, log2(es)))
+        out.append("  log2 P[Bin(%d, acc_lo) < %d]    = %.2f" % (BATCH * c, T, log2(ecap)))
+        out.append("  log2 P[Bin(%d, p_s) > %d]        = %.2f" % (BATCH * c, ws, log2(es)))
         out.append("  log2 P[Bin(%d, p_t) > %d]       = %.2f" % (BATCH * c, wt, log2(et)))
-        out.append("  log2 eps_pool per attempt       = %.2f" % log2(att))
+        out.append("  log2 P[Bin(%d, p_{z=0}) > %d]   = %.2f" % (BATCH * c, wf, log2(ef)))
+        out.append("  log2 eps_pool per attempt        = %.2f" % log2(att))
         out.append(
-            "  log2 eps_pool per sig (xB=%d)   = %.2f   (gate: < %d)"
+            "  log2 eps_pool per sig (xB=%d)    = %.2f   (gate: < %d)"
             % (B, log2(sig_eps), TARGET_LOG2)
         )
         out.append(

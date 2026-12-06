@@ -17,7 +17,7 @@ byte-for-byte equal. A divergence is a bug.
 | `drng_ref.py` | `ref/drng.c` | SM3 Hash-DRBG (`init/get_random_number`); SM3("abc") KAT |
 | `rans_ref.py` | `ref/rans.c` (via `tools/rans.py`) | SHUTTLE block-plan rANS encode/decode + re-encode equality |
 | `sampler_ref.py` | `ref/sampler.c`, `ref/sampler_u.c` | `cdt_scan96` (96-bit 3x32 limb, borrow-fold), `sampler_u` (MSB-first 80-bit CLZ + 57-bit mantissa + Q62 ApproxLog) |
-| `gauss_ref.py` | `ref/approx_exp.h`, `ref/sampler.c`, `ref/polyvec.c` | ApproxExp Q63 threshold kernel (16-entry table + degree-6 polynomial), `gauss_finalize` zero-fold, the SampleY pool format (5-byte candidate words, per-attempt CDT and Bernoulli pools, exhaustion flag) and the ExpandS mini-batch byte schedule |
+| `gauss_ref.py` | `ref/approx_exp.h`, `ref/sampler.c`, `ref/polyvec.c` | ApproxExp Q63 threshold kernel (16-entry table + degree-6 polynomial), `gauss_finalize` zero-fold, the SampleY pool format (4-byte candidate words, per-attempt CDT, Bernoulli, and zero-fold pools, exhaustion flag) and the ExpandS mini-batch byte schedule |
 | `rounding_ref.py` | `ref/rounding.c` | CompressY/StretchS/RoundB, mod-2q lift, MakeHint/UseHint, `mat_mul_2q`/`mat_mul_z1_2q` (NTT-domain), the centered-sqnorm gates |
 | `irs_ref.py` | `ref/irs.c`, `ref/sampler_u.c` | `sampler_u_decode` (18-byte block), the `u_q44` form (2 r^2 ln2), `R_transition` (sign-normalize + 15 boundary pairs), `reject_sample` (single bulk `tau*18` buffer, ascending-j) |
 | `xof_ref.py` | `ref/symmetric.c`, `ref/xof.h`, `ref/polyvec.c` | the XOF layer (SHA3_MODE SHAKE128/256 via `hashlib`; NGCC_MODE SM3 DRBG) + the `uniform_stream`/`gauss_stream` one-squeeze-per-fill engines |

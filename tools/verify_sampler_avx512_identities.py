@@ -280,28 +280,28 @@ def verify_bernoulli_fold(max_t_odd: int):
     if max_t_odd > 0x80000000:
         raise SystemExit(f"unexpected max_t_odd={max_t_odd:#x} > 0x80000000")
     # Exhaustively test boundary values of (uh, th, phi, tl_hi, plo, tl_lo)
-    # for the 2-limb 32-bit borrow fold (((uh << 16) | phi) <_u (t_odd + b0)).
-    ths = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF, 0x8000]
-    uhs = [0, 1, 2, 0x3FFF, 0x7FFD, 0x7FFE, 0x7FFF]
-    his = [0, 1, 0x7FFF, 0xFFFE, 0xFFFF]
+    # for the 2-limb 32-bit borrow fold (((uh << 23) | phi) <_u (t_odd + b0)).
+    ths = [0, 1, 2, 0x7F, 0xFD, 0xFE, 0xFF, 0x100]
+    uhs = [0, 1, 2, 0x7F, 0xFD, 0xFE, 0xFF]
+    his = [0, 1, 0x3FFFFF, 0x7FFFFE, 0x7FFFFF]
     los = [0, 1, 0x7FFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF]
 
     for th in ths:
-        for tl_hi in ([0] if th == 0x8000 else his):
-            t_odd = ((th << 16) | tl_hi) & M32
+        for tl_hi in ([0] if th == 0x100 else his):
+            t_odd = ((th << 23) | tl_hi) & M32
             if t_odd > max_t_odd:
                 continue
             for uh in uhs:
-                for phi in (0, 1, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0xFFFF, 0xFFFF):
-                    u_top = ((uh << 16) | phi) & M32
+                for phi in (0, 1, tl_hi - 1 if tl_hi > 0 else 0, tl_hi, (tl_hi + 1) & 0x7FFFFF, 0x7FFFFF):
+                    u_top = ((uh << 23) | phi) & M32
                     for tl_lo in los:
                         for plo in (0, tl_lo, 0xFFFFFFFF):
                             b0 = 1 if plo < tl_lo else 0
                             t_adj = (t_odd + b0) & M32
                             got = 1 if u_top < t_adj else 0
                             if uh == th:
-                                u63 = (uh << 48) | (phi << 32) | plo
-                                t63 = (th << 48) | (tl_hi << 32) | tl_lo
+                                u63 = (uh << 55) | (phi << 32) | plo
+                                t63 = (th << 55) | (tl_hi << 32) | tl_lo
                                 want = 1 if u63 < t63 else 0
                             else:
                                 want = 1 if uh < th else 0

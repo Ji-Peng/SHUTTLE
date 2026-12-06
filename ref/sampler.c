@@ -7,7 +7,7 @@
  *     (grouped 12-byte full-width 96-bit borrow-fold scan).
  *   - `gauss_pool_load`, `sampler_sigma2`, `sampler_thresh63_batch`,
  *     `gauss_finalize`, and `gauss_finalize_batch` for SampleY's 16-bit
- * CDT + 15-bit Q63 Bernoulli pool format.
+ * CDT + 8-bit Q63 Bernoulli + zero-fold pool format.
  *
  * Constant-time guarantees:
  *   - All RCDT scans iterate over the public table row count `entries`
@@ -78,6 +78,7 @@ void noise_magnitude_batch(int32_t *m_out, const uint8_t *rand,
 void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 {
     const uint8_t *tp = rand + SAMPLE_Y_POOL_S_BYTES;
+    const uint8_t *fp = tp + SAMPLE_Y_POOL_T_BYTES;
     int k;
     for (k = 0; k < SAMPLE_Y_POOL_S_WORDS; k++) {
         const uint8_t *sp = rand + SAMPLE_Y_POOL_S_WORD_BYTES * k;
@@ -92,11 +93,18 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     }
     for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
         const uint8_t *wp = tp + SAMPLE_Y_POOL_T_WORD_BYTES * k;
-        p->t[k] =
-            (uint64_t)load_le32(wp) | ((uint64_t)load_le16(wp + 4) << 32);
+        p->t[k] = (uint64_t)load_le32(wp) |
+                  ((uint64_t)(load_le24(wp + 4) & 0x7FFFFFu) << 32);
+    }
+    for (; k < SAMPLE_Y_POOL_T_ALLOC; k++) {
+        p->t[k] = 0;
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_F_WORDS; k++) {
+        p->f[k] = load_le64(fp + SAMPLE_Y_POOL_F_WORD_BYTES * k);
     }
     p->cnt_s = 0;
     p->cnt_t = 0;
+    p->cnt_f = 0;
     p->exhausted = 0;
     gauss_pool_prepare(p);
 }
@@ -132,16 +140,17 @@ void sampler_thresh63_batch(uint64_t *thr, const int32_t *x,
 }
 
 int gauss_finalize(int32_t *out, uint32_t x, uint32_t y, uint64_t thr63,
-                   uint32_t w16, uint64_t tail_lo, uint32_t sign_bit)
+                   uint32_t u_h, uint64_t tail_lo, uint32_t fold_bit,
+                   uint32_t sign_bit)
 {
     const uint64_t tmask = (UINT64_C(1) << SAMPLE_Y_TAIL_POOL_BITS) - 1u;
     int32_t cand = (int32_t)((x << 8) | (y & 0xFFu));
-    uint32_t fold = w16 & 1u;
-    uint64_t u_h = (uint64_t)((w16 >> 1) & 0x7FFFu);
-    uint64_t u = (u_h << SAMPLE_Y_TAIL_POOL_BITS) | (tail_lo & tmask);
+    uint64_t u = ((uint64_t)(u_h & 0xFFu) << SAMPLE_Y_TAIL_POOL_BITS) |
+                 (tail_lo & tmask);
     uint32_t accept = ct_lt_u64(u, thr63); /* ct: no branch */
     uint32_t z0 = ct_is_zero_u32((uint32_t)cand);
-    uint32_t keep = accept & (1u ^ (z0 & fold));      /* ct: no branch */
+    uint32_t keep =
+        accept & (1u ^ (z0 & (fold_bit & 1u)));       /* ct: no branch */
     *out = ct_select_i32(sign_bit & 1u, -cand, cand); /* ct: no branch */
     return (int)keep;
 }
@@ -156,9 +165,13 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
         return 0;
     }
     for (j = 0; j < GAUSS_BATCH && *coefcnt < len; j++) {
-        uint32_t w16 =
-            load_le16(rej + (size_t)SAMPLE_Y_TAIL_FRESH_BYTES * (size_t)j);
-        uint32_t amb = tail_ambiguous(w16, thr[j]);
+        uint32_t uh = (uint32_t)rej[j];
+        uint32_t z0 = ct_is_zero_u32((uint32_t)x[j] | (uint32_t)y[j]);
+        uint32_t fidx = pool_take(&pool->cnt_f, &pool->exhausted, z0,
+                                  SAMPLE_Y_POOL_F_BITS);
+        uint32_t fold =
+            pool_select_bit(pool->f, SAMPLE_Y_POOL_F_WORDS, fidx);
+        uint32_t amb = tail_ambiguous(uh, thr[j]);
         uint32_t idx = pool_take(&pool->cnt_t, &pool->exhausted, amb,
                                  SAMPLE_Y_POOL_T_WORDS);
         uint64_t tail_lo =
@@ -167,7 +180,7 @@ int gauss_finalize_batch(int32_t *r, size_t *coefcnt, size_t len,
             (uint32_t)(signs[*coefcnt >> 3] >> (*coefcnt & 7u)) & 1u;
         int32_t val;
         int keep = gauss_finalize(&val, (uint32_t)x[j], (uint32_t)y[j],
-                                  thr[j], w16, tail_lo, sgn);
+                                  thr[j], uh, tail_lo, fold, sgn);
         if (keep) {
             r[(*coefcnt)++] = val;
         }

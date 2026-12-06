@@ -106,9 +106,9 @@ The two backends are distinct primitives and therefore define two distinct KAT s
 
 | Level | Default (SM3) backend | SHAKE backend |
 | --- | --- | --- |
-| SHUTTLE-128 | 10058834137684895099 | 9867519758536088011 |
-| SHUTTLE-256 | 3555290854488782958 | 16426860520625395094 |
-| SHUTTLE-512 | 9913036612653603332 | 11923901983166440068 |
+| SHUTTLE-128 | 6359741222161841568 | 12829697383674517978 |
+| SHUTTLE-256 | 11722879271635550055 | 10294428919746730751 |
+| SHUTTLE-512 | 2048130439896383851 | 15266866881891991231 |
 
 The `KAT_<level>_<MODE>` pins in `ref/Makefile` (mirrored in `avx2/Makefile` and `avx512/Makefile`) are authoritative. A change that alters any output re-records the pins in all three Makefiles and this table in the same commit.
 
