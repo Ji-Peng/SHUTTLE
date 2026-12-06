@@ -30,8 +30,8 @@
 
 /* ceil(q / alpha_b): the legal value range [0, CEIL_Q_ALPHA_B) of a packed
  * pk field b1 = b/alpha_b.  Reproducible closed form of (q, alpha_b):
- * 7681 / 30721 / 14849.  NOTE 2^d_b can EXCEED this (8192>7681,
- * 32768>30721, 16384>14849), so a malformed pk can carry an over-range b1
+ * 3841 / 15361 / 14849.  NOTE 2^d_b can EXCEED this (4096>3841,
+ * 16384>15361, 16384>14849), so a malformed pk can carry an over-range b1
  * -> pk_decode must range-check it. */
 #define CEIL_Q_ALPHA_B (((Q) + (ALPHA_B)-1) / (ALPHA_B))
 
@@ -912,12 +912,12 @@ static inline int32_t sig_join_z(int32_t head, int32_t low, int b)
 {
     /* = 2^b*head + low, no modular reduction.  Done in UNSIGNED
      * arithmetic: `head` is a signed quotient whose low slot is negative
-     * (RANS_Q0_LO is -26/-17/-16, RANS_QS_LO is -15/-24), and C99 6.5.7
-     * makes left-shifting a negative value undefined behaviour even though
-     * every compiler we use emits an arithmetic shift.  The bit pattern
-     * (hence the reconstructed coefficient) is identical to `(head << b) |
-     * low`; verified exhaustively over the reachable (head, low, b)
-     * ranges. */
+     * (RANS_Q0_LO is -24/-24/-37, RANS_QS_LO is -36/-41/-36), and
+     * C99 6.5.7 makes left-shifting a negative value undefined behaviour
+     * even though every compiler we use emits an arithmetic shift.  The
+     * bit pattern (hence the reconstructed coefficient) is identical to
+     * `(head << b) | low`; verified exhaustively over the reachable (head,
+     * low, b) ranges. */
     return (int32_t)(((uint32_t)head << b) | (uint32_t)low);
 }
 

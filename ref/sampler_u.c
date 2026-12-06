@@ -8,12 +8,10 @@
  * ApproxLog kernel is reused from approx_log.h; this file owns only
  * the MSB-first extraction, the (j, x_q64) split, and the byte schedule.
  *
- * Constant-time: the two bit-extraction helpers are branchless; clz over
- * the 80-bit string uses __builtin_clzll on known-nonzero limbs plus
- * arithmetic masking (no data-dependent branch).  __builtin_bswap64 /
- * __builtin_clzll are GCC/Clang builtins (also available under -Wpedantic;
- * they are not the
- * __int128 extension).  NO float, NO division.
+ * Constant-time: the two bit-extraction helpers are pure ISO C99 and
+ * branchless; clz over the 80-bit string delegates to ct_clz80_msb_first
+ * (barriered arithmetic masking over all 10 bytes, no __builtin_clzll,
+ * no bsr/lzcnt, and no data-dependent branch).  NO float, NO division.
  */
 #include "sampler_u.h"
 

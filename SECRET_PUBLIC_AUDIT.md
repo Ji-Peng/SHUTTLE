@@ -35,7 +35,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 
 - Gaussian and noise sample values, sign bits, CDT decisions, ApproxExp acceptance values, pool state that depends on accepted samples, and the generated secret-key / signing vectors are `secret`.
 - XOF output block counts derived from fixed sampler batch sizes, fixed squeeze sizes, lane counts, and mode constants are `public length`.
-- The 96-bit RCDT tables, the ApproxExp / ApproxLog polynomial tables, and the fixed distribution tables are `public`; indexes into them are allowed only through full scans (the branchless 96-bit `cdt_scan96` full-table scan + borrow-fold equality mask), fixed-lane SIMD selection, or documented constant-time table selection. SamplerU's `__builtin_clzll` (MSB-first bit extraction) lowers to `lzcnt`/`bsr` (NOT in the forbidden set) and consumes no float conversion (SHUTTLE is integer-only).
+- The 96-bit RCDT tables, the ApproxExp / ApproxLog polynomial tables, and the fixed distribution tables are `public`; indexes into them are allowed only through full scans (the branchless 96-bit `cdt_scan96` full-table scan + borrow-fold equality mask), fixed-lane SIMD selection, or documented constant-time table selection. SamplerU's MSB-first leading-zero count uses the branch-free pure-C99 `ct_clz80_msb_first` helper (barriered arithmetic masks, no `__builtin_clzll`/`lzcnt`/`bsr`) and consumes no float conversion (SHUTTLE is integer-only).
 
 ## IRS (see the "ISOCHRONY / LEAKAGE" notes in irs.h)
 
@@ -88,7 +88,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 |---|---|
 | NTT slot order divergence | KAT cross-backend equality + diff-fuzz + NTT-Boundary classification + `check-no-avx512` |
 | rnd/seed derivation order | KAT (deterministic SM3 DRBG) + diff-fuzz |
-| SamplerU MSB-first CLZ | ct_scan (no `cvtsi2sd`; `lzcnt`/`bsr` not forbidden) + KAT |
+| SamplerU MSB-first CLZ | ct_scan (no `cvtsi2sd`, `ct_clz80_msb_first` branch-free) + KAT |
 | keygen kappa timing | provisioning-time classification (Keygen) + dudect-sign |
 | XOF squeeze schedule determinism | KAT + Python reference sign replay |
 | sampler bit-consumption | KAT + Python reference sign replay |

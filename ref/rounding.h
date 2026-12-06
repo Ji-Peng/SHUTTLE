@@ -90,16 +90,16 @@ void stretch_s(poly out[KVEC], const poly in[KVEC]);
  * exact integer multiply.  Its only callers feed bounded small integers:
  *
  *   (1) KeyGen StretchS(1, s, e'): the constant block is the scalar 1
- *       (constant poly value 1), |s| <= B_{s,enc} <= 10, |e'| <= B_{e,enc}
+ *       (constant poly value 1), |s| <= B_{s,enc} = 9, |e'| <= B_{e,enc}
  *       <= 12.  Stretched coeff magnitudes:
- *         block 0 : alpha_1 * 1               = 90 / 135 / 144
- *         block s : alpha_s * B_{s,enc} <= 10*9 / 5*10 / 3*10  = 90 / 50 /
- * 30 block e : alpha_e * B_{e,enc} <= 5*10 / 5*12 / 3*12  = 50 / 60 / 36
- *       So every stretched coeff has magnitude <= 144 -- trivially within
+ *         block 0 : alpha_1 * 1              = 97 / 49 / 123
+ *         block s : alpha_s * B_{s,enc} <= 8*9 / 7*9 / 4*9  = 72 / 63 / 36
+ *         block e : alpha_e * B_{e,enc} <= 5*11 / 4*12 / 3*11 = 55 / 48 /
+ * 33 So every stretched coeff has magnitude <= 123 -- trivially within
  *       int32, no wrap.  The resulting norm^2 ~ B_k^2 ~ 85k-88k (int64).
  *
  *   (2) Sign sk_tilde = StretchS(sk_full): the SAME secret, so the SAME
- *       per-coeff bound <= 144.  sk_tilde feeds IRS with V =
+ *       per-coeff bound <= 123.  sk_tilde feeds IRS with V =
  *       ||sk_tilde||^2 <= B_k^2 ~ 88000.
  *
  * The translation identities
@@ -111,9 +111,9 @@ void stretch_s(poly out[KVEC], const poly in[KVEC]);
  * + x for every integer x.  (Round-half-AWAY-from-zero is NOT
  * shift-invariant
  * -- at a tie the round direction depends on the sign -- and breaks the
- * identity whenever a divisor alpha is even, e.g. alpha_1=90/alpha_s=10
- * for SHUTTLE-128, which silently made Sign reject ~81% of attempts at the
- * B_v gate.  See gen_rounding.py.)  This identity is what makes the
+ * identity whenever a divisor alpha is even, e.g. alpha_s=8 for
+ * SHUTTLE-128, alpha_e=4 for SHUTTLE-256, and alpha_s=4 for SHUTTLE-512.
+ * See gen_rounding.py.)  This identity is what makes the
  * verifier's commitment reconstruction from z = CompressY(y) + sk*c'
  * consistent in Sign.
  * ======================================================================
