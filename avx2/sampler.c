@@ -798,13 +798,39 @@ static inline __m256i exp63_horner_step_x4(__m256i p, __m256i xr,
 #    define EXP63_TAB_LO(i) ((int)(uint32_t)SHUTTLE_EXP63_T[i])
 #    define EXP63_TAB_HI(i) ((int)(uint32_t)(SHUTTLE_EXP63_T[i] >> 32))
 
+static inline void exp63_final_pair_avx2(__m256i *tv_ev, __m256i *tv_od,
+                                         __m256i p_ev, __m256i p_od,
+                                         __m256i m_ev_od, __m256i tab_lo0,
+                                         __m256i tab_lo1, __m256i tab_hi0,
+                                         __m256i tab_hi1)
+{
+    const __m256i mask4_64 = _mm256_set1_epi64x(0xF);
+    __m256i sel = _mm256_slli_epi32(m_ev_od, 28);
+    __m256i tlo = pool_blend_epi32(
+        _mm256_permutevar8x32_epi32(tab_lo0, m_ev_od),
+        _mm256_permutevar8x32_epi32(tab_lo1, m_ev_od), sel);
+    __m256i thi = pool_blend_epi32(
+        _mm256_permutevar8x32_epi32(tab_hi0, m_ev_od),
+        _mm256_permutevar8x32_epi32(tab_hi1, m_ev_od), sel);
+    __m256i n_raw = _mm256_srli_epi32(m_ev_od, 4);
+    __m256i w_ev = exp63_mulh3_x4(p_ev, exp63_hi32_x4(p_ev), tlo, thi);
+    __m256i w_od = exp63_mulh3_x4(p_od, exp63_hi32_x4(p_od),
+                                  exp63_hi32_x4(tlo), exp63_hi32_x4(thi));
+    *tv_ev = _mm256_srlv_epi64(_mm256_add_epi64(w_ev, w_ev),
+                               _mm256_and_si256(n_raw, mask4_64));
+    *tv_od = _mm256_srlv_epi64(
+        _mm256_add_epi64(w_od, w_od),
+        _mm256_and_si256(_mm256_srli_epi64(n_raw, 32), mask4_64));
+}
+
 /* Evaluate 16 Q63 thresholds in even/odd qword lane order:
  *   *tv0 = [thr0, thr2, thr4, thr6],
  *   *tv1 = [thr1, thr3, thr5, thr7],
  *   *tv2 = [thr8, thr10, thr12, thr14],
  *   *tv3 = [thr9, thr11, thr13, thr15].
- * All four cell indices m in [15, 96] pack into one YMM `mpk` so the
- * 5-step Horner loop holds 13 live YMMs with zero stack spills. */
+ * Pairs (m0, m1) and (m2, m3) inside one YMM `mpk` so each pair shares one
+ * 8-lane SHUTTLE_EXP63_T lookup, while keeping the 5-step Horner loop free
+ * of `mpk` and table constants (13 live YMMs, zero loop spills). */
 SAMPLER_INLINE void exp63_eo16_avx2(__m256i *tv0, __m256i *tv1,
                                     __m256i *tv2, __m256i *tv3,
                                     __m256i xv0_7, __m256i yv0_7,
@@ -819,17 +845,19 @@ SAMPLER_INLINE void exp63_eo16_avx2(__m256i *tv0, __m256i *tv1,
             _mm256_add_epi32(yv0_7, _mm256_slli_epi32(xv0_7, 9));
         __m256i sum1 =
             _mm256_add_epi32(yv8_15, _mm256_slli_epi32(xv8_15, 9));
-        __m256i m0, m1, m2, m3;
+        __m256i m0, m1, m2, m3, m01, m23;
         xr0 = exp63_header_x4(yv0_7, sum0, &m0);
         xr1 = exp63_header_x4(_mm256_srli_epi64(yv0_7, 32),
                               _mm256_srli_epi64(sum0, 32), &m1);
+        m01 = _mm256_or_si256(m0, _mm256_slli_epi64(m1, 32));
+        __asm__("" : "+x"(m01));
         xr2 = exp63_header_x4(yv8_15, sum1, &m2);
         xr3 = exp63_header_x4(_mm256_srli_epi64(yv8_15, 32),
                               _mm256_srli_epi64(sum1, 32), &m3);
-        mpk =
-            _mm256_or_si256(_mm256_or_si256(m0, _mm256_slli_epi64(m1, 8)),
-                            _mm256_or_si256(_mm256_slli_epi64(m2, 16),
-                                            _mm256_slli_epi64(m3, 24)));
+        m23 = _mm256_or_si256(_mm256_slli_epi64(m2, 16),
+                              _mm256_slli_epi64(m3, 48));
+        mpk = _mm256_or_si256(m01, m23);
+        __asm__("" : "+x"(mpk));
     }
 
     xrh0 = exp63_hi32_x4(xr0);
@@ -848,7 +876,6 @@ SAMPLER_INLINE void exp63_eo16_avx2(__m256i *tv0, __m256i *tv1,
     for (k = SHUTTLE_EXP63_DEGREE - 2; k >= 0; k--) {
         const __m256i ck =
             _mm256_set1_epi64x((long long)SHUTTLE_EXP63_C[k]);
-        __asm__("" : "+x"(mpk));
         p0 = exp63_horner_step_x4(p0, xr0, xrh0, ck);
         p1 = exp63_horner_step_x4(p1, xr1, xrh1, ck);
         p2 = exp63_horner_step_x4(p2, xr2, xrh2, ck);
@@ -856,49 +883,30 @@ SAMPLER_INLINE void exp63_eo16_avx2(__m256i *tv0, __m256i *tv1,
     }
 
     {
-        const __m256i tab_lo0 = _mm256_setr_epi32(
+        __m256i tab_lo0 = _mm256_setr_epi32(
             EXP63_TAB_LO(0), EXP63_TAB_LO(1), EXP63_TAB_LO(2),
             EXP63_TAB_LO(3), EXP63_TAB_LO(4), EXP63_TAB_LO(5),
             EXP63_TAB_LO(6), EXP63_TAB_LO(7));
-        const __m256i tab_lo1 = _mm256_setr_epi32(
+        __m256i tab_lo1 = _mm256_setr_epi32(
             EXP63_TAB_LO(8), EXP63_TAB_LO(9), EXP63_TAB_LO(10),
             EXP63_TAB_LO(11), EXP63_TAB_LO(12), EXP63_TAB_LO(13),
             EXP63_TAB_LO(14), EXP63_TAB_LO(15));
-        const __m256i tab_hi0 = _mm256_setr_epi32(
+        __m256i tab_hi0 = _mm256_setr_epi32(
             EXP63_TAB_HI(0), EXP63_TAB_HI(1), EXP63_TAB_HI(2),
             EXP63_TAB_HI(3), EXP63_TAB_HI(4), EXP63_TAB_HI(5),
             EXP63_TAB_HI(6), EXP63_TAB_HI(7));
-        const __m256i tab_hi1 = _mm256_setr_epi32(
+        __m256i tab_hi1 = _mm256_setr_epi32(
             EXP63_TAB_HI(8), EXP63_TAB_HI(9), EXP63_TAB_HI(10),
             EXP63_TAB_HI(11), EXP63_TAB_HI(12), EXP63_TAB_HI(13),
             EXP63_TAB_HI(14), EXP63_TAB_HI(15));
-        const __m256i mask4 = _mm256_set1_epi64x(0xF);
+        __asm__(""
+                : "+x"(tab_lo0), "+x"(tab_lo1), "+x"(tab_hi0),
+                  "+x"(tab_hi1));
 
-#    define EXP63_FINAL_ONE(tv_dst, p_v, sh_bits)                        \
-        do {                                                             \
-            __m256i ms_ = ((sh_bits) == 0)                               \
-                              ? mpk                                      \
-                              : _mm256_srli_epi64(mpk, (sh_bits));       \
-            __m256i sel_ = _mm256_slli_epi32(ms_, 28);                   \
-            __m256i tlo_ = pool_blend_epi32(                             \
-                _mm256_permutevar8x32_epi32(tab_lo0, ms_),               \
-                _mm256_permutevar8x32_epi32(tab_lo1, ms_), sel_);        \
-            __m256i thi_ = pool_blend_epi32(                             \
-                _mm256_permutevar8x32_epi32(tab_hi0, ms_),               \
-                _mm256_permutevar8x32_epi32(tab_hi1, ms_), sel_);        \
-            __m256i wv_ =                                                \
-                exp63_mulh3_x4((p_v), exp63_hi32_x4((p_v)), tlo_, thi_); \
-            __m256i nv_ = _mm256_and_si256(                              \
-                _mm256_srli_epi64(mpk, (sh_bits) + 4), mask4);           \
-            (tv_dst) =                                                   \
-                _mm256_srlv_epi64(_mm256_add_epi64(wv_, wv_), nv_);      \
-        } while (0)
-
-        EXP63_FINAL_ONE(*tv0, p0, 0);
-        EXP63_FINAL_ONE(*tv1, p1, 8);
-        EXP63_FINAL_ONE(*tv2, p2, 16);
-        EXP63_FINAL_ONE(*tv3, p3, 24);
-#    undef EXP63_FINAL_ONE
+        exp63_final_pair_avx2(tv0, tv1, p0, p1, mpk, tab_lo0, tab_lo1,
+                              tab_hi0, tab_hi1);
+        exp63_final_pair_avx2(tv2, tv3, p2, p3, _mm256_srli_epi32(mpk, 16),
+                              tab_lo0, tab_lo1, tab_hi0, tab_hi1);
     }
 }
 
