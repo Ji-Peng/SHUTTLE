@@ -596,27 +596,31 @@ int pack_sig(uint8_t *sig, const uint8_t seedC[CHALLENGESEEDBYTES],
              const poly z1[Z1LEN], const poly h[EM])
 {
     uint8_t *p = sig;
-    int i;
+    int i, rc;
     int32_t q0[SIG_NQ0], qs[SIG_NQS], hh[SIG_NH];
+    uint8_t rbuf[RANS_RESERVED_BYTES];
+    size_t rlen;
 
-    /* (1) seedC verbatim prefix. */
+    /* (1) Encode the self-delimiting rANS com region into a staging buffer
+     * first so caller `sig` receives no partial bytes if encoding aborts
+     * with -2 (out of support or reserve overflow). */
+    sig_gather_symbols(z1, h, q0, qs, hh);
+    rc = shuttle_rans_encode(rbuf, &rlen, RANS_RESERVED_BYTES, q0, qs, hh,
+                             SIG_NQ0, SIG_NQS, SIG_NH);
+    shuttle_zeroize(q0, sizeof(q0));
+    shuttle_zeroize(qs, sizeof(qs));
+    shuttle_zeroize(hh, sizeof(hh));
+    if (rc != 0) {
+        shuttle_zeroize(rbuf, sizeof(rbuf));
+        return -2;
+    }
+
+    /* (2) Commit seedC verbatim prefix and rANS com region + zero pad. */
     memcpy(p, seedC, CHALLENGESEEDBYTES);
     p += CHALLENGESEEDBYTES;
-
-    /* (2) Self-delimiting rANS com region (fixed RANS_RESERVED_BYTES, no
-     * 2-byte length prefix).  The encoder depends solely on the public
-     * (z1, h) values; out-of-support or reserve overflow returns -2 so
-     * Sign restarts with kappa advanced. */
-    uint8_t *rp = p;
-
-    sig_gather_symbols(z1, h, q0, qs, hh);
-    size_t rlen;
-    if (shuttle_rans_encode(rp, &rlen, RANS_RESERVED_BYTES, q0, qs, hh,
-                            SIG_NQ0, SIG_NQS, SIG_NH) != 0)
-        return -2;
-    /* Zero the trailing padding [rlen, RANS_RESERVED_BYTES) so every byte
-     * of the fixed container is uniquely pinned (no malleability). */
-    memset(rp + rlen, 0, RANS_RESERVED_BYTES - rlen);
+    memcpy(p, rbuf, rlen);
+    memset(p + rlen, 0, RANS_RESERVED_BYTES - rlen);
+    shuttle_zeroize(rbuf, sizeof(rbuf));
     p += RANS_RESERVED_BYTES;
 
     /* (3) Raw low-bit body R: z0 block (b0), then z_s block (b_s). */

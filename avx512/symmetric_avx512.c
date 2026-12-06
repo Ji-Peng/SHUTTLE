@@ -55,26 +55,17 @@
                 ++nblocks_;                                               \
             }                                                             \
             size_t tail_ = (out_len)-off_;                                \
-            uint8_t b0_[RATE], b1_[RATE], b2_[RATE], b3_[RATE],           \
-                b4_[RATE], b5_[RATE], b6_[RATE], b7_[RATE];               \
             if (nblocks_)                                                 \
                 SQBLK((out)[0], (out)[1], (out)[2], (out)[3], (out)[4],   \
                       (out)[5], (out)[6], (out)[7], nblocks_, (st));      \
             if (tail_) {                                                  \
                 size_t k_;                                                \
-                uint8_t *bp_[8];                                          \
-                bp_[0] = b0_;                                             \
-                bp_[1] = b1_;                                             \
-                bp_[2] = b2_;                                             \
-                bp_[3] = b3_;                                             \
-                bp_[4] = b4_;                                             \
-                bp_[5] = b5_;                                             \
-                bp_[6] = b6_;                                             \
-                bp_[7] = b7_;                                             \
-                SQBLK(bp_[0], bp_[1], bp_[2], bp_[3], bp_[4], bp_[5],     \
-                      bp_[6], bp_[7], 1, (st));                           \
+                uint8_t b_[8][RATE];                                      \
+                SQBLK(b_[0], b_[1], b_[2], b_[3], b_[4], b_[5], b_[6],    \
+                      b_[7], 1, (st));                                    \
                 for (k_ = 0; k_ < 8; k_++)                                \
-                    memcpy((out)[k_] + off_, bp_[k_], tail_);             \
+                    memcpy((out)[k_] + off_, b_[k_], tail_);              \
+                shuttle_zeroize(b_, sizeof(b_));                          \
             }                                                             \
         } while (0)
 

@@ -24,6 +24,7 @@
 #include "ct.h"
 #include "params.h"
 #include "test/prof.h" /* PT_SAMPLERU / PT_APPROXLOG -- ((void)0) unless PROF_TIME */
+#include "zeroize.h"
 
 /* Compile-time pins of the SamplerU byte/bit schedule. */
 _Static_assert(KAPPA_A == 80,
@@ -123,12 +124,16 @@ sampler_u_res sampler_u(xof_ctx *ctx)
 {
     uint8_t rho_a[SAMPLER_U_RHO_A_BYTES];
     uint8_t rho_b[SAMPLER_U_RHO_B_BYTES];
+    sampler_u_res res;
 
     xof256_squeeze(ctx, rho_a,
                    SAMPLER_U_RHO_A_BYTES); /* 10 exponent bytes  */
     xof256_squeeze(ctx, rho_b,
                    SAMPLER_U_RHO_B_BYTES); /* 8 mantissa bytes   */
-    return sampler_u_decode(rho_a, rho_b);
+    res = sampler_u_decode(rho_a, rho_b);
+    shuttle_zeroize(rho_a, sizeof(rho_a));
+    shuttle_zeroize(rho_b, sizeof(rho_b));
+    return res;
 }
 
 void sampler_u_x2(xof_ctx *ctx, sampler_u_res out[2])
@@ -157,4 +162,11 @@ void sampler_u_x2(xof_ctx *ctx, sampler_u_res out[2])
     approx_log2_frac_q62_x2(sel, xq, frac); /* both log2(b) at once */
     out[0].frac_q62 = frac[0];
     out[1].frac_q62 = frac[1];
+    shuttle_zeroize(rho_a0, sizeof(rho_a0));
+    shuttle_zeroize(rho_b0, sizeof(rho_b0));
+    shuttle_zeroize(rho_a1, sizeof(rho_a1));
+    shuttle_zeroize(rho_b1, sizeof(rho_b1));
+    shuttle_zeroize(sel, sizeof(sel));
+    shuttle_zeroize(xq, sizeof(xq));
+    shuttle_zeroize(frac, sizeof(frac));
 }

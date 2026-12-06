@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "fips202.h"
+#include "zeroize.h"
 
 static void keccakx4_absorb_once(__m256i s[25], unsigned int r,
                                  const uint8_t *in0, const uint8_t *in1,
@@ -140,7 +141,9 @@ void shake128x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out2[i] = t[2][i];
             out3[i] = t[3][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 void shake256x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
@@ -169,5 +172,7 @@ void shake256x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out2[i] = t[2][i];
             out3[i] = t[3][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }

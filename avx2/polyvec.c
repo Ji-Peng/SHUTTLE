@@ -893,6 +893,9 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
         c->coeffs[i] = c->coeffs[j];
         c->coeffs[j] = 1;
     }
+    shuttle_zeroize(nonce, sizeof(nonce));
+    shuttle_zeroize(block, sizeof(block));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *

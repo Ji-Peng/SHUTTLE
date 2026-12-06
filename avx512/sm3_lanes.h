@@ -32,6 +32,8 @@
 
 #    include <immintrin.h>
 
+#    include "zeroize.h"
+
 #    define SM3L_LANES 8
 
 typedef struct {
@@ -204,6 +206,7 @@ static void sm3l_compress(sm3l_state *st, const uint8_t *const m[8],
         st->s[6] = SM3L_X(st->s[6], g);
         st->s[7] = SM3L_X(st->s[7], h);
     }
+    shuttle_zeroize(w, sizeof(w));
 }
 
 /* dg[k] = big-endian SM3 digest held in lane k. */
@@ -221,6 +224,7 @@ static inline void sm3l_store(const sm3l_state *st, uint8_t dg[8][32])
         _mm256_storeu_si256((__m256i *)(void *)dg[k],
                             _mm256_shuffle_epi8(v[k], bswap));
     }
+    shuttle_zeroize(v, sizeof(v));
 }
 
 #else

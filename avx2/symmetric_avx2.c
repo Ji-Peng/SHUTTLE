@@ -63,16 +63,17 @@
                 ++nblocks_;                                             \
             }                                                           \
             size_t tail_ = (out_len)-off_;                              \
-            uint8_t b0_[RATE], b1_[RATE], b2_[RATE], b3_[RATE];         \
             if (nblocks_)                                               \
                 SQBLK((out)[0], (out)[1], (out)[2], (out)[3], nblocks_, \
                       (st));                                            \
             if (tail_) {                                                \
-                SQBLK(b0_, b1_, b2_, b3_, 1, (st));                     \
-                memcpy((out)[0] + off_, b0_, tail_);                    \
-                memcpy((out)[1] + off_, b1_, tail_);                    \
-                memcpy((out)[2] + off_, b2_, tail_);                    \
-                memcpy((out)[3] + off_, b3_, tail_);                    \
+                uint8_t b_[4][RATE];                                    \
+                SQBLK(b_[0], b_[1], b_[2], b_[3], 1, (st));             \
+                memcpy((out)[0] + off_, b_[0], tail_);                  \
+                memcpy((out)[1] + off_, b_[1], tail_);                  \
+                memcpy((out)[2] + off_, b_[2], tail_);                  \
+                memcpy((out)[3] + off_, b_[3], tail_);                  \
+                shuttle_zeroize(b_, sizeof(b_));                        \
             }                                                           \
         } while (0)
 

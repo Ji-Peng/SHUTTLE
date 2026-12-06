@@ -22,6 +22,8 @@
 #    include <immintrin.h>
 #endif
 
+#include "zeroize.h"
+
 #define PB RANS_PROB_BITS
 #define PSCALE (1u << PB)
 #define RN RANS_INTERLEAVED_STREAMS
@@ -914,19 +916,27 @@ static int enc_run_pair(uint32_t *x0p, uint32_t *x1p, uint8_t *out,
                         const rans_esym *tbl)
 {
     uint32_t tbl_off = (uint32_t)(tbl - rans_all_esym);
+    uint16_t offs[1024];
     size_t j = cnt;
+    int rc = 0;
+
     while (j > 0) {
-        uint16_t offs[1024];
         size_t chunk = (j > 1024u) ? 1024u : j;
         size_t base = j - chunk;
         if (RANS_UNLIKELY(rans_prep_offs(offs, src + base, chunk, lo, nn,
-                                         tbl_off) != 0))
-            return -2;
-        if (enc_run_offs(x0p, x1p, out, posp, offs, chunk, t0 + base) != 0)
-            return -2;
+                                         tbl_off) != 0)) {
+            rc = -2;
+            break;
+        }
+        if (enc_run_offs(x0p, x1p, out, posp, offs, chunk, t0 + base) !=
+            0) {
+            rc = -2;
+            break;
+        }
         j = base;
     }
-    return 0;
+    shuttle_zeroize(offs, sizeof(offs));
+    return rc;
 }
 #    else
 /* Portable branch-free first-byte renormalisation for the paired encoder

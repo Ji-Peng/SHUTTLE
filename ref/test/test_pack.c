@@ -406,6 +406,33 @@ static void test_negative(void)
             fail = 1;
     }
 
+    /* pack_sig must not write any bytes into caller `sig` when rANS
+     * encoding fails (returns -2 on out-of-support symbols). */
+    {
+        uint8_t sig[CRYPTO_BYTES];
+        uint8_t expect[CRYPTO_BYTES];
+        uint8_t seedC[CHALLENGESEEDBYTES];
+        poly z1[Z1LEN];
+        poly h[EM];
+        int rc, no_partial_ok;
+
+        memset(sig, 0xA5, sizeof(sig));
+        memset(expect, 0xA5, sizeof(expect));
+        memset(seedC, 0x3C, sizeof(seedC));
+        memset(z1, 0, sizeof(z1));
+        memset(h, 0, sizeof(h));
+        /* Out-of-support z0 coefficient forces shuttle_rans_encode -> -2.
+         */
+        z1[0].coeffs[0] = 1000000;
+        rc = pack_sig(sig, seedC, z1, h);
+        no_partial_ok =
+            (rc == -2) && (memcmp(sig, expect, sizeof(sig)) == 0);
+        report("pack_sig leaves sig untouched on -2 abort",
+               no_partial_ok ? 0 : 1);
+        if (!no_partial_ok)
+            fail = 1;
+    }
+
     (void)fail;
 }
 

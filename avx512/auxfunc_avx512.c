@@ -205,8 +205,9 @@ static void sm3_avx512_compress16(__m512i state[8],
     const __m512i bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 
+    __m512i W[16];
+
     for (size_t b = 0; b < nblk; b++) {
-        __m512i W[16];
         for (int k = 0; k < 16; k++)
             W[k] = _mm512_loadu_si512(
                 (const void *)(lane[k] + (size_t)b * 64));
@@ -216,6 +217,7 @@ static void sm3_avx512_compress16(__m512i state[8],
             W[j] = _mm512_shuffle_epi8(W[j], bswap);
         sm3_avx512_block16(state, W);
     }
+    shuttle_zeroize(W, sizeof(W));
 }
 
 /* 256-bit in-place 8x8 dword transpose (identical to the AVX2 build). */
@@ -276,6 +278,8 @@ static void sm3_avx512_store_digests(const __m512i state[8],
         _mm256_storeu_si256((__m256i *)dg[k], lo[k]);
         _mm256_storeu_si256((__m256i *)dg[8 + k], hi[k]);
     }
+    shuttle_zeroize(lo, sizeof(lo));
+    shuttle_zeroize(hi, sizeof(hi));
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,7 +402,8 @@ int sm3hash_avx512(const unsigned char *const msg[16],
     for (int k = 0; k < 16; k++)
         memcpy(digest[k], dg[k], 32);
     /* The staged final blocks hold the message tail (a whole DRBG state V
-     * for the 55/56-byte inputs of the XOF); leave nothing on the stack. */
+     * for the 55/56-byte inputs of the XOF); leave nothing on the stack.
+     */
     shuttle_zeroize(fb, sizeof(fb));
     shuttle_zeroize(dg, sizeof(dg));
     shuttle_zeroize(state, sizeof(state));

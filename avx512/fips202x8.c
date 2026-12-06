@@ -341,7 +341,9 @@ void shake128x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out6[i] = t[6][i];
             out7[i] = t[7][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 void shake256x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
@@ -384,7 +386,9 @@ void shake256x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out6[i] = t[6][i];
             out7[i] = t[7][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 static inline uint64_t load_le64_u(const uint8_t *p)

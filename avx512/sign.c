@@ -243,6 +243,7 @@ static void hash_ch(
     xof256_init(&hctx, encbuf,
                 1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
     xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
+    shuttle_zeroize(&hctx, sizeof(hctx));
 #endif
 }
 
