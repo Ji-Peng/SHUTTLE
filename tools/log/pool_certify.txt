@@ -5,31 +5,34 @@ RCDT_Z: 36 rows, 17 distinct nonzero top24 + zero -> 18 distinct values
 p_s = 18/2^24 = 2^-19.830, p_t = 2^-15
 acceptance acc = 0.889843593360 (certified lower bound: 978393377801/2^40)
 
-SHUTTLE-128: T = 1792 total outputs (single stream)
-  SAMPLE_Y_BATCH_CAP = 73 mini-batches (2336 candidates; unconstrained optimum c = 73, log2 eps = -195.31)
+SHUTTLE-128: T = 1792 total outputs, B = 24 worst-case attempts/sig
+  SAMPLE_Y_BATCH_CAP = 73 mini-batches (2336 candidates; unconstrained optimum c = 73, log2 eps_attempt = -195.31, log2 eps_sig = -190.72)
   log2 P[Bin(2336, acc_lo) < 1792]   = -210.10
-  log2 P[>16 CDT-ambiguous]       = -195.31
-  log2 P[>32 Bernoulli-ambiguous] = -248.77
+  log2 P[Bin(2336, p_s) > 16]       = -195.31
+  log2 P[Bin(2336, p_t) > 32]       = -248.87
   log2 eps_pool per attempt       = -195.31
-  log2 (2^80 queries * 2 eps / (1/2)) = -113.31   (joint pointwise factor - 1 over Q_s)
+  log2 eps_pool per sig (xB=24)   = -190.72   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -113.31   (joint pointwise factor - 1 over Q_s)
   expected stream consumption     = 62.9 mini-batches, 12643 B (9.41 SHA3 1344B units / 6.17 NGCC 2048B units)
 
-SHUTTLE-256: T = 3072 total outputs (single stream)
-  SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 120, log2 eps = -183.08)
+SHUTTLE-256: T = 3072 total outputs, B = 38 worst-case attempts/sig
+  SAMPLE_Y_BATCH_CAP = 120 mini-batches (3840 candidates; unconstrained optimum c = 120, log2 eps_attempt = -183.09, log2 eps_sig = -177.84)
   log2 P[Bin(3840, acc_lo) < 3072]   = -195.11
-  log2 P[>16 CDT-ambiguous]       = -183.08
-  log2 P[>32 Bernoulli-ambiguous] = -224.98
-  log2 eps_pool per attempt       = -183.08
-  log2 (2^80 queries * 2 eps / (1/2)) = -101.08   (joint pointwise factor - 1 over Q_s)
+  log2 P[Bin(3840, p_s) > 16]       = -183.09
+  log2 P[Bin(3840, p_t) > 32]       = -225.14
+  log2 eps_pool per attempt       = -183.09
+  log2 eps_pool per sig (xB=38)   = -177.84   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -101.09   (joint pointwise factor - 1 over Q_s)
   expected stream consumption     = 107.9 mini-batches, 21434 B (19.70 SHA3 1088B units / 10.47 NGCC 2048B units)
 
-SHUTTLE-512: T = 6144 total outputs (single stream)
-  SAMPLE_Y_BATCH_CAP = 231 mini-batches (7392 candidates; unconstrained optimum c = 232, log2 eps = -166.89)
+SHUTTLE-512: T = 6144 total outputs, B = 66 worst-case attempts/sig
+  SAMPLE_Y_BATCH_CAP = 231 mini-batches (7392 candidates; unconstrained optimum c = 232, log2 eps_attempt = -166.90, log2 eps_sig = -160.86)
   log2 P[Bin(7392, acc_lo) < 6144]   = -169.87
-  log2 P[>16 CDT-ambiguous]       = -167.00
-  log2 P[>32 Bernoulli-ambiguous] = -193.70
-  log2 eps_pool per attempt       = -166.81
-  log2 (2^80 queries * 2 eps / (1/2)) = -84.81   (joint pointwise factor - 1 over Q_s)
+  log2 P[Bin(7392, p_s) > 16]       = -167.01
+  log2 P[Bin(7392, p_t) > 32]       = -194.02
+  log2 eps_pool per attempt       = -166.82
+  log2 eps_pool per sig (xB=66)   = -160.78   (gate: < -150)
+  log2 (2^80 queries * 2 eps_att / (1/2)) = -84.82   (joint pointwise factor - 1 over Q_s)
   expected stream consumption     = 215.8 mini-batches, 42532 B (39.09 SHA3 1088B units / 20.77 NGCC 2048B units)
 
 VERDICT: PASS

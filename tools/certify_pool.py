@@ -3,35 +3,41 @@
 pool format and mini-batch caps (ref/sampler.h).
 
 SampleY draws all T = KVEC * N wide-Gaussian coefficients of an attempt from
-one continuous candidate stream backed by one CDT pool (W_s = 16 x 72-bit
-words) and one Bernoulli pool (W_t = 32 x 48-bit words), stopping after at
-most c = SAMPLE_Y_BATCH_CAP (73 / 120 / 231) 32-candidate mini-batches:
+one continuous candidate stream backed by one CDT pool and one Bernoulli pool,
+stopping after at most c = SAMPLE_Y_BATCH_CAP (73 / 120 / 231) 32-candidate
+mini-batches:
 
-  - CDT fresh word f (24 bits): ambiguous iff f == 0 or f == (Z_i >> 72) for
-    some row i of SHUTTLE_RCDT_Z (17 distinct nonzero values + 0 = 18 values),
-    so p_s = 18 / 2^24 exactly.
-  - Bernoulli fresh word u_h (15 bits): ambiguous iff u_h == thr63(x, y) >> 48.
-    When y == 0, thr63(x, 0) >= 2^63 so thr63 >> 48 >= 2^15 > u_h (ambiguity
-    probability 0); when y > 0, thr63 < 2^63 so thr63 >> 48 in [0, 2^15 - 1]
-    and independent uniform u_h matches with probability 2^-15.  Thus every
-    candidate is Bernoulli-ambiguous with probability <= p_t = 2^-15,
-    independently across candidates.
+  - CDT fresh word f (sfresh bits): ambiguous iff f == 0 or f ==
+    (Z_i >> (96 - sfresh)) for some row i of SHUTTLE_RCDT_Z, so
+    p_s = |H_sfresh| / 2^sfresh exactly, independently across all 32*c
+    candidates.
+  - Bernoulli fresh word u_h (tfresh bits): conditional on (x, y), ambiguous
+    iff u_h == thr63(x, y) >> tpool.  When y == 0, thr63(x, 0) >= 2^63 so
+    thr63 >> tpool >= 2^tfresh > u_h (ambiguity probability 0); when y > 0,
+    thr63 < 2^63 so thr63 >> tpool in [0, 2^tfresh - 1] and independent
+    uniform u_h matches with probability 2^-tfresh.  Conditional on all (x, y),
+    the tie indicators are independent with probability <= p_t = 2^-tfresh, so
+    their sum over <= 32*c consumed candidates is stochastically dominated by
+    Bin(32*c, p_t).
   - Candidate acceptance probability `acc`: evaluated in exact rational
     arithmetic over all 37 x 256 (x, y) pairs from the committed SHUTTLE_RCDT_Z
     masses and exact min(thr63(x, y), 2^63) / 2^63 Bernoulli acceptance, with
     1/2 zero-fold at (x, y) = (0, 0), then rounded down to acc_lo =
     floor(acc * 2^40) / 2^40 so the binomial lower tail is an exact upper bound.
 
-For cap c mini-batches (n = 32 * c candidates), an attempt restarts iff fewer
-than T candidates accept within n trials, or > W_s CDT ties occur, or > W_t
-Bernoulli ties occur:
+For cap c mini-batches (n = 32 * c candidates) and worst-case attempt budget
+B per signature (B = 24 / 38 / 66 for modes 128 / 256 / 512), an attempt
+restarts iff fewer than T candidates accept within n trials, or > W_s CDT ties
+occur, or > W_t Bernoulli ties occur:
 
-    P[exhaust] <= P[Bin(32c, acc_lo) < T]
-                + C(32c, W_s + 1) * p_s^(W_s + 1)
-                + C(32c, W_t + 1) * p_t^(W_t + 1).
+    eps_attempt <= P[Bin(32c, acc_lo) < T]
+                 + P[Bin(32c, p_s) >= W_s + 1]
+                 + P[Bin(32c, p_t) >= W_t + 1],
+    eps_sig     <= B * eps_attempt.
 
-All terms are evaluated in exact Python integer / rational arithmetic.  Exits
-non-zero if any header macro mismatches or if P[exhaust] > 2^-150 per attempt.
+All binomial tails are evaluated in exact Python integer / rational arithmetic
+(no union-bound approximation).  Exits non-zero if any header macro mismatches
+or if eps_sig >= 2^-150 per signature.
 """
 import argparse
 import math
@@ -49,12 +55,13 @@ ROOT = os.path.normpath(os.path.join(HERE, ".."))
 SAMPLER_H = os.path.join(ROOT, "ref", "sampler.h")
 
 MODES = {
-    128: dict(KVEC=7, N=256),
-    256: dict(KVEC=6, N=512),
-    512: dict(KVEC=6, N=1024),
+    128: dict(KVEC=7, N=256, B=24),
+    256: dict(KVEC=6, N=512, B=38),
+    512: dict(KVEC=6, N=1024, B=66),
 }
 BATCH = 32
-TARGET_LOG2 = -150.0
+TARGET_LOG2 = -150
+TARGET_EPS = Fraction(1, 1 << (-TARGET_LOG2))
 QS_LOG2 = 80
 
 
@@ -111,11 +118,6 @@ def log2(x):
     return math.log2(x.numerator) - math.log2(x.denominator)
 
 
-def upper_tail(n, p, k):
-    """Exact union-bound upper tail C(n, k) * p^k >= P[Bin(n, p) >= k]."""
-    return math.comb(n, k) * (p ** k) if k <= n else Fraction(0)
-
-
 def lower_tail(n, p, k):
     """Exact P[Bin(n, p) < k] in rational arithmetic via division-free Horner."""
     p = Fraction(p)
@@ -125,6 +127,19 @@ def lower_tail(n, p, k):
         return Fraction(1)
     P, D = p.numerator, p.denominator
     Q = D - P
+    dn = D ** n
+    if k <= n - k + 1:
+        # Sum the k lower terms j = 0 .. k-1:
+        # sum_{j=0}^{k-1} C(n, j) P^j Q^{n-j} = Q^{n-(k-1)} * sum_{j=0}^{k-1} C(n, j) P^j Q^{(k-1)-j}.
+        acc_l = 1
+        c = 1
+        p_pow = 1
+        for j in range(1, k):
+            c = c * (n - j + 1) // j
+            p_pow *= P
+            acc_l = acc_l * Q + c * p_pow
+        lt_num = (Q ** (n - k + 1)) * acc_l
+        return Fraction(lt_num, dn)
     m = n - k
     # S_m = sum_{r=0}^m C(n, r) Q^r P^{m - r}; then sum_{j=k}^n = P^k * S_m.
     acc_h = 1
@@ -134,22 +149,34 @@ def lower_tail(n, p, k):
         c = c * (n - r + 1) // r
         q_pow *= Q
         acc_h = acc_h * P + c * q_pow
-    dn = D ** n
     geq_num = (P ** k) * acc_h
     return Fraction(dn - geq_num, dn)
 
 
-def _selfcheck_lower_tail():
+def upper_tail(n, p, k):
+    """Exact binomial upper tail P[Bin(n, p) >= k] = 1 - P[Bin(n, p) < k]."""
+    if k <= 0:
+        return Fraction(1)
+    if k > n:
+        return Fraction(0)
+    return Fraction(1) - lower_tail(n, p, k)
+
+
+def _selfcheck_tails():
     p = Fraction(3, 7)
     q = 1 - p
-    for n, k in [(0, 0), (10, 4), (17, 11), (12, 13)]:
-        ref = sum(math.comb(n, j) * (p ** j) * (q ** (n - j))
-                  for j in range(min(k, n + 1)))
-        assert lower_tail(n, p, k) == ref
+    for n, k in [(0, 0), (10, 0), (10, 1), (10, 4), (17, 11), (12, 12), (12, 13)]:
+        ref_lt = sum(math.comb(n, j) * (p ** j) * (q ** (n - j))
+                     for j in range(min(k, n + 1)))
+        ref_ut = sum(math.comb(n, j) * (p ** j) * (q ** (n - j))
+                     for j in range(max(k, 0), n + 1))
+        assert lower_tail(n, p, k) == ref_lt
+        assert upper_tail(n, p, k) == ref_ut
+        assert lower_tail(n, p, k) + upper_tail(n, p, k) == 1
 
 
 def main():
-    _selfcheck_lower_tail()
+    _selfcheck_tails()
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--log", default=os.path.join(HERE, "log", "pool_certify.txt")
@@ -232,6 +259,7 @@ def main():
     rc = 0
     for mode, d in MODES.items():
         T = d["KVEC"] * d["N"]
+        B = d["B"]
         c_hdr = mode_macro(SAMPLER_H, "SAMPLE_Y_BATCH_CAP", mode)
         c_min = math.ceil(T / (BATCH * float(acc)))
         best = None
@@ -247,28 +275,37 @@ def main():
                 best = (tot, c, ecap, es, et)
 
         att, c, ecap, es, et = hdr_eval
+        sig_eps = B * att
         opt_att, opt_c, _, _, _ = best
+        opt_sig = B * opt_att
         sign_bytes = (T + 7) // 8
         mean_batches = T / (BATCH * float(acc))
         mean_stream_bytes = sign_bytes + pool_bytes + batch_bytes * mean_batches
+        sha3_unit, ngcc_unit = unit_bytes[mode]
 
         out.append("")
-        out.append("SHUTTLE-%d: T = %d total outputs (single stream)" % (mode, T))
+        out.append(
+            "SHUTTLE-%d: T = %d total outputs, B = %d worst-case attempts/sig"
+            % (mode, T, B)
+        )
         out.append(
             "  SAMPLE_Y_BATCH_CAP = %d mini-batches (%d candidates; "
-            "unconstrained optimum c = %d, log2 eps = %.2f)"
-            % (c, BATCH * c, opt_c, log2(opt_att))
+            "unconstrained optimum c = %d, log2 eps_attempt = %.2f, log2 eps_sig = %.2f)"
+            % (c, BATCH * c, opt_c, log2(opt_att), log2(opt_sig))
         )
         out.append("  log2 P[Bin(%d, acc_lo) < %d]   = %.2f" % (BATCH * c, T, log2(ecap)))
-        out.append("  log2 P[>%d CDT-ambiguous]       = %.2f" % (ws, log2(es)))
-        out.append("  log2 P[>%d Bernoulli-ambiguous] = %.2f" % (wt, log2(et)))
+        out.append("  log2 P[Bin(%d, p_s) > %d]       = %.2f" % (BATCH * c, ws, log2(es)))
+        out.append("  log2 P[Bin(%d, p_t) > %d]       = %.2f" % (BATCH * c, wt, log2(et)))
         out.append("  log2 eps_pool per attempt       = %.2f" % log2(att))
         out.append(
-            "  log2 (2^%d queries * 2 eps / (1/2)) = %.2f   "
+            "  log2 eps_pool per sig (xB=%d)   = %.2f   (gate: < %d)"
+            % (B, log2(sig_eps), TARGET_LOG2)
+        )
+        out.append(
+            "  log2 (2^%d queries * 2 eps_att / (1/2)) = %.2f   "
             "(joint pointwise factor - 1 over Q_s)"
             % (QS_LOG2, QS_LOG2 + 2 + log2(att))
         )
-        sha3_unit, ngcc_unit = unit_bytes[mode]
         out.append(
             "  expected stream consumption     = %.1f mini-batches, %.0f B "
             "(%.2f SHA3 %dB units / %.2f NGCC %dB units)"
@@ -276,8 +313,8 @@ def main():
                mean_stream_bytes / float(sha3_unit), sha3_unit,
                mean_stream_bytes / float(ngcc_unit), ngcc_unit)
         )
-        if log2(att) > TARGET_LOG2:
-            out.append("  FAIL: above 2^%.0f per attempt" % TARGET_LOG2)
+        if sig_eps >= TARGET_EPS:
+            out.append("  FAIL: eps_sig >= 2^%d per signature" % TARGET_LOG2)
             rc = 1
         if abs(c - opt_c) > 1:
             out.append("  FAIL: SAMPLE_Y_BATCH_CAP=%d far from optimum %d" % (c, opt_c))
