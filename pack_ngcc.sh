@@ -213,10 +213,13 @@ assemble() {
     # Profiling probe header (no-op; relative include "test/prof.h").
     cp -L "${REF}/${PROF_H}" "${dir}/test/prof.h"
 
-    # Per-backend benchmark result snapshots (speed + profiling), shipped as
-    # documentation of the measured numbers for this implementation tier.
-    cp -L "${srcdir}/test/speed.txt"     "${dir}/test/speed.txt"
-    cp -L "${srcdir}/test/profiling.txt" "${dir}/test/profiling.txt"
+    # Per-backend benchmark snapshots, shipped when present (generate them
+    # with `make -C <backend> speed_txt profile_txt` before packaging).
+    for f in speed.txt profiling.txt; do
+        if [ -f "${srcdir}/test/${f}" ]; then
+            cp -L "${srcdir}/test/${f}" "${dir}/test/${f}"
+        fi
+    done
 
     # Per-set scalar NTT oracle (relative include "ntt/<qset>/ntt_ref.h").
     cp -L "${REF}/ntt/${qs}/ntt_ref.c" "${dir}/ntt/${qs}/ntt_ref.c"
@@ -301,8 +304,9 @@ Per-folder file inventory:
   ntt/<qset>/ntt_ref.{c,h}  Per-set scalar NTT.
   <qset>/ntt*.{S,c}         Per-set vectorized NTT (Optimized/Additional only).
   test/prof.h               No-op profiling-probe header.
-  test/speed.txt            Measured end-to-end speed snapshot (this tier).
-  test/profiling.txt        Measured per-stage profiling snapshot (this tier).
+  test/speed.txt            Measured end-to-end speed snapshot (this tier,
+                            when generated before packaging).
+  test/profiling.txt        Measured per-stage profiling snapshot (idem).
 
 The matching Known-Answer-Test vectors are in ../Test_Vectors/.
 EOF
