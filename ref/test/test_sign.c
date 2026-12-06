@@ -435,6 +435,38 @@ int main(void)
         }
     }
 
+    /* ---- (k) sk public-key / tr consistency check ---- */
+    {
+        uint8_t *sk_bad = (uint8_t *)malloc(CRYPTO_SECRETKEYBYTES);
+        size_t sl = 0;
+        const size_t flip_offs[3] = {
+            0,                 /* seedA */
+            (size_t)SEEDBYTES, /* pkb */
+            (size_t)CRYPTO_PUBLICKEYBYTES +
+                (size_t)CHALLENGESEEDBYTES /* cached tr */
+        };
+        int k_fail = 0;
+        for (size_t t = 0; t < 3; ++t) {
+            memcpy(sk_bad, sk, CRYPTO_SECRETKEYBYTES);
+            sk_bad[flip_offs[t]] ^= 0x01u;
+            if (crypto_sign_signature(sig, &sl, msg, sizeof msg, sk_bad) !=
+                    -2 ||
+                crypto_sign_signature_rnd(sig, &sl, msg, sizeof msg,
+                                          sk_bad, rnd) != -2) {
+                printf(
+                    "[k] FAIL: Sign accepted tampered sk at offset %zu\n",
+                    flip_offs[t]);
+                k_fail = 1;
+            }
+        }
+        shuttle_zeroize(sk_bad, CRYPTO_SECRETKEYBYTES);
+        free(sk_bad);
+        if (k_fail)
+            fails++;
+        else
+            printf("[k] sk HashPK(pk)==tr consistency check OK\n");
+    }
+
     shuttle_zeroize(sk, CRYPTO_SECRETKEYBYTES);
     shuttle_zeroize(sk2, CRYPTO_SECRETKEYBYTES);
     free(pk);
