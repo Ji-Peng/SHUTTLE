@@ -91,8 +91,9 @@ void poly_ntt_import(poly16 *a)
  *  authorizes wiring them into the scheme hot path later.               *
  * ===================================================================== */
 
+#include <immintrin.h>
+
 #if SHUTTLE_NTT_SIGNED
-#    include <immintrin.h>
 /* Map the centered red16 output of s256_reduce_avx into [0,q): add q to
  * every negative int16 lane (constant-time sign-mask).  Operates in place
  * on the poly16 viewed as signed int16. */
@@ -173,19 +174,25 @@ void poly_pointwise_montgomery_simd(poly16 *c, const poly16 *a,
 
 void poly_ntt_simd_import(poly16 *a)
 {
-    /* Canonical (ref bit-reversed) order -> AVX2 backend-native slot order
-     * via nttunpack.  nttunpack consumes int32 standard-order [0,q)
-     * samples; widen each canonical-order lane to int32 then replay the
-     * forward shuffle ladder (no butterflies). */
-    int32_t src[N];
+    /* Canonical (ref bit-reversed) order -> AVX2 backend-native slot
+     * order. Across all three modes, s*_nttunpack_avx applies
+     * shuf8+shuf4+shuf2+shuf1 independently to each 32-coeff block, which
+     * maps [x_0..x_31] to [x_0, x_2, ..., x_30] followed by [x_1, x_3,
+     * ..., x_31].  Deinterleave even and odd uint16 lanes directly in
+     * registers without an int32[N] stack buffer. */
+    const __m256i vmask = _mm256_set1_epi32(0x0000FFFF);
     int i;
-    for (i = 0; i < N; i++)
-        src[i] = (int32_t)a->coeffs[i];
-#if SHUTTLE_MODE == 128
-    s256_nttunpack_avx((int16_t *)a->coeffs, src);
-#elif SHUTTLE_MODE == 256
-    s512_nttunpack_avx((int16_t *)a->coeffs, src);
-#elif SHUTTLE_MODE == 512
-    s1024_nttunpack_avx((int16_t *)a->coeffs, src);
-#endif
+    for (i = 0; i < N; i += 32) {
+        __m256i r0 = _mm256_loadu_si256((const __m256i *)&a->coeffs[i]);
+        __m256i r1 =
+            _mm256_loadu_si256((const __m256i *)&a->coeffs[i + 16]);
+        __m256i ev = _mm256_packus_epi32(_mm256_and_si256(r0, vmask),
+                                         _mm256_and_si256(r1, vmask));
+        __m256i od = _mm256_packus_epi32(_mm256_srli_epi32(r0, 16),
+                                         _mm256_srli_epi32(r1, 16));
+        _mm256_storeu_si256((__m256i *)&a->coeffs[i],
+                            _mm256_permute4x64_epi64(ev, 0xD8));
+        _mm256_storeu_si256((__m256i *)&a->coeffs[i + 16],
+                            _mm256_permute4x64_epi64(od, 0xD8));
+    }
 }
