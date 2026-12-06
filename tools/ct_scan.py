@@ -60,6 +60,7 @@ CCS = ("gcc", "clang", "cc")
 # and ad-hoc scans work without editing the Makefiles.
 OPTS = ("-O3", "-Os", "-O2", "-O1", "-O0")
 XOFS = ("ngcc", "sha3")
+VARIANTS = ("default", "lto")
 
 # Forbidden mnemonics (case-insensitive): integer/SIMD division, sqrt,
 # gather/scatter, and the int<->float conversion / FP-compare family.  This is
@@ -142,6 +143,47 @@ ALLOW_PUBLIC_DIVS = [
 ]
 
 FUNC_LABEL_RE = re.compile(r"^[0-9a-fA-F]+ <([^>]+)>:$")
+INLINE_FUNC_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)\(\):$")
+CRT_SKIP_FUNCS = {
+    "_init", "_fini", "_start", "_dl_relocate_static_pie",
+    "deregister_tm_clones", "register_tm_clones",
+    "__do_global_dtors_aux", "frame_dummy",
+}
+LTO_ENTRY_NAME = "shuttle_ct_scan_lto_entry.c"
+LTO_ENTRY_SRC = """\
+#include <stddef.h>
+#include <stdint.h>
+#include "api.h"
+#include "params.h"
+#include "polyvec.h"
+
+int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
+                           const uint8_t xi[SECRETSEEDBYTES]);
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
+                              size_t mlen, const uint8_t *sk,
+                              const uint8_t rnd[RNDBYTES]);
+
+volatile int shuttle_lto_sink;
+
+int main(int argc, char **argv)
+{
+    static uint8_t pk[CRYPTO_PUBLICKEYBYTES];
+    static uint8_t sk[CRYPTO_SECRETKEYBYTES];
+    static uint8_t sig[CRYPTO_BYTES];
+    static uint8_t xi[SECRETSEEDBYTES];
+    static uint8_t rnd[RNDBYTES];
+    size_t siglen = 0;
+    (void)argv;
+    xi[0] = (uint8_t)argc;
+    rnd[0] = (uint8_t)argc;
+    shuttle_lto_sink = crypto_sign_keypair_xi(pk, sk, xi);
+    shuttle_lto_sink += crypto_sign_signature_rnd(sig, &siglen, pk,
+                                                  sizeof pk, sk, rnd);
+    shuttle_lto_sink += crypto_sign_signature(sig, &siglen, pk, sizeof pk, sk);
+    shuttle_lto_sink += crypto_sign_verify(sig, siglen, pk, sizeof pk, pk);
+    return shuttle_lto_sink;
+}
+"""
 
 # Branch-free promises.  A conditional jump attributed (via the DWARF line
 # table, which keeps the original location of inlined code) to one of these
@@ -249,6 +291,7 @@ def backend_cflags(backend, mode, opt, xof, variant):
             "-mavx2", "-mbmi2", "-mpopcnt", "-march=x86-64", "-mtune=native",
             "-mno-avx512f",
             "-DUSE_AVX2_NTT", "-DUSE_AVX2_SAMPLER", "-DUSE_AVX2_SHAKE4X",
+            "-DUSE_AVX2_XOF_NWAY",
             *variant.extra_cflags,
         ]
     if backend == "avx512":
@@ -260,6 +303,7 @@ def backend_cflags(backend, mode, opt, xof, variant):
             "-mavx512vnni",
             "-mbmi2", "-mpopcnt", "-march=x86-64", "-mtune=native",
             "-DUSE_AVX512_NTT", "-DUSE_AVX512_SAMPLER",
+            "-DUSE_AVX512_XOF_NWAY",
             *variant.extra_cflags,
         ]
     raise ValueError(backend)
@@ -289,11 +333,30 @@ def backend_sources(backend, mode, xof, variant):
     return dedup
 
 
-def variants_for(backend, include_optional):
+def backend_lto_sources(backend, mode, xof, variant):
+    qset = QSETS[mode]
+    out = backend_sources(backend, mode, xof, variant)
+    if backend == "avx2":
+        out.append(f"{qset}/ntt_consts.c")
+    elif backend == "avx512":
+        out.append(f"{qset}/ntt_consts_avx512.c")
+    seen, dedup = set(), []
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            dedup.append(s)
+    return dedup
+
+
+def variants_for(backend, include_optional, selected=VARIANTS):
     # SHUTTLE is integer-only by default; there is NO opt-in float/IFMA exp
     # path, so --include-optional adds no variant.  Recorded as a deliberate
     # no-op.
-    return [Variant("default", (), ())]
+    table = {
+        "default": Variant("default", (), ()),
+        "lto": Variant("lto", ("-flto",), ()),
+    }
+    return [table[name] for name in selected]
 
 
 def extract_mnemonic(line):
@@ -308,34 +371,51 @@ def extract_mnemonic(line):
     return asm.split(None, 1)[0].lower()
 
 
+def _strip_clone_suffix(func):
+    return re.sub(
+        r"(?:\.(?:lto_priv|part|constprop|isra|cold)\.\d+)+$", "", func)
+
+
 def public_div_reason(backend, src, func, mnemonic):
     if not func or not re.match(r"^(?:i?div|sdiv|udiv)", mnemonic, re.IGNORECASE):
         return None
     src_name = Path(src).name
-    func_base = func.rsplit("/", 1)[-1]
+    func_base = _strip_clone_suffix(func.rsplit("/", 1)[-1])
     for backends, sources, func_re, reason in ALLOW_PUBLIC_DIVS:
         if backend in backends and src_name in sources and func_re.match(func_base):
             return reason
     return None
 
 
-def scan_objdump(text, backend, src):
+def scan_objdump(text, backend, src, lto_mode=False):
     forbidden, allowed = [], []
     current_func = None
+    inline_func = None
     loc = None
     for line in text.splitlines():
-        label = FUNC_LABEL_RE.match(line.strip())
+        s = line.strip()
+        label = FUNC_LABEL_RE.match(s)
         if label:
             current_func = label.group(1)
+            inline_func = None
             loc = None
             continue
-        m = SRC_LOC_RE.match(line.strip())
+        im = INLINE_FUNC_RE.match(s)
+        if im:
+            inline_func = im.group(1)
+            continue
+        m = SRC_LOC_RE.match(s)
         if m:
             loc = (m.group(1), int(m.group(2)))
             continue
         mnemonic = extract_mnemonic(line)
         if not mnemonic:
             continue
+        if lto_mode:
+            if not current_func or current_func in CRT_SKIP_FUNCS or current_func.endswith("@plt"):
+                continue
+            if loc and Path(loc[0]).name == LTO_ENTRY_NAME:
+                continue
         if JCC_RE.match(mnemonic) and loc and loc[1] > 0 and \
                 promised_branch_free(*loc):
             forbidden.append(f"{line.rstrip()}  # conditional jump in branch-free "
@@ -343,15 +423,72 @@ def scan_objdump(text, backend, src):
             continue
         if not BAD_MNEMONIC_RE.match(mnemonic):
             continue
-        if "gather" in mnemonic.lower() and (backend, Path(src).name) in ALLOW_GATHER_SOURCES:
+        eff_src = Path(loc[0]).name if (lto_mode and loc) else Path(src).name
+        if "gather" in mnemonic.lower() and (backend, eff_src) in ALLOW_GATHER_SOURCES:
             allowed.append(line.rstrip())
             continue
-        div_reason = public_div_reason(backend, src, current_func, mnemonic)
+        div_reason = public_div_reason(backend, eff_src, inline_func or current_func, mnemonic)
+        if not div_reason and inline_func and current_func:
+            div_reason = public_div_reason(backend, eff_src, current_func, mnemonic)
         if div_reason:
             allowed.append(f"{line.rstrip()}  # {div_reason}")
             continue
         forbidden.append(line.rstrip())
     return forbidden, allowed
+
+
+def _compile_and_scan_lto(backend, mode, cc, opt, xof, variant, objdir, lines):
+    cwd = ROOT / backend
+    cflags = backend_cflags(backend, mode, opt, xof, variant)
+    srcs = backend_lto_sources(backend, mode, xof, variant)
+    missing = [s for s in srcs if not (cwd / s).exists()]
+    if missing:
+        lines.append(f"BUILDFAIL lto missing sources: {' '.join(missing)}")
+        lines.append("RESULT: BUILDFAIL (missing source)")
+        return True, False, lines
+
+    stub = objdir / LTO_ENTRY_NAME
+    if not stub.exists() or stub.read_text() != LTO_ENTRY_SRC:
+        stub.write_text(LTO_ENTRY_SRC)
+    binp = objdir / f"{backend}_{xof}_{cc}_{opt.replace('-', '')}_{mode}_lto.bin"
+    cmd = [cc, *cflags, "-gdwarf-4", f"-DSHUTTLE_MODE={mode}",
+           str(stub), *srcs, "-lm", "-o", str(binp)]
+    p = run(cmd, cwd)
+    if p.returncode != 0:
+        lines.append(f"BUILDFAIL link lto (build bug, NOT a CT verdict): "
+                     f"{' '.join(shlex.quote(x) for x in cmd)}")
+        lines.extend("  " + x for x in (p.stderr or p.stdout).splitlines()[:20])
+        lines.append("RESULT: BUILDFAIL (compile error; CT-clean for everything that built)")
+        return True, False, lines
+
+    d = run(["objdump", "-d", "-l", str(binp)], cwd)
+    if d.returncode != 0:
+        lines.append(f"BUILDFAIL objdump lto: {d.stderr.strip()}")
+        lines.append("RESULT: BUILDFAIL (objdump error)")
+        return True, False, lines
+
+    forbidden, allowed = scan_objdump(d.stdout, backend, "lto_linked", lto_mode=True)
+    if forbidden:
+        lines.append("FAIL lto_linked: forbidden CT mnemonics")
+        lines.extend(f"  {x}" for x in forbidden[:60])
+        if len(forbidden) > 60:
+            lines.append(f"  ... {len(forbidden) - 60} more")
+        lines.append("RESULT: FAIL (CT violation)")
+        return False, True, lines
+
+    allow_note = ""
+    if allowed:
+        gather_count = sum(1 for x in allowed if "gather" in x.lower())
+        public_div_count = len(allowed) - gather_count
+        notes = []
+        if gather_count:
+            notes.append(f"allowlisted_gather={gather_count}")
+        if public_div_count:
+            notes.append(f"allowlisted_public_div={public_div_count}")
+        allow_note = "; " + "; ".join(notes)
+    lines.append(f"PASS lto_linked ({len(srcs)} sources){allow_note}")
+    lines.append("RESULT: PASS")
+    return True, True, lines
 
 
 def compile_and_scan(backend, mode, cc, opt, xof, variant, objdir):
@@ -368,6 +505,8 @@ def compile_and_scan(backend, mode, cc, opt, xof, variant, objdir):
     cflags = backend_cflags(backend, mode, opt, xof, variant)
     lines = [f"## backend={backend} mode={mode} cc={cc} opt={opt} xof={xof} variant={variant.name}"]
     lines.append(f"cc_version: {cc_version(cc)}")
+    if variant.name == "lto":
+        return _compile_and_scan_lto(backend, mode, cc, opt, xof, variant, objdir, lines)
     ct_fail = False
     build_fail = False
     for src in backend_sources(backend, mode, xof, variant):
@@ -460,6 +599,16 @@ def self_test():
               "   2:\t75 fc                \tjne    0 <f>\n")
     bad, allowed = scan_objdump(ctline, "ref", "loop.c")
     assert len(bad) == 1 and "ct.h:30" in bad[0], (bad, allowed)
+    # LTO mode attributes instructions via DWARF file + inline function names.
+    lto_sample = ("0000000000001000 <sign_internal.lto_priv.0>:\n"
+                  "keccak_shake256():\n"
+                  "/x/avx2/fips202.c:500\n"
+                  "   0:\t48 f7 f1             \tdiv    %rcx\n"
+                  "secret_step():\n"
+                  "/x/avx2/sign.c:700\n"
+                  "   3:\t48 f7 f1             \tdiv    %rcx\n")
+    bad, allowed = scan_objdump(lto_sample, "avx2", "lto_linked", lto_mode=True)
+    assert len(bad) == 1 and len(allowed) == 1, (bad, allowed)
     print("ct_scan.py self-test: PASS")
     return 0
 
@@ -471,6 +620,7 @@ def main():
     ap.add_argument("--ccs", default="gcc")
     ap.add_argument("--opts", default="-O3")
     ap.add_argument("--xofs", default="ngcc sha3")
+    ap.add_argument("--variants", default="all")
     ap.add_argument("--include-optional", action="store_true")
     ap.add_argument("--report", default=None)
     ap.add_argument("--self-test", action="store_true")
@@ -488,6 +638,7 @@ def main():
     ccs = parse_list(args.ccs, CCS)
     opts = parse_list(args.opts, OPTS)
     xofs = parse_list(args.xofs, XOFS)
+    variants = parse_list(args.variants, VARIANTS)
     objdir = Path(os.environ.get("CT_SCAN_OBJDIR", ROOT / "test" / ".ct_scan_objs"))
     objdir.mkdir(parents=True, exist_ok=True)
 
@@ -500,6 +651,7 @@ def main():
         f"compilers: {' '.join(ccs)}",
         f"opts: {' '.join(opts)}",
         f"xofs: {' '.join(xofs)}",
+        f"variants: {' '.join(variants)}",
         f"include_optional: {int(args.include_optional)} (no-op: SHUTTLE ships no float-exp variant)",
         "allowlist:",
         "  - gather: avx2/fips202x4.c and avx512/fips202x8.c public SHAKE lane pointers/offsets only",
@@ -510,7 +662,7 @@ def main():
     ct_ok = True
     build_ok = True
     for backend in backends:
-        for variant in variants_for(backend, args.include_optional):
+        for variant in variants_for(backend, args.include_optional, variants):
             for xof in xofs:
                 for mode in modes:
                     for cc in ccs:
