@@ -839,14 +839,18 @@ static inline int gauss_pack_emit32_avx2(int32_t *r, size_t *coefcnt,
     const __m256i eight = _mm256_set1_epi32(8);
     size_t need = len - *coefcnt;
     unsigned naccept = popcnt32_u32(accept);
-    unsigned consumed = GAUSS_BATCH, nwritten = naccept;
+    unsigned consumed, nwritten;
     uint32_t cmask, sw;
     __m256i p[4], o[4];
     __m256i pn, c0, c2, a0, a1, b0, b1, n01, q, s, ridx, rb0, rb1, mid;
     __m256i sv, one, sh;
     int32_t *dst;
     int i;
-    size_t j;
+
+    /* Per-minibatch accept count is independent of accepted magnitudes. */
+    SHUTTLE_CT_DECLASSIFY(&naccept, sizeof(naccept));
+    consumed = GAUSS_BATCH;
+    nwritten = naccept;
 
     if ((size_t)naccept >= need) {
         consumed = ct_select_nth_bit_u32(accept, (unsigned)need) + 1u;
@@ -899,14 +903,15 @@ static inline int gauss_pack_emit32_avx2(int32_t *r, size_t *coefcnt,
             _mm256_storeu_si256((__m256i *)(dst + 8 * i), o[i]);
         }
     } else {
-        int32_t tmp[GAUSS_BATCH];
+        __m256i nw = _mm256_set1_epi32((int)nwritten);
+        __m256i idx = iota;
         for (i = 0; i < 4; i++) {
-            _mm256_storeu_si256((__m256i *)(tmp + 8 * i), o[i]);
+            size_t off = *coefcnt + (size_t)(8 * i);
+            int32_t *outp = r + (off <= len ? off : len);
+            _mm256_maskstore_epi32(outp, _mm256_cmpgt_epi32(nw, idx),
+                                   o[i]);
+            idx = _mm256_add_epi32(idx, eight);
         }
-        for (j = 0; j < (size_t)nwritten; j++) {
-            dst[j] = tmp[j];
-        }
-        shuttle_zeroize(tmp, sizeof(tmp));
     }
     *coefcnt += nwritten;
     return (int)consumed;
@@ -1167,12 +1172,16 @@ int gauss_minibatch_avx2(int32_t *r, size_t *coefcnt, size_t len,
     {
         int32_t x[GAUSS_BATCH];
         uint64_t thr[GAUSS_BATCH];
+        int consumed;
         sampler_sigma2(x, batch, pool);
         sampler_thresh63_batch(thr, x, batch + SAMPLE_Y_CDT_RAND_BYTES);
-        return gauss_finalize_batch(
+        consumed = gauss_finalize_batch(
             r, coefcnt, len, x, batch + SAMPLE_Y_CDT_RAND_BYTES, thr,
             batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES, signs,
             pool);
+        shuttle_zeroize(x, sizeof(x));
+        shuttle_zeroize(thr, sizeof(thr));
+        return consumed;
     }
 #    endif
 }

@@ -225,7 +225,8 @@ static inline uint64_t load_le64(const uint8_t *p)
 
 static inline uint32_t ct_lt_u32(uint32_t a, uint32_t b)
 {
-    return (uint32_t)(((uint64_t)a - (uint64_t)b) >> 32) & 1u;
+    uint32_t r = (uint32_t)(((uint64_t)a - (uint64_t)b) >> 32) & 1u;
+    return ct_barrier_u32(r);
 }
 
 static inline uint32_t ct_is_zero_u32(uint32_t x)

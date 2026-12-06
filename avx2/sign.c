@@ -239,6 +239,7 @@ static void hash_ch(
     xof256_init(&hctx, encbuf,
                 1 + ENCODECOM_VEC_BYTES + CHALLENGESEEDBYTES);
     xof256_squeeze(&hctx, seedC, CHALLENGESEEDBYTES);
+    shuttle_zeroize(&hctx, sizeof(hctx));
 #endif
 }
 
@@ -257,10 +258,10 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
     for (i = 0; i < len; ++i)
         acc |= (uint32_t)(a[i] ^ b[i]);
     /* acc == 0 <=> equal.  For acc in [0,255]: (acc | (0u-acc)) has bit 31
-     * set iff acc != 0; pass through ct_barrier_u32 so the compiler cannot
-     * lower this to a branch on secret comparisons. */
-    uint32_t nz = ct_barrier_u32((acc | (0u - acc)) >> 31);
-    return (int)(1u ^ (nz & 1u));
+     * set iff acc != 0 (0u-acc borrows into the high bits when acc>0); the
+     * >>31 yields 1 iff not-equal, so 1 ^ that yields 1 iff equal. */
+    return (int)ct_barrier_u32(
+        1u ^ (((acc | (0u - acc)) >> 31) & 1u)); /* ct: no branch */
 }
 
 /* Set v to the constant polynomial "1" (coeff 0 = 1, all others 0).  This
@@ -591,10 +592,14 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     /* Pre-loop step 1-2: skDecode directly into sk_full = [1, s, e']^T. */
     PROF_CTX(PC_SETUP);
     {
+        int sk_rc;
         PROF_START(t_su);
         poly_set_one(&sec.sk_full[0]);
-        if (unpack_sk(seedA, b, sec.masterK, tr, &sec.sk_full[1],
-                      &sec.sk_full[1 + ELL], sk) != 0) {
+        sk_rc = unpack_sk(seedA, b, sec.masterK, tr, &sec.sk_full[1],
+                          &sec.sk_full[1 + ELL], sk);
+        /* Secret-key range validity is a public malformed-key status. */
+        SHUTTLE_CT_DECLASSIFY(&sk_rc, sizeof(sk_rc));
+        if (sk_rc != 0) {
             /* The decoded fields hold key material even when a range
              * check failed: wipe them like every other exit. */
             ret = -2;
@@ -611,6 +616,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             hash_pk(tr_check, sk);
             ok = ct_bytes_equal(tr, tr_check, CHALLENGESEEDBYTES);
             shuttle_zeroize(tr_check, sizeof tr_check);
+            /* A tr mismatch reports a corrupted key, a public status. */
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok) {
                 ret = -2;
                 goto cleanup;
@@ -656,6 +663,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         stretch_s(sec.sk_tilde, sec.sk_full);
         ok = keygen_norm_ok(sec.sk_tilde);
         PROF_STOP(PT_SETUP, t_st);
+        /* An out-of-window key is malformed, a public status. */
+        SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
         if (!ok) {
             ret = -2;
             goto cleanup;
@@ -689,6 +698,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         shuttle_probe.attempts++;
         shuttle_probe.y_exhausted += (uint64_t)(exhausted != 0);
 #endif
+        /* Pool exhaustion restarts the attempt and is public in runtime.
+         */
+        SHUTTLE_CT_DECLASSIFY(&exhausted, sizeof(exhausted));
         if (exhausted)
             continue;
 
@@ -785,6 +797,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
+            /* Norm-bound rejection outcome is public through attempt
+             * count. */
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok)
                 continue; /* kappa already advanced */
         }
@@ -825,6 +840,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
+            /* Norm-bound rejection outcome is public through attempt
+             * count. */
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok)
                 continue; /* kappa already advanced */
         }
@@ -834,6 +852,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * bottom (out of support) -> restart with kappa advanced. */
 #if defined(SIG_RAW)
         {
+            /* Accepted response candidate is public signature output. */
+            SHUTTLE_CT_DECLASSIFY(sec.seedC, sizeof(sec.seedC));
+            SHUTTLE_CT_DECLASSIFY(z1, Z1LEN * sizeof(poly));
+            SHUTTLE_CT_DECLASSIFY(sec.hint, sizeof(sec.hint));
             PROF_START(t_pk);
             pack_sig_raw(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);
@@ -847,6 +869,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #else
         {
             int rc;
+            /* Accepted response candidate is public signature output. */
+            SHUTTLE_CT_DECLASSIFY(sec.seedC, sizeof(sec.seedC));
+            SHUTTLE_CT_DECLASSIFY(z1, Z1LEN * sizeof(poly));
+            SHUTTLE_CT_DECLASSIFY(sec.hint, sizeof(sec.hint));
             PROF_START(t_pk);
             rc = pack_sig(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);

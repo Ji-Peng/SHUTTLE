@@ -21,8 +21,10 @@
 #include <string.h>
 
 #include "approx_log.h" /* approx_log2_frac_q62{,_x2} (ApproxLog kernel) */
+#include "ct.h"
 #include "params.h"
 #include "test/prof.h" /* PT_SAMPLERU / PT_APPROXLOG -- ((void)0) unless PROF_TIME */
+#include "zeroize.h"
 
 /* Compile-time pins of the SamplerU byte/bit schedule. */
 _Static_assert(KAPPA_A == 80,
@@ -43,68 +45,26 @@ _Static_assert(SHUTTLE_LOG_POLY_G == SAMPLER_U_G,
 _Static_assert(SAMPLER_U_REDUCED_BITS == 55 && SAMPLER_U_XQ_SHIFT == 9,
                "kappa_b=57,g=2 => reduced 55 bits, x_q64 left-shift 9");
 
-/* be64: big-endian (MSB-first) 64-bit load of 8 bytes with no aliasing UB
- * (memcpy + bswap).  buf[0] becomes the most significant byte. */
+/* be64: big-endian (MSB-first) 64-bit load of 8 bytes in portable ISO C99.
+ * buf[0] becomes the most significant byte. */
 static uint64_t be64(const uint8_t buf[8])
 {
-    uint64_t v;
-    memcpy(&v, buf, 8);
-    return __builtin_bswap64(v);
+    return ((uint64_t)buf[0] << 56) | ((uint64_t)buf[1] << 48) |
+           ((uint64_t)buf[2] << 40) | ((uint64_t)buf[3] << 32) |
+           ((uint64_t)buf[4] << 24) | ((uint64_t)buf[5] << 16) |
+           ((uint64_t)buf[6] << 8) | (uint64_t)buf[7];
 }
 
 /*
  * clz80_msb_first -- count leading zeros over the 80-bit MSB-first string
  * held in rho_a[0..9] (rho_a[0]'s MSB is R_0).  Returns the 0-based index
  * of the first 1-bit, or 80 if the whole string is zero.  Then a =
- * clz80+1.
- *
- * The 80-bit field is split as a high 64-bit limb (bytes 0..7, big-endian)
- * and a low 16-bit limb (bytes 8..9, big-endian, occupying bit positions
- * 15..0 of the field).  Leading zeros = CLZ(hi) if hi != 0, else 64 +
- * CLZ16(lo) if lo != 0, else 80.  Branchless via sign-bit masks:
- *   hnz = (hi != 0) ? -1 : 0,  lnz = (lo != 0) ? -1 : 0   (as masks)
- *   clz = hnz ?  clz64(hi)
- *             : lnz ? 64 + (16 - bitlen(lo)) ... -> 64 + clz_over_16(lo)
- *                   : 80
- * __builtin_clzll is UNDEFINED on 0, so we OR a sentinel bit into each
- * limb before calling it and select the real result with the masks (the
- * sentinel never affects the chosen branch because that branch's mask is 0
- * there).
+ * clz80+1.  Delegates to ct_clz80_msb_first (pure ISO C99, barriered
+ * masks, no bsr or libgcc CLZ fallback).
  */
 static unsigned int clz80_msb_first(const uint8_t rho_a[10])
 {
-    uint64_t hi = be64(rho_a); /* bytes 0..7, R_0 = MSB of hi */
-    uint32_t lo =
-        ((uint32_t)rho_a[8] << 8) | (uint32_t)rho_a[9]; /* bits 15..0 */
-
-    /* nonzero masks (0 or 0xFFFFFFFF) -- branchless, no compare-jump. */
-    uint32_t hnz =
-        (uint32_t)(((hi | (~hi + 1)) >> 63) & 1u); /* 1 iff hi!=0 */
-    uint32_t lnz = (lo != 0u);                     /* 1 iff lo!=0 */
-    uint32_t hmask = (uint32_t)(0u - hnz);         /* all-ones iff hi!=0 */
-    uint32_t lmask = (uint32_t)(0u - lnz);         /* all-ones iff lo!=0 */
-
-    /* CLZ of each limb, made safe on zero by OR'ing a sentinel low bit
-     * (that sentinel changes CLZ only when the limb would otherwise be 0,
-     * and in that case the limb's mask is 0 so the value is discarded). */
-    unsigned int clz_hi = (unsigned int)__builtin_clzll(hi | 1u);
-    /* lo lives in the low 16 bits; place it at the top of a 16-bit field
-     * so a 32-bit clz gives the in-field leading-zero count: lo<<16 puts
-     * bit15 at bit31. clz32(lo<<16 | sentinel) in [0..16]. */
-    unsigned int clz_lo16 = (unsigned int)__builtin_clz(
-        (lo << 16) | 1u); /* 0..16 (16 if lo==0) */
-
-    /* Select: hi-branch -> clz_hi; else lo-branch -> 64 + clz_lo16;
-     * else 80. Build via masks (exactly one of hmask/lmask/none describes
-     * the result).
-     */
-    unsigned int res_hi = clz_hi;         /* used iff hmask */
-    unsigned int res_lo = 64u + clz_lo16; /* used iff !hmask & lmask */
-    unsigned int res_zero = 80u; /* used iff !hmask & !lmask        */
-
-    unsigned int r = (res_hi & hmask) | (res_lo & (~hmask & lmask)) |
-                     (res_zero & (~hmask & ~lmask));
-    return r;
+    return ct_clz80_msb_first(rho_a); /* ct: no branch */
 }
 
 /*
@@ -164,12 +124,16 @@ sampler_u_res sampler_u(xof_ctx *ctx)
 {
     uint8_t rho_a[SAMPLER_U_RHO_A_BYTES];
     uint8_t rho_b[SAMPLER_U_RHO_B_BYTES];
+    sampler_u_res res;
 
     xof256_squeeze(ctx, rho_a,
                    SAMPLER_U_RHO_A_BYTES); /* 10 exponent bytes  */
     xof256_squeeze(ctx, rho_b,
                    SAMPLER_U_RHO_B_BYTES); /* 8 mantissa bytes   */
-    return sampler_u_decode(rho_a, rho_b);
+    res = sampler_u_decode(rho_a, rho_b);
+    shuttle_zeroize(rho_a, sizeof(rho_a));
+    shuttle_zeroize(rho_b, sizeof(rho_b));
+    return res;
 }
 
 void sampler_u_x2(xof_ctx *ctx, sampler_u_res out[2])
@@ -195,8 +159,14 @@ void sampler_u_x2(xof_ctx *ctx, sampler_u_res out[2])
     mantissa_split(m0, &sel[0], &xq[0]);
     mantissa_split(m1, &sel[1], &xq[1]);
 
-    approx_log2_frac_q62_x2(sel, xq,
-                            frac); /* both log2(b) at once          */
+    approx_log2_frac_q62_x2(sel, xq, frac); /* both log2(b) at once */
     out[0].frac_q62 = frac[0];
     out[1].frac_q62 = frac[1];
+    shuttle_zeroize(rho_a0, sizeof(rho_a0));
+    shuttle_zeroize(rho_b0, sizeof(rho_b0));
+    shuttle_zeroize(rho_a1, sizeof(rho_a1));
+    shuttle_zeroize(rho_b1, sizeof(rho_b1));
+    shuttle_zeroize(sel, sizeof(sel));
+    shuttle_zeroize(xq, sizeof(xq));
+    shuttle_zeroize(frac, sizeof(frac));
 }

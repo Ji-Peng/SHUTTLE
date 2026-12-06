@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "fips202.h"
+#include "zeroize.h"
 
 static inline uint64_t load_u64_le(const uint8_t *p)
 {
@@ -165,7 +166,9 @@ void shake128x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out2[i] = t[2][i];
             out3[i] = t[3][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 void shake256x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
@@ -194,5 +197,7 @@ void shake256x4(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
             out2[i] = t[2][i];
             out3[i] = t[3][i];
         }
+        shuttle_zeroize(t, sizeof(t));
     }
+    shuttle_zeroize(&state, sizeof(state));
 }

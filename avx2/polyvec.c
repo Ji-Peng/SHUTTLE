@@ -893,6 +893,9 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
         c->coeffs[i] = c->coeffs[j];
         c->coeffs[j] = 1;
     }
+    shuttle_zeroize(nonce, sizeof(nonce));
+    shuttle_zeroize(block, sizeof(block));
+    shuttle_zeroize(&ctx, sizeof(ctx));
 }
 
 /* ===================================================================== *
@@ -1181,7 +1184,7 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         batches++;
     }
 
-    exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
+    exhausted = (int)((pool.exhausted != 0u) | (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
 #if defined(PROF_TIME) || defined(PROF_RAND) || \
     !(defined(USE_AVX2_SAMPLER) && defined(__AVX2__))

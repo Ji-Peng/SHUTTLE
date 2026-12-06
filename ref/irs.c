@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ct.h"
 #include "params.h"
 #include "poly.h"
 #include "sampler_u.h"
@@ -425,8 +426,9 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
      * 0).  flagmask = ((t - 1) >> 63) is all-ones iff (t-1) < 0 iff t <= 0
      * (for in-range t); it MUST flip at t == 0 to match the spec's <=.
      */
-    flagmask = (t - 1) >> 63;      /* -1 iff t <= 0, else 0 */
-    t = (t ^ flagmask) - flagmask; /* |t| (now t > 0) */
+    flagmask = (int64_t)ct_barrier_u64(
+        (uint64_t)((t - 1) >> 63)); /* -1 iff t <= 0, else 0 */
+    t = (t ^ flagmask) - flagmask;  /* |t| (now t > 0) */
 
     /*
      * 15 boundary pairs cover the N=29 truncated terms m=0..28.  Pair i
@@ -446,13 +448,13 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
          * in C.  The product is the same two's-complement value. */
         __int128 lo_s = (__int128)lo * ((__int128)1 << R2LN2_QSHIFT);
         __int128 hi_s = (__int128)hi * ((__int128)1 << R2LN2_QSHIFT);
-        /* cond = (lo_s < u) && (u <= hi_s), as a 0/-1 mask. */
-        int64_t c_lo = (int64_t)((lo_s < u) ? 1 : 0);
-        int64_t c_hi = (int64_t)((u <= hi_s) ? 1 : 0);
-        int64_t cond =
-            -(c_lo & c_hi); /* -1 iff in the half-open interval */
+        /* cond = (lo_s < u) && (u <= hi_s), as a barriered 0/-1 mask. */
+        uint64_t c_lo = (uint64_t)((__uint128_t)(lo_s - u) >> 127);
+        uint64_t c_hi = 1u ^ (uint64_t)((__uint128_t)(hi_s - u) >> 127);
+        uint64_t cond = ct_mask_u64(c_lo & c_hi); /* ct: no branch */
         /* flag = cond ? 1 : flag  (branchless select). */
-        flag64 = (flag64 & ~cond) | ((int64_t)1 & cond);
+        flag64 = (int64_t)(((uint64_t)flag64 & ~cond) |
+                           (UINT64_C(1) & cond)); /* ct: no branch */
     }
 
     /* e = flag * sigma with sigma = 1 + 2*flagmask in {+1,-1}. */

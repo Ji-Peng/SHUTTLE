@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "ct.h"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define SHUTTLE_ALWAYS_INLINE static inline __attribute__((always_inline))
 #else
@@ -43,7 +45,7 @@ SHUTTLE_ALWAYS_INLINE uint64_t shuttle_log_eqmask(uint32_t a, uint32_t b)
 {
     uint64_t z = (uint64_t)(a ^ b);          /* 0 iff a==b */
     uint64_t nz = (z | (~z + 1)) >> 63;       /* 1 iff z!=0, else 0 */
-    return nz - 1;                            /* 0xFF..FF iff a==b, else 0 */
+    return ct_barrier_u64(nz - 1ULL);         /* 0xFF..FF iff a==b, else 0 */
 }
 
 /* Constant-time fetch of segment row `sel` into c[0..DEGREE]:
@@ -55,7 +57,7 @@ SHUTTLE_ALWAYS_INLINE void shuttle_log_fetch_row(uint32_t sel, int64_t c[SHUTTLE
     for (uint32_t j = 0; j < SHUTTLE_LOG_POLY_SEGMENTS; j++) {
         uint64_t m = shuttle_log_eqmask(j, sel); /* all-ones iff j==sel */
         for (int k = 0; k <= SHUTTLE_LOG_POLY_DEGREE; k++)
-            c[k] |= (int64_t)(m & (uint64_t)kShuttleLogPoly[j][k]);
+            c[k] |= (int64_t)(m & (uint64_t)kShuttleLogPoly[j][k]); /* ct: no branch */
     }
 }
 
@@ -91,16 +93,16 @@ SHUTTLE_ALWAYS_INLINE void shuttle_log2_frac_q62_x2(const uint32_t sel[2], const
     int64_t h0 = 0, h1 = 0;
     for (uint32_t j = 0; j < SHUTTLE_LOG_POLY_SEGMENTS; j++) {
         int64_t v = kShuttleLogPoly[j][SHUTTLE_LOG_POLY_DEGREE];
-        h0 |= (int64_t)(M0[j] & (uint64_t)v);
-        h1 |= (int64_t)(M1[j] & (uint64_t)v);
+        h0 |= (int64_t)(M0[j] & (uint64_t)v); /* ct: no branch */
+        h1 |= (int64_t)(M1[j] & (uint64_t)v); /* ct: no branch */
     }
     __int128 a0 = h0, a1 = h1;
     for (int k = SHUTTLE_LOG_POLY_DEGREE - 1; k >= 0; k--) {
         int64_t c0 = 0, c1 = 0;
         for (uint32_t j = 0; j < SHUTTLE_LOG_POLY_SEGMENTS; j++) {
             int64_t v = kShuttleLogPoly[j][k];
-            c0 |= (int64_t)(M0[j] & (uint64_t)v);
-            c1 |= (int64_t)(M1[j] & (uint64_t)v);
+            c0 |= (int64_t)(M0[j] & (uint64_t)v); /* ct: no branch */
+            c1 |= (int64_t)(M1[j] & (uint64_t)v); /* ct: no branch */
         }
         a0 = (__int128)c0 + (__int128)shuttle_log_mulhi(a0, x_q64[0]);
         a1 = (__int128)c1 + (__int128)shuttle_log_mulhi(a1, x_q64[1]);

@@ -95,7 +95,7 @@ static inline uint64_t shuttle_approx_exp63(uint64_t a_q60)
 
     uint64_t s = shuttle_exp63_lookup_t(j);
     uint64_t w = shuttle_exp63_mulh3(p, s);
-    return (w << 1) >> (unsigned)n;
+    return ct_shr_u64(w << 1, (uint32_t)n);
 }
 
 /* Combined SampleY Q63 acceptance threshold for x in [0, 36], y in [0,

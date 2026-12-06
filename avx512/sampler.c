@@ -1424,12 +1424,16 @@ int gauss_minibatch_avx512(int32_t *r, size_t *coefcnt, size_t len,
     {
         int32_t x[GAUSS_BATCH];
         uint64_t thr[GAUSS_BATCH];
+        int consumed;
         sampler_sigma2(x, batch, pool);
         sampler_thresh63_batch(thr, x, batch + SAMPLE_Y_CDT_RAND_BYTES);
-        return gauss_finalize_batch(
+        consumed = gauss_finalize_batch(
             r, coefcnt, len, x, batch + SAMPLE_Y_CDT_RAND_BYTES, thr,
             batch + SAMPLE_Y_CDT_RAND_BYTES + SAMPLE_Y_Y_RAND_BYTES, signs,
             pool);
+        shuttle_zeroize(x, sizeof(x));
+        shuttle_zeroize(thr, sizeof(thr));
+        return consumed;
     }
 #    endif
 }

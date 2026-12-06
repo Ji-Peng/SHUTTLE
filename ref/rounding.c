@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 
+#include "ct.h"
 #include "params.h"
 #include "poly_ntt.h" /* poly_ntt / poly_invntt_tomont / pointwise */
 #include "reduce.h"   /* reduce_mod_2q / freeze / reduce32 */
@@ -67,8 +68,8 @@ static int32_t bmodpm_pow2(int32_t v, int32_t alpha)
     int32_t r = v & (alpha - 1); /* [0, alpha)                     */
     int32_t half = alpha >> 1;   /* alpha/2                        */
     /* if r >= half : r -= alpha  -> [-alpha/2, alpha/2)             */
-    int32_t mge = -(int32_t)(r >= half);
-    r -= mge & alpha;
+    uint32_t mge = ct_ge_i32_mask(r, half);
+    r -= (int32_t)(mge & (uint32_t)alpha); /* ct: no branch */
     return r;
 }
 
@@ -77,12 +78,12 @@ static int32_t bmodpm_pow2(int32_t v, int32_t alpha)
  * fold it into the centered window.  Branchless. */
 static int32_t bmodpm_q(int32_t a)
 {
-    int32_t r = reduce32(a);             /* (-q, q)                  */
-    int32_t hi = (int32_t)((Q - 1) / 2); /* q odd: (q-1)/2           */
-    int32_t mgt = -(int32_t)(r > hi);    /* r > hi  -> -q            */
-    r -= mgt & Q;
-    int32_t mlt = -(int32_t)(r < -hi); /* r < -hi -> +q              */
-    r += mlt & Q;
+    int32_t r = reduce32(a);               /* (-q, q)                  */
+    int32_t hi = (int32_t)((Q - 1) / 2);   /* q odd: (q-1)/2           */
+    uint32_t mgt = ct_lt_i32_mask(hi, r);  /* r > hi -> -q            */
+    r -= (int32_t)(mgt & (uint32_t)Q);     /* ct: no branch */
+    uint32_t mlt = ct_lt_i32_mask(r, -hi); /* r < -hi -> +q          */
+    r += (int32_t)(mlt & (uint32_t)Q);     /* ct: no branch */
     return r;
 }
 
@@ -90,8 +91,8 @@ static int32_t bmodpm_q(int32_t a)
  * Used where x = h + floor(./alpha_h) is known to be < 2*H_h. */
 static int32_t addmod_Hh(int32_t x)
 {
-    int32_t mge = -(int32_t)(x >= (int32_t)HH);
-    return x - (mge & (int32_t)HH);
+    uint32_t mge = ct_ge_i32_mask(x, (int32_t)HH);
+    return x - (int32_t)(mge & (uint32_t)HH); /* ct: no branch */
 }
 
 /* centermod_Hh: fold a difference x in (-H_h, H_h) into [0, H_h) by ONE
@@ -100,8 +101,8 @@ static int32_t addmod_Hh(int32_t x)
  * is a FOLD of an in-range value, never a general `% H_h`. */
 static int32_t centermod_Hh(int32_t x)
 {
-    int32_t mlt = (x >> 31); /* -1 if x<0, else 0 (x in (-H_h, H_h)) */
-    return x + (mlt & (int32_t)HH);
+    uint32_t mlt = ct_barrier_u32((uint32_t)(x >> 31));
+    return x + (int32_t)(mlt & (uint32_t)HH); /* ct: no branch */
 }
 
 /* ====================================================================== *
@@ -118,8 +119,8 @@ int32_t lift_to_mod2q_coeff(int32_t xbar, int32_t b)
 {
     /* x = xbar if (xbar&1)==b else xbar+q.  Branchless: add q exactly when
      * the parities differ.  xbar in [0,q) -> x in [0,2q). */
-    int32_t diff = (xbar & 1) ^ (b & 1); /* 1 iff parities differ */
-    return xbar + (-(int32_t)diff & (int32_t)Q);
+    uint32_t m = ct_mask_u32((uint32_t)((xbar ^ b) & 1));
+    return xbar + (int32_t)(m & (uint32_t)Q); /* ct: no branch */
 }
 
 /* ====================================================================== *
@@ -421,9 +422,9 @@ int32_t highbits_reduced(int32_t x)
     /* b can reach H_h (x near 2q-1); ONE masked subtract folds into
      * [0,H_h) (b <= H_h, never >= 2H_h -- a FOLD, not a general mod H_h).
      */
-    int32_t mge = -(int32_t)(b >= (int32_t)HH);
-    b -= mge & (int32_t)HH;
-    return b; /* [0, H_h) */
+    uint32_t mge = ct_ge_i32_mask(b, (int32_t)HH);
+    b -= (int32_t)(mge & (uint32_t)HH); /* ct: no branch */
+    return b;                           /* [0, H_h) */
 }
 
 int32_t hbvalue(int32_t bucket)

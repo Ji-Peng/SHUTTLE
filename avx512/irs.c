@@ -943,17 +943,7 @@ static inline void irs_unpack_coin(const uint8_t p[IRS_BLOCK_BYTES],
                                    uint32_t *a_out, uint32_t *sel_out,
                                    uint64_t *xq_out)
 {
-    uint64_t hi = irs_be64(p);
-    uint32_t lo = ((uint32_t)p[8] << 8) | (uint32_t)p[9];
-    uint32_t hnz = (uint32_t)(((hi | (~hi + 1)) >> 63) & 1u);
-    uint32_t lnz = ((lo | (0u - lo)) >> 31) & 1u;
-    uint32_t hmask = ct_barrier_u32(0u - hnz);
-    uint32_t lmask = ct_barrier_u32(0u - lnz);
-    unsigned int clz_hi = (unsigned int)__builtin_clzll(hi | 1u);
-    unsigned int clz_lo16 = (unsigned int)__builtin_clz((lo << 16) | 1u);
-    unsigned int clz = (clz_hi & hmask) |
-                       ((64u + clz_lo16) & (~hmask & lmask)) |
-                       (80u & (~hmask & ~lmask));
+    unsigned int clz = ct_clz80_msb_first(p); /* ct: no branch */
     uint64_t mb = irs_be64(p + 10);
 
     *a_out = (uint32_t)(clz + 1u);
@@ -1194,7 +1184,7 @@ static inline void irs_bdry_init(irs_bdry_ctx *ctx, int64_t V)
 static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
                                       int64_t u_ceil)
 {
-    int64_t flagmask = (t - 1) >> 63;
+    int64_t flagmask = (int64_t)ct_barrier_u64((uint64_t)((t - 1) >> 63));
     /* |t| is taken after the broadcast so that the scalar sign
      * computation runs beside the vector chain. */
     __m512i va = _mm512_abs_epi64(_mm512_set1_epi64(t));
@@ -1269,8 +1259,8 @@ static inline int32_t R_decide_u_ceil(int64_t t, const irs_bdry_ctx *ctx,
     uint32_t any, hit;
     int64_t flag64;
 
-    flagmask = (t - 1) >> 63;
-    t = (t ^ flagmask) - flagmask;
+    flagmask = (int64_t)ct_barrier_u64((uint64_t)((t - 1) >> 63));
+    t = (t ^ flagmask) - flagmask; /* ct: no branch */
 
     t2 = -(t + t);
     t4 = t2 + t2;
@@ -1340,8 +1330,9 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
     int64_t flag64;
     unsigned i;
 
-    flagmask = (t - 1) >> 63;      /* -1 iff t <= 0, else 0 */
-    t = (t ^ flagmask) - flagmask; /* |t| (now t > 0) */
+    flagmask = (int64_t)ct_barrier_u64(
+        (uint64_t)((t - 1) >> 63)); /* -1 iff t <= 0, else 0 */
+    t = (t ^ flagmask) - flagmask;  /* |t| (now t > 0) */
 
     flag64 = -1;
     for (i = 0; i < IRS_BDRY; ++i) {
@@ -1349,10 +1340,11 @@ static int32_t R_decide(int64_t t, int64_t V, sampler_u_res ell)
         int64_t four_i = (int64_t)(4u * i);
         int64_t lo = -2 * two_i1 * t - two_i1 * two_i1 * V;
         int64_t hi = -four_i * t - (int64_t)(4u * i * i) * V;
-        int64_t c_lo = (int64_t)((lo < u_ceil) ? 1 : 0);
-        int64_t c_hi = (int64_t)((u_ceil <= hi) ? 1 : 0);
-        int64_t cond = -(c_lo & c_hi);
-        flag64 = (flag64 & ~cond) | ((int64_t)1 & cond);
+        uint64_t c_lo = ((uint64_t)(lo - u_ceil)) >> 63;
+        uint64_t c_hi = 1u ^ (((uint64_t)(hi - u_ceil)) >> 63);
+        uint64_t cond = ct_mask_u64(c_lo & c_hi); /* ct: no branch */
+        flag64 = (int64_t)(((uint64_t)flag64 & ~cond) |
+                           (UINT64_C(1) & cond)); /* ct: no branch */
     }
 
     /* e = flag * sigma with sigma = 1 + 2*flagmask in {+1,-1}. */

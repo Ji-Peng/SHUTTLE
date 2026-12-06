@@ -187,8 +187,9 @@ static void sm3_avx2_compress8(__m256i state[8],
         3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0,
         7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 
+    __m256i W[16];
+
     for (size_t b = 0; b < nblk; b++) {
-        __m256i W[16];
         for (int k = 0; k < 8; k++) {
             const unsigned char *p = lane[k] + (size_t)b * 64;
             W[k] = _mm256_loadu_si256((const __m256i *)(p));
@@ -201,6 +202,7 @@ static void sm3_avx2_compress8(__m256i state[8],
             W[j] = _mm256_shuffle_epi8(W[j], bswap);
         sm3_avx2_block8(state, W);
     }
+    shuttle_zeroize(W, sizeof(W));
 }
 
 /* Extract the 8 digests (32 bytes each, big-endian) into dg[k]. */
@@ -217,6 +219,7 @@ static void sm3_avx2_store_digests(const __m256i state[8],
     transpose8x8(v);                       /* v[k] = lane k's 8 words */
     for (int k = 0; k < 8; k++)
         _mm256_storeu_si256((__m256i *)dg[k], v[k]);
+    shuttle_zeroize(v, sizeof(v));
 }
 
 /* ------------------------------------------------------------------ */
@@ -354,7 +357,8 @@ int sm3hash_avx2(const unsigned char *const msg[8],
     for (int k = 0; k < 8; k++)
         memcpy(digest[k], dg[k], 32);
     /* The staged final blocks hold the message tail (a whole DRBG state V
-     * for the 55/56-byte inputs of the XOF); leave nothing on the stack. */
+     * for the 55/56-byte inputs of the XOF); leave nothing on the stack.
+     */
     shuttle_zeroize(fb, sizeof(fb));
     shuttle_zeroize(dg, sizeof(dg));
     shuttle_zeroize(state, sizeof(state));

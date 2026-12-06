@@ -22,6 +22,7 @@
 #    include <immintrin.h>
 #endif
 #include "fips202.h"
+#include "zeroize.h"
 
 #define NROUNDS 24
 #define ROL(a, offset) ((a << offset) ^ (a >> (64 - offset)))
@@ -1056,6 +1057,7 @@ void shake128(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen)
     outlen -= nblocks * SHAKE128_RATE;
     out += nblocks * SHAKE128_RATE;
     shake128_squeeze(out, outlen, &state);
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 /*************************************************
@@ -1079,6 +1081,7 @@ void shake256(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen)
     outlen -= nblocks * SHAKE256_RATE;
     out += nblocks * SHAKE256_RATE;
     shake256_squeeze(out, outlen, &state);
+    shuttle_zeroize(&state, sizeof(state));
 }
 
 /*************************************************
@@ -1099,6 +1102,7 @@ void sha3_256(uint8_t h[32], const uint8_t *in, size_t inlen)
     KeccakF1600_StatePermute(s);
     for (i = 0; i < 4; i++)
         store64(h + 8 * i, s[i]);
+    shuttle_zeroize(s, sizeof(s));
 }
 
 /*************************************************
@@ -1119,4 +1123,5 @@ void sha3_512(uint8_t h[64], const uint8_t *in, size_t inlen)
     KeccakF1600_StatePermute(s);
     for (i = 0; i < 8; i++)
         store64(h + 8 * i, s[i]);
+    shuttle_zeroize(s, sizeof(s));
 }
