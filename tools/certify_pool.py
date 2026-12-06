@@ -24,6 +24,10 @@ mini-batches:
     masses and exact min(thr63(x, y), 2^63) / 2^63 Bernoulli acceptance, with
     1/2 zero-fold at (x, y) = (0, 0), then rounded down to acc_lo =
     floor(acc * 2^40) / 2^40 so the binomial lower tail is an exact upper bound.
+  - Zero fold: a candidate with (x, y) = (0, 0) consumes one bit of the
+    zero-fold pool; these events are independent across candidates with
+    probability p_{z=0} = (2^96 - Z[0]) / 2^104, so their count is
+    Bin(32*c, p_{z=0}) and the fold pool fails with its upper tail.
 
 For cap c mini-batches (n = 32 * c candidates) and worst-case attempt budget
 B per signature (B = 24 / 38 / 66 for modes 128 / 256 / 512), an attempt
@@ -309,8 +313,9 @@ def main():
         % (len(vals), len(nz_tops), sfresh, len(tops))
     )
     out.append(
-        "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d, p_{z=0} = 2^%.3f (certified upper: %d/2^40)"
-        % (len(tops), sfresh, log2(p_s), tfresh, log2(p_z0), p_z0_hi.numerator)
+        "p_s = %d/2^%d = 2^%.3f, p_t = 2^-%d, p_{z=0} = 2^%.3f (certified upper: %d/2^%d)"
+        % (len(tops), sfresh, log2(p_s), tfresh, log2(p_z0), p_z0_hi.numerator,
+           p_z0_hi.denominator.bit_length() - 1)
     )
     out.append(
         "acceptance acc = %.12f (certified lower bound: %d/2^40)"
