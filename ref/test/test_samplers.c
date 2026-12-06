@@ -566,12 +566,16 @@ static int test_resolve_u_pool(void)
         int32_t x[GAUSS_BATCH];
         uint8_t yv[GAUSS_BATCH];
         uint64_t thr[GAUSS_BATCH];
-        int32_t out_got[GAUSS_BATCH], out_ref[GAUSS_BATCH];
+        int32_t out_got[GAUSS_BATCH + 8], out_ref[GAUSS_BATCH];
         gauss_pool pool;
         size_t cnt_got = 0, cnt_ref = 0;
-        size_t len = (round % 5 == 0) ? 11u : (size_t)GAUSS_BATCH;
+        size_t len = (size_t)(round % GAUSS_BATCH) + 1u;
         unsigned ct_ref = 0, ex_ref = 0;
         int j, k, consumed;
+        const int32_t canary = (int32_t)0x5A5A5A5A;
+
+        for (k = 0; k < GAUSS_BATCH + 8; k++)
+            out_got[k] = canary;
 
         for (k = 0; k < (int)sizeof(poolb); k++)
             poolb[k] = (uint8_t)xs_next();
@@ -627,6 +631,11 @@ static int test_resolve_u_pool(void)
             pool.exhausted != ex_ref ||
             memcmp(out_got, out_ref, cnt_ref * sizeof(int32_t)) != 0) {
             fail = 1;
+        }
+        for (k = (int)(len < GAUSS_BATCH ? cnt_ref : len);
+             k < GAUSS_BATCH + 8; k++) {
+            if (out_got[k] != canary)
+                fail = 1;
         }
     }
 

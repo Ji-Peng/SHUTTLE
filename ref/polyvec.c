@@ -491,7 +491,7 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         batches++;
     }
 
-    exhausted = (int)((pool.exhausted != 0u) || (coefcnt < total));
+    exhausted = (int)((pool.exhausted != 0u) | (coefcnt < total));
     shuttle_zeroize(signs, sizeof(signs));
     shuttle_zeroize(x, sizeof(x));
     shuttle_zeroize(yv, sizeof(yv));

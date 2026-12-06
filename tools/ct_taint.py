@@ -137,6 +137,7 @@ def source_line(path, line):
 def backend_cflags(backend, mode, opt, xof):
     qs = QSETS[mode]
     base = [opt, "-gdwarf-4", "-std=c99", "-DDISABLE_NAMESPACE=1",
+            "-DSHUTTLE_CT_TAINT=1",
             f"-DSHUTTLE_MODE={mode}", "-I../tools"]
     # The submission flag strings carry neither -fwrapv nor (for ref) LTO;
     # the vectorized packages are linked with -flto.  SUBMISSION_FLAGS

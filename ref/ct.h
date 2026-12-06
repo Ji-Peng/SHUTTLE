@@ -20,6 +20,20 @@
 
 #include <stdint.h>
 
+/*
+ * Explicit declassification hook for dynamic Memcheck taint testing.
+ * Expands to a no-op outside SHUTTLE_CT_TAINT builds.
+ */
+#ifdef SHUTTLE_CT_TAINT
+#    include <valgrind/memcheck.h>
+#    define SHUTTLE_CT_DECLASSIFY(ptr, len)                \
+        do {                                               \
+            (void)VALGRIND_MAKE_MEM_DEFINED((ptr), (len)); \
+        } while (0)
+#else
+#    define SHUTTLE_CT_DECLASSIFY(ptr, len) ((void)0)
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 static inline uint32_t ct_barrier_u32(uint32_t x)
 {

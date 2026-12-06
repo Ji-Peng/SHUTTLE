@@ -91,6 +91,7 @@
 #endif
 
 #include "api.h" /* crypto_sign_* prototypes (mangled via namespace.h) */
+#include "ct.h"
 #include "irs.h"
 #include "packing.h"
 #include "params.h"
@@ -589,10 +590,14 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     /* Pre-loop step 1-2: skDecode directly into sk_full = [1, s, e']^T. */
     PROF_CTX(PC_SETUP);
     {
+        int sk_rc;
         PROF_START(t_su);
         poly_set_one(&sec.sk_full[0]);
-        if (unpack_sk(seedA, b, sec.masterK, tr, &sec.sk_full[1],
-                      &sec.sk_full[1 + ELL], sk) != 0) {
+        sk_rc = unpack_sk(seedA, b, sec.masterK, tr, &sec.sk_full[1],
+                          &sec.sk_full[1 + ELL], sk);
+        /* Secret-key range validity is a public malformed-key status. */
+        SHUTTLE_CT_DECLASSIFY(&sk_rc, sizeof(sk_rc));
+        if (sk_rc != 0) {
             /* The decoded fields hold key material even when a range
              * check failed: wipe them like every other exit. */
             ret = -2;
@@ -663,6 +668,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         shuttle_probe.attempts++;
         shuttle_probe.y_exhausted += (uint64_t)(exhausted != 0);
 #endif
+        /* Pool exhaustion restarts the attempt and is public in runtime.
+         */
+        SHUTTLE_CT_DECLASSIFY(&exhausted, sizeof(exhausted));
         if (exhausted)
             continue;
 
@@ -759,6 +767,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
+            /* Norm-bound rejection outcome is public through attempt
+             * count. */
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok)
                 continue; /* kappa already advanced */
         }
@@ -799,6 +810,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
+            /* Norm-bound rejection outcome is public through attempt
+             * count. */
+            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok)
                 continue; /* kappa already advanced */
         }
@@ -808,6 +822,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * bottom (out of support) -> restart with kappa advanced. */
 #if defined(SIG_RAW)
         {
+            /* Accepted response candidate is public signature output. */
+            SHUTTLE_CT_DECLASSIFY(sec.seedC, sizeof(sec.seedC));
+            SHUTTLE_CT_DECLASSIFY(z1, Z1LEN * sizeof(poly));
+            SHUTTLE_CT_DECLASSIFY(sec.hint, sizeof(sec.hint));
             PROF_START(t_pk);
             pack_sig_raw(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);
@@ -821,6 +839,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #else
         {
             int rc;
+            /* Accepted response candidate is public signature output. */
+            SHUTTLE_CT_DECLASSIFY(sec.seedC, sizeof(sec.seedC));
+            SHUTTLE_CT_DECLASSIFY(z1, Z1LEN * sizeof(poly));
+            SHUTTLE_CT_DECLASSIFY(sec.hint, sizeof(sec.hint));
             PROF_START(t_pk);
             rc = pack_sig(sig, sec.seedC, z1, sec.hint);
             PROF_STOP(PT_RANS, t_pk);
