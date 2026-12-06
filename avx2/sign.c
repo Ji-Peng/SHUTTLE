@@ -259,7 +259,8 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
     /* acc == 0 <=> equal.  For acc in [0,255]: (acc | (0u-acc)) has bit 31
      * set iff acc != 0 (0u-acc borrows into the high bits when acc>0); the
      * >>31 yields 1 iff not-equal, so 1 ^ that yields 1 iff equal. */
-    return (int)(1u ^ (((acc | (0u - acc)) >> 31) & 1u));
+    return (int)ct_barrier_u32(
+        1u ^ (((acc | (0u - acc)) >> 31) & 1u)); /* ct: no branch */
 }
 
 /* Set v to the constant polynomial "1" (coeff 0 = 1, all others 0).  This

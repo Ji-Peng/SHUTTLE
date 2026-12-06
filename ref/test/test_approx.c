@@ -21,6 +21,7 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "approx_exp.h"
 #include "approx_log.h"
@@ -216,6 +217,50 @@ int main(void)
             "mismatch)\n",
             x2_fail ? "FAIL" : "PASS", x2_fail);
         if (x2_fail)
+            fails++;
+    }
+
+    /* Constant-time primitive regression: ct_clz80_msb_first, ct_shr_u64,
+     * and ct_{lt,ge}_i32_mask across boundary values. */
+    {
+        int ct_prim_fail = 0;
+        unsigned bit;
+        uint32_t sh;
+        static const int32_t edges[] = {
+            INT32_MIN, INT32_MIN + 1, -1, 0, 1, INT32_MAX - 1, INT32_MAX};
+        size_t a, b;
+
+        for (bit = 0; bit <= 80; bit++) {
+            uint8_t buf[10];
+            memset(buf, 0, sizeof(buf));
+            if (bit < 80) {
+                buf[bit >> 3] = (uint8_t)(0x80u >> (bit & 7u));
+                /* Also test trailing lower bits below the leading 1. */
+                if ((bit >> 3) + 1u < 10u)
+                    buf[9] = 0x5Au;
+            }
+            if (ct_clz80_msb_first(buf) != bit)
+                ct_prim_fail++;
+        }
+        for (sh = 0; sh < 64u; sh++) {
+            uint64_t v = UINT64_C(0xF0123456789ABCDE);
+            if (ct_shr_u64(v, sh) != (v >> sh))
+                ct_prim_fail++;
+        }
+        for (a = 0; a < sizeof(edges) / sizeof(edges[0]); a++) {
+            for (b = 0; b < sizeof(edges) / sizeof(edges[0]); b++) {
+                uint32_t want_lt = (edges[a] < edges[b]) ? ~0u : 0u;
+                uint32_t want_ge = (edges[a] >= edges[b]) ? ~0u : 0u;
+                if (ct_lt_i32_mask(edges[a], edges[b]) != want_lt ||
+                    ct_ge_i32_mask(edges[a], edges[b]) != want_ge)
+                    ct_prim_fail++;
+            }
+        }
+        printf(
+            "[ct ] ct_clz80 / ct_shr_u64 / ct_i32_mask    : %s (%d "
+            "mismatch)\n",
+            ct_prim_fail ? "FAIL" : "PASS", ct_prim_fail);
+        if (ct_prim_fail)
             fails++;
     }
 

@@ -45,9 +45,7 @@ static inline uint32_t barrett_mod_u(uint32_t au, uint32_t d, uint64_t REC)
 {
     uint32_t qh = (uint32_t)(((uint64_t)au * REC) >> BARRETT_SH);
     uint32_t r = au - qh * d; /* in [0, 2d)            */
-    uint32_t ge =
-        (uint32_t)0 - (uint32_t)(r >= d); /* all-ones iff r >= d   */
-    return r - (ge & d);                  /* in [0, d)             */
+    return ct_csub_u32(r, d); /* in [0, d), barriered  */
 }
 
 /*************************************************
@@ -64,10 +62,11 @@ static inline uint32_t barrett_mod_u(uint32_t au, uint32_t d, uint64_t REC)
  **************************************************/
 int32_t reduce32(int32_t a)
 {
-    uint32_t sa = (uint32_t)(a >> 31);     /* 0 or 0xFFFFFFFF       */
-    uint32_t au = ((uint32_t)a ^ sa) - sa; /* |a|                   */
+    uint32_t sa =
+        ct_barrier_u32((uint32_t)(a >> 31)); /* 0 or 0xFFFFFFFF       */
+    uint32_t au = ((uint32_t)a ^ sa) - sa;   /* |a|                   */
     uint32_t r = barrett_mod_u(au, (uint32_t)Q, BARRETT_Q);
-    return (int32_t)((r ^ sa) - sa); /* reapply sign of a    */
+    return (int32_t)((r ^ sa) - sa); /* ct: no branch */
 }
 
 /*************************************************
@@ -82,7 +81,8 @@ int32_t reduce32(int32_t a)
  **************************************************/
 int32_t caddq(int32_t a)
 {
-    a += (a >> 31) & Q;
+    uint32_t m = ct_barrier_u32((uint32_t)(a >> 31));
+    a += (int32_t)(m & (uint32_t)Q); /* ct: no branch */
     return a;
 }
 
@@ -115,7 +115,8 @@ int32_t freeze(int32_t a)
  **************************************************/
 int32_t caddq2(int32_t a)
 {
-    a += (a >> 31) & DQ;
+    uint32_t m = ct_barrier_u32((uint32_t)(a >> 31));
+    a += (int32_t)(m & (uint32_t)DQ); /* ct: no branch */
     return a;
 }
 
@@ -132,10 +133,11 @@ int32_t caddq2(int32_t a)
  **************************************************/
 int32_t reduce_mod_2q(int32_t a)
 {
-    uint32_t sa = (uint32_t)(a >> 31);
+    uint32_t sa = ct_barrier_u32((uint32_t)(a >> 31));
     uint32_t au = ((uint32_t)a ^ sa) - sa; /* |a|                  */
     uint32_t ru = barrett_mod_u(au, (uint32_t)DQ, BARRETT_2Q);
     int32_t r = (int32_t)((ru ^ sa) - sa); /* a % 2q (truncate)   */
-    r += (r >> 31) & DQ; /* make non-negative -> [0,2q) */
+    uint32_t m = ct_barrier_u32((uint32_t)(r >> 31));
+    r += (int32_t)(m & (uint32_t)DQ); /* ct: no branch */
     return r;
 }

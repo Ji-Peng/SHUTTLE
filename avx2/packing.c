@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ct.h"
 #include "params.h"
 #include "poly.h"
 #include "rans.h"
@@ -528,11 +529,12 @@ void bytes_to_poly(poly *w, const uint8_t *in, unsigned d)
 
 uint32_t ct_range_reject(int32_t v, int32_t lo, int32_t hi)
 {
-    /* (v < lo) | (v > hi), as a 0/1 accumulator.  Branchless: the two
-     * comparisons lower to set-on-condition, not a control-flow branch. */
-    uint32_t below = (uint32_t)(v < lo);
-    uint32_t above = (uint32_t)(v > hi);
-    return below | above;
+    /* (v < lo) | (v > hi), branch-free via 64-bit sign bits + barrier. */
+    uint32_t below =
+        (uint32_t)((uint64_t)((int64_t)v - (int64_t)lo) >> 63);
+    uint32_t above =
+        (uint32_t)((uint64_t)((int64_t)hi - (int64_t)v) >> 63);
+    return ct_barrier_u32(below | above); /* ct: no branch */
 }
 
 /* ====================================================================== *
