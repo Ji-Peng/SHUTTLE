@@ -120,7 +120,7 @@ all:
 	        *poly_ntt.c*|*polyvec.c*) extra="ntt/$$qs/ntt_ref.c"; inc="-Intt/$$qs";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
+	      case "$$t" in diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \

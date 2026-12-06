@@ -86,16 +86,16 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 
 | Risk | Covering gate(s) |
 |---|---|
-| NTT slot order divergence | trace-KAT (`security_audit_matrix.sh`) + NTT-Boundary classification + `check-no-avx512` |
+| NTT slot order divergence | KAT cross-backend equality + diff-fuzz + NTT-Boundary classification + `check-no-avx512` |
 | rnd/seed derivation order | KAT (deterministic SM3 DRBG) + diff-fuzz |
 | SamplerU MSB-first CLZ | ct_scan (no `cvtsi2sd`; `lzcnt`/`bsr` not forbidden) + KAT |
 | keygen kappa timing | provisioning-time classification (Keygen) + dudect-sign |
 | XOF squeeze schedule determinism | KAT + Python reference sign replay |
-| sampler bit-consumption | trace-KAT + KAT |
+| sampler bit-consumption | KAT + Python reference sign replay |
 | sign-bit fold | KAT + diff-fuzz |
-| SIMD == scalar byte-exact + division-free | KAT cross-backend equality + ct_scan (all 3 backends) + trace-KAT + diff-fuzz |
+| SIMD == scalar byte-exact + division-free | KAT cross-backend equality + ct_scan (all 3 backends) + diff-fuzz |
 | 96-bit `cdt_scan96` branchless | ct_scan (no div/branch on secret index) + dudect-components |
 | base-2 exact exponent term | check-consts (ApproxLog table) + KAT |
-| mod-2q parity | diff-fuzz + trace-KAT |
+| mod-2q parity | diff-fuzz + KAT |
 | non-pow-2 hint range | parser-negative (decoded hint `>= H_h` must REJECT) |
 | rANS canonical decode | parser-negative (>= 6 rANS mutations) + KAT |

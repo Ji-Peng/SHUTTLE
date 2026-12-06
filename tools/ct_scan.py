@@ -258,7 +258,7 @@ def backend_cflags(backend, mode, opt, xof, variant):
             "-mavx512vbmi2",
             "-mavx512vnni",
             "-mbmi2", "-mpopcnt", "-march=x86-64", "-mtune=native",
-            "-DUSE_AVX512_NTT", "-DUSE_AVX512_SAMPLER", "-DUSE_AVX512_SHAKE8X",
+            "-DUSE_AVX512_NTT", "-DUSE_AVX512_SAMPLER",
             *variant.extra_cflags,
         ]
     raise ValueError(backend)

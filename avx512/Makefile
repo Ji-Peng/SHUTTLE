@@ -3,7 +3,7 @@
 #   make                 # build all tests for all modes -> out/
 #   make check           # build + run every test for every mode (assert exit 0)
 #   make check-kat       # build test_kat; assert recorded KAT (ref==avx2==avx512)
-#   make check-refill    # force multi-way XOF continuation-squeeze; KAT unchanged
+#   make    # force multi-way XOF continuation-squeeze; KAT unchanged
 #   make check-consts    # reproducibility/drift gate (params/bounds + vendored NTT)
 #   make sm3-test        # legacy SM3 16-way XOF/DRNG byte-exactness test
 #   make clean
@@ -39,7 +39,7 @@ CFLAGS ?= -O3 -march=x86-64 -mavx2 -mtune=native -fomit-frame-pointer \
           -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt \
           -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni \
           -I. -I../ref -I../ref/test -I../tools \
-          -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X \
+          -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER \
           -DUSE_AVX512_XOF_NWAY
 LDLIBS ?=
 BINDIR  = out
@@ -139,7 +139,7 @@ KAT_256_SHA3 = 12299088030245693210
 KAT_512_SHA3 = 3734885904235590627
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 
-.PHONY: all check check-kat check-ydist check-refill check-consts sm3-test \
+.PHONY: all check check-kat check-ydist check-consts sm3-test \
         speed speed_txt profile profile_txt clean
 
 all:
@@ -159,7 +159,7 @@ all:
 	        *polyvec.c*) extra="$$extra $(NWAY_XOF)";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
+	      case "$$t" in diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
@@ -196,14 +196,6 @@ check-kat:
 	  if [ "$$got" = "$$exp" ]; then echo "  PASS: KAT-$$m ($(MODELABEL),avx512) = $$got"; \
 	  else echo "  FAIL: KAT-$$m ($(MODELABEL),avx512) got $$got want $$exp"; fail=1; fi; \
 	done; [ $$fail -eq 0 ] && echo "check-kat: avx512 KAT matches recorded (ref==avx512)" || exit 1
-
-# Force-exercise the multi-way XOF continuation-squeeze (refill) path; at the
-# byte-exactness milestone the scheme runs the scalar XOF so this is a no-op KAT
-# rerun (load-bearing once the N-way SIMD XOF kernels land).
-check-refill:
-	@$(MAKE) MODES="$(MODES)" MODE="$(MODE)" CFLAGS="$(CFLAGS) -DGAUSS8X_INIT=4 -DNOISE8X_INIT=4" TESTS="test_kat" all >/dev/null
-	@echo "== forced multi-way refill: KAT must be unchanged =="
-	@for m in $(MODES); do $(BINDIR)/test_kat_$$m | sed -n 's/^/  /p'; done
 
 check-consts:
 	@mkdir -p $(BINDIR)

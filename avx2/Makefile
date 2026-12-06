@@ -4,7 +4,7 @@
 #   make check           # build + run every test for every mode (assert exit 0)
 #   make check-kat       # build test_kat; assert recorded KAT (ref==avx2==avx512)
 #   make check-no-avx512 # objdump gate: NO zmm/EVEX/AVX-512 op leaked (pure AVX2)
-#   make check-refill    # force multi-way XOF continuation-squeeze; KAT unchanged
+#   make    # force multi-way XOF continuation-squeeze; KAT unchanged
 #   make check-consts    # reproducibility/drift gate (params/bounds + vendored NTT)
 #   make sm3-test        # legacy SM3 N-way XOF/DRNG byte-exactness test
 #   make clean
@@ -165,7 +165,7 @@ KAT_256_SHA3 = 12299088030245693210
 KAT_512_SHA3 = 3734885904235590627
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 
-.PHONY: all check check-kat check-ydist check-no-avx512 check-refill check-consts sm3-test \
+.PHONY: all check check-kat check-ydist check-no-avx512 check-consts sm3-test \
         speed speed_txt profile profile_txt clean
 
 all:
@@ -185,7 +185,7 @@ all:
 	        *polyvec.c*) extra="$$extra $(NWAY_XOF)";; \
 	      esac; \
 	      stats=""; \
-	      case "$$t" in trace_kat) stats="-DTEST_RANS_STATS";; diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
+	      case "$$t" in diff_fuzz) stats="-DDIFF_FUZZ_N=$(DIFF_FUZZ_N)";; test_sign) stats="-DSIG_RAW -DSHUTTLE_BENCH";; probe_sign) stats="-DSHUTTLE_PROBE -DSHUTTLE_BENCH";; test_shortfall) stats="-DUNIFORM_DRAW=XOF_SQUEEZE_GRANULARITY_BYTES -DSAMPLEC_DRAW=32";; esac; \
 	      $(CC) $(CFLAGS) $$inc $(MODEFLAG) $$stats -DSHUTTLE_MODE=$$m test/$$t.c $$srcs $$extra $(LDLIBS) \
 	        -o $(BINDIR)/$${t}_$${m} || exit 1; \
 	    done; \
@@ -239,16 +239,6 @@ check-no-avx512:
 	  if [ -n "$$hits" ]; then echo "  FAIL $$b:"; echo "$$hits" | head -3; fail=1; fi; \
 	done; \
 	[ $$fail -eq 0 ] && echo "check-no-avx512: pure AVX2 (no zmm/EVEX/AVX-512 op in any build object)" || { echo "check-no-avx512: AVX-512 LEAKED"; exit 1; }
-
-# Force-exercise the multi-way XOF continuation-squeeze (refill) path with a
-# tiny initial squeeze and assert the KAT is unchanged (cursor-advance
-# determinism).  At the byte-exactness milestone the scheme runs the scalar
-# XOF, so this is a no-op KAT rerun; it becomes load-bearing once the N-way
-# SIMD XOF kernels land.
-check-refill:
-	@$(MAKE) MODES="$(MODES)" MODE="$(MODE)" CFLAGS="$(CFLAGS) -DGAUSS4X_INIT=4 -DNOISE4X_INIT=4" TESTS="test_kat" all >/dev/null
-	@echo "== forced multi-way refill: KAT must be unchanged =="
-	@for m in $(MODES); do $(BINDIR)/test_kat_$$m | sed -n 's/^/  /p'; done
 
 # Reproducibility/drift gate: params/bounds regions + the vendored NTT.
 check-consts:

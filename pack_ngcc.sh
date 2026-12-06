@@ -123,7 +123,7 @@ emit_makefile() {
             ntt_simd='$(QSET)/ntt.S $(QSET)/ntt_consts.c'
             ;;
         additional)
-            cflags='-O3 -march=x86-64 -mavx2 -mtune=native -flto -fomit-frame-pointer -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_SHAKE8X -DUSE_AVX512_XOF_NWAY'
+            cflags='-O3 -march=x86-64 -mavx2 -mtune=native -flto -fomit-frame-pointer -std=c99 -Wpedantic -Wall -Wextra -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi2 -mavx512vnni -DUSE_AVX512_NTT -DUSE_AVX512_SAMPLER -DUSE_AVX512_XOF_NWAY'
             simd_c="symmetric_avx512.c drng_avx512.c auxfunc_avx512.c"
             ntt_simd='$(QSET)/ntt_avx512.S $(QSET)/ntt_consts_avx512.c'
             ;;
