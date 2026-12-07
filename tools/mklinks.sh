@@ -40,7 +40,7 @@ is_fork() {
     fi
     if [ "$backend" = "avx512" ]; then
         case "$1" in
-        fips202.c | rans.c) return 0 ;;
+        fips202.c) return 0 ;;
         esac
     fi
     case "$1" in

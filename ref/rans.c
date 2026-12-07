@@ -726,7 +726,25 @@ static inline int rans_prep_offs(uint16_t *dst, const int32_t *src,
                                  uint32_t tbl_off)
 {
     size_t i = 0;
-#        if defined(__AVX2__)
+#        if (defined(USE_AVX512_NTT) || defined(USE_AVX512_SAMPLER)) && \
+            defined(__AVX512F__)
+    if (cnt >= 16) {
+        const __m512i vlo = _mm512_set1_epi32(lo);
+        const __m512i vnn = _mm512_set1_epi32((int)nn);
+        const __m512i vbase = _mm512_set1_epi32((int)(tbl_off << 4));
+        __mmask16 bad = 0;
+        for (; i + 16 <= cnt; i += 16) {
+            __m512i a = _mm512_sub_epi32(
+                _mm512_loadu_si512((const void *)(src + i)), vlo);
+            bad |= _mm512_cmpge_epu32_mask(a, vnn);
+            __m512i o = _mm512_add_epi32(_mm512_slli_epi32(a, 4), vbase);
+            _mm256_storeu_si256((__m256i *)(dst + i),
+                                _mm512_cvtepi32_epi16(o));
+        }
+        if (RANS_UNLIKELY(bad != 0))
+            return -2;
+    }
+#        elif defined(__AVX2__)
     if (cnt >= 16) {
         const __m256i vlo = _mm256_set1_epi32(lo);
         const __m256i vsign = _mm256_set1_epi32((int)0x80000000u);
@@ -1044,23 +1062,32 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
 {
     if (cap < (size_t)(4 * RN))
         return -2;
-    uint32_t x[RN];
+    struct {
+        uint32_t x[RN];
+#if RANS_INTERLEAVED_STREAMS == 2
+        uint32_t x0;
+        uint32_t x1;
+#    ifdef RANS_ENC_OFFS
+        uint16_t offs[1024];
+#    endif
+#endif
+    } st;
     for (int s = 0; s < RN; s++)
-        x[s] = RANS_L;
+        st.x[s] = RANS_L;
     size_t pos = cap;
 
 #if RANS_INTERLEAVED_STREAMS == 2
 #    ifdef RANS_ENC_OFFS
-    uint16_t offs[1024];
-#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl)                 \
-            enc_run_pair(&x0, &x1, out, &pos, src, cnt, t0, lo, nn, tbl, \
-                         offs)
+#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl)                  \
+            enc_run_pair(&st.x0, &st.x1, out, &pos, src, cnt, t0, lo, nn, \
+                         tbl, st.offs)
 #    else
-#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl) \
-            enc_run_pair(&x0, &x1, out, &pos, src, cnt, t0, lo, nn, tbl)
+#        define ENC_PAIR_CALL(src, cnt, t0, lo, nn, tbl)                  \
+            enc_run_pair(&st.x0, &st.x1, out, &pos, src, cnt, t0, lo, nn, \
+                         tbl)
 #    endif
-    uint32_t x0 = x[0];
-    uint32_t x1 = x[1];
+    st.x0 = st.x[0];
+    st.x1 = st.x[1];
     if (ENC_PAIR_CALL(h, nh, nq0 + nqs, RANS_HINT_LO,
                       (uint32_t)RANS_HINT_N, rans_hint_esym) != 0)
         goto fail;
@@ -1071,16 +1098,16 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
                       rans_q0_esym) != 0)
         goto fail;
 #    undef ENC_PAIR_CALL
-    x[0] = x0;
-    x[1] = x1;
+    st.x[0] = st.x0;
+    st.x[1] = st.x1;
 #else
-    if (enc_run_generic(x, out, &pos, h, nh, nq0 + nqs, RANS_HINT_LO,
+    if (enc_run_generic(st.x, out, &pos, h, nh, nq0 + nqs, RANS_HINT_LO,
                         (uint32_t)RANS_HINT_N, rans_hint_esym) != 0)
         goto fail;
-    if (enc_run_generic(x, out, &pos, qs, nqs, nq0, RANS_QS_LO,
+    if (enc_run_generic(st.x, out, &pos, qs, nqs, nq0, RANS_QS_LO,
                         (uint32_t)RANS_QS_N, rans_qs_esym) != 0)
         goto fail;
-    if (enc_run_generic(x, out, &pos, q0, nq0, (size_t)0, RANS_Q0_LO,
+    if (enc_run_generic(st.x, out, &pos, q0, nq0, (size_t)0, RANS_Q0_LO,
                         (uint32_t)RANS_Q0_N, rans_q0_esym) != 0)
         goto fail;
 #endif
@@ -1091,23 +1118,17 @@ int shuttle_rans_encode(uint8_t *out, size_t *out_len, size_t cap,
         for (int b = 0; b < 4; b++) {
             if (pos == 0)
                 goto fail;
-            out[--pos] = (uint8_t)(x[s] & 0xffu);
-            x[s] >>= 8;
+            out[--pos] = (uint8_t)(st.x[s] & 0xffu);
+            st.x[s] >>= 8;
         }
     size_t used = cap - pos;
     memmove(out, out + pos, used);
     *out_len = used;
+    shuttle_zeroize(&st, sizeof(st));
     return 0;
 
 fail:
-#if RANS_INTERLEAVED_STREAMS == 2
-    x[0] = x0;
-    x[1] = x1;
-#    ifdef RANS_ENC_OFFS
-    shuttle_zeroize(offs, sizeof(offs));
-#    endif
-#endif
-    shuttle_zeroize(x, sizeof(x));
+    shuttle_zeroize(&st, sizeof(st));
     return -2;
 }
 

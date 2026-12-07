@@ -16,7 +16,7 @@
 # Shared scalar source is SYMLINKED from ../ref (single source of truth;
 # materialized by ../tools/mklinks.sh).  The real files here are the vector
 # forks (config.h, poly.c, poly_ntt.c, polyvec.c, sampler.c, irs.c,
-# rounding.c, packing.c, sign.c, fips202.c, rans.c), the per-mode vendored
+# rounding.c, packing.c, sign.c, fips202.c), the per-mode vendored
 # AVX-512 NTT (q59393n1024 uses the 2x512 superblock), and the N-way XOF /
 # SM3 kernels.  Every fork is byte-exact to the scalar ref, so the avx512 KAT
 # hash equals the ref hash.
@@ -204,6 +204,10 @@ check-consts:
 	  && echo "  PASS: params.h reproducible (params + bounds)" \
 	  || { echo "  FAIL: params.h drift"; rm -f $(BINDIR)/params.h.bak; exit 1; }
 	@rm -f $(BINDIR)/params.h.bak
+	@echo "== rans.{h,c} shared symlinks (via ../ref) =="
+	@[ -L rans.h ] && [ -L rans.c ] && cmp -s rans.c ../ref/rans.c \
+	  && echo "  PASS: rans.{h,c} symlinked to ../ref" \
+	  || { echo "  FAIL: rans.{h,c} drifted from ../ref (re-run sh ../tools/mklinks.sh)"; exit 1; }
 	@echo "== vendored AVX-512 NTT (./<qset>/ntt_avx512.S + ntt_consts_avx512.c) vs gen_ntt.py =="
 	@rm -rf $(BINDIR)/ntt_regen
 	@mkdir -p $(BINDIR)/ntt_regen

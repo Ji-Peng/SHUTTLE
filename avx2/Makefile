@@ -237,6 +237,10 @@ check-consts:
 	  && echo "  PASS: params.h reproducible (params + bounds)" \
 	  || { echo "  FAIL: params.h drift"; rm -f $(BINDIR)/params.h.bak; exit 1; }
 	@rm -f $(BINDIR)/params.h.bak
+	@echo "== rans.{h,c} shared symlinks (via ../ref) =="
+	@[ -L rans.h ] && [ -L rans.c ] && cmp -s rans.c ../ref/rans.c \
+	  && echo "  PASS: rans.{h,c} symlinked to ../ref" \
+	  || { echo "  FAIL: rans.{h,c} drifted from ../ref (re-run sh ../tools/mklinks.sh)"; exit 1; }
 	@echo "== vendored AVX2 NTT (./<qset>/ntt.S + ntt_consts.c) vs gen_ntt.py =="
 	@rm -rf $(BINDIR)/ntt_regen
 	@mkdir -p $(BINDIR)/ntt_regen
