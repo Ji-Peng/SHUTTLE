@@ -831,7 +831,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * byte-identical to the verifier's mat_mul_z1_2q result, at a
          * fraction of the cost. */
         {
-            int ok;
+            int bv_ok, zok, nok, mask_ok;
             unsigned kk;
             PROF_START(t_nc);
             recon_comY0p(&comY0p_sig[0], &z1[0], &c);
@@ -844,7 +844,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             use_hint(wh_chk, z2p, hint, comY_tilde_sig, &comY0p_sig[0]);
 
             /* Step p: B_v gate on (z1, z2') -- NOT z2. */
-            ok = response_norm_ok(z1, z2p);
+            bv_ok = response_norm_ok(z1, z2p);
             PROF_STOP(PT_NORMCHECK, t_nc);
 #ifdef SHUTTLE_PROBE
             {
@@ -852,17 +852,29 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                               poly_array_sqnorm(z2p, (unsigned)EM);
                 double d = (double)nsq;
                 shuttle_probe.gated++;
-                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.bv_fail += (uint64_t)(!bv_ok);
                 shuttle_probe.nsq_sum += d;
                 shuttle_probe.nsq_sumsq += d * d;
                 if (nsq > shuttle_probe.nsq_max)
                     shuttle_probe.nsq_max = nsq;
             }
 #endif
+            /* Re-verify mask integrity on the exact y and yp buffers from
+             * which the commitment and response were computed before
+             * declassifying or packing the signature. */
+            zok = mask_zero_ok(y);
+            nok = mask_norm_ok(yp);
+            mask_ok = zok & nok;
+            SHUTTLE_CT_DECLASSIFY(&mask_ok, sizeof(mask_ok));
+            if (!mask_ok) {
+                ret = -6;
+                goto cleanup;
+            }
+
             /* Norm-bound rejection outcome is public through attempt
              * count. */
-            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
-            if (!ok)
+            SHUTTLE_CT_DECLASSIFY(&bv_ok, sizeof(bv_ok));
+            if (!bv_ok)
                 continue; /* kappa already advanced */
         }
 

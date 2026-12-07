@@ -978,9 +978,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
         /* Steps m-p: z = (z1, z2) via in-place pointers; fused MakeHint,
          * UseHint z2' reconstruction, and B_v squared-norm gate. */
-#ifdef SHUTTLE_SIGN_SIMD
         {
-            int ok;
+            int bv_ok, zok, nok, mask_ok;
+#ifdef SHUTTLE_SIGN_SIMD
             int64_t nsq;
             PROF_START(t_mh);
             nsq = 0;
@@ -997,37 +997,26 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             PROF_STOP(PT_MAKEHINT, t_mh);
             PROF_START(t_nc);
             nsq += simd_sign_sqnorm_z1(z1);
-            ok = (nsq <= BV_SQ);
+            bv_ok = (nsq <= BV_SQ);
             PROF_STOP(PT_NORMCHECK, t_nc);
 #    ifdef SHUTTLE_PROBE
             {
                 double d = (double)nsq;
                 shuttle_probe.gated++;
-                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.bv_fail += (uint64_t)(!bv_ok);
                 shuttle_probe.nsq_sum += d;
                 shuttle_probe.nsq_sumsq += d * d;
                 if (nsq > shuttle_probe.nsq_max)
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
-            /* Norm-bound rejection outcome is public through attempt
-             * count. */
-            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
-            if (!ok)
-                continue; /* kappa already advanced */
-        }
 #else
-        /* Step n: h = MakeHint(z2, w). */
-        {
-            PROF_START(t_mh);
-            make_hint(sec.hint, sec.comY, z2);
-            PROF_STOP(PT_MAKEHINT, t_mh);
-        }
-
-        /* Step o-p: z2' via verifier reconstruction and B_v gate. */
-        {
-            int ok;
             unsigned kk;
+            {
+                PROF_START(t_mh);
+                make_hint(sec.hint, sec.comY, z2);
+                PROF_STOP(PT_MAKEHINT, t_mh);
+            }
             PROF_START(t_nc);
             recon_comY0p(&sec.comY0p_sig, &z1[0], &sec.c);
             for (j = 0; j < EM; ++j)
@@ -1038,7 +1027,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                      &sec.comY0p_sig);
 
             /* Step p: B_v gate on (z1, z2') -- NOT z2. */
-            ok = response_norm_ok(z1, sec.z2p);
+            bv_ok = response_norm_ok(z1, sec.z2p);
             PROF_STOP(PT_NORMCHECK, t_nc);
 #    ifdef SHUTTLE_PROBE
             {
@@ -1046,20 +1035,32 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                               poly_array_sqnorm(sec.z2p, (unsigned)EM);
                 double d = (double)nsq;
                 shuttle_probe.gated++;
-                shuttle_probe.bv_fail += (uint64_t)(!ok);
+                shuttle_probe.bv_fail += (uint64_t)(!bv_ok);
                 shuttle_probe.nsq_sum += d;
                 shuttle_probe.nsq_sumsq += d * d;
                 if (nsq > shuttle_probe.nsq_max)
                     shuttle_probe.nsq_max = nsq;
             }
 #    endif
+#endif
+            /* Re-verify mask integrity on the exact sec.y and sec.yp
+             * buffers from which the commitment and response were computed
+             * before declassifying or packing the signature. */
+            zok = mask_zero_ok(sec.y);
+            nok = mask_norm_ok(sec.yp);
+            mask_ok = zok & nok;
+            SHUTTLE_CT_DECLASSIFY(&mask_ok, sizeof(mask_ok));
+            if (!mask_ok) {
+                ret = -6;
+                goto cleanup;
+            }
+
             /* Norm-bound rejection outcome is public through attempt
              * count. */
-            SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
-            if (!ok)
+            SHUTTLE_CT_DECLASSIFY(&bv_ok, sizeof(bv_ok));
+            if (!bv_ok)
                 continue; /* kappa already advanced */
         }
-#endif
 
         /* Step q: sigEncode.  RAW path never fails; rANS may return
          * bottom (out of support) -> restart with kappa advanced. */

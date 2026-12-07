@@ -332,6 +332,8 @@ class Shuttle:
             comY0p_sig = self.rnd.recon_comY0p(z1[0], c)
             comY_tilde_sig = self.rnd.mat_mul_z1_2q(z1, c, bhat, Ahat)
             wh_chk, z2p = self.rnd.use_hint(hint, comY_tilde_sig, comY0p_sig)
+            if not (self.rnd.mask_zero_ok(y) and self.rnd.mask_norm_ok(yp)):
+                raise ValueError("mask failed pre-output zero-count or floor re-check")
             if not self.rnd.response_norm_ok(z1, z2p):
                 continue                                 # (K4) kappa advanced
             # sigEncode.
