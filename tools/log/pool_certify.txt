@@ -2,7 +2,7 @@
 pool: W_s = 33/37/45 CDT words (80 bit, 10 B), W_t = 80/99/136 Bernoulli words (55 bit in 7 B), W_f = 64/64/128 zero-fold bits (8/8/16 B); 898/1071/1418 B total
 mini-batch: 32 candidates, 128 B ([32x2B f:16] [32x1B y:8] [32x1B u_h:8])
 RCDT_Z: 36 rows, 14 distinct nonzero top16 + zero -> 15 distinct values
-p_s = 15/2^16 = 2^-12.093, p_t = 2^-8, p_{z=0} = 2^-10.182 (certified upper: 118279541/2^40)
+p_s = 15/2^16 = 2^-12.093, p_t = 2^-8, p_{z=0} = 2^-10.182 (certified upper: 118279541/2^37)
 acceptance acc = 0.889843593360 (certified lower bound: 978393377801/2^40)
 
 SHUTTLE-128: T = 1792 total outputs, B = 24 worst-case attempts/sig
