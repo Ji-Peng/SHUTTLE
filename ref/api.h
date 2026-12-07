@@ -3,9 +3,10 @@
  *
  * Exposes the standard SUPERCOP/NIST entry points (crypto_sign_keypair,
  * crypto_sign_signature, crypto_sign_verify, crypto_sign,
- * crypto_sign_open) with names mangled per SHUTTLE_MODE x backend via
- * namespace.h, so that e.g. libshuttle128_ref / libshuttle128_avx2 /
- * libshuttle256_ref ... can all coexist in one linker namespace.
+ * crypto_sign_open, plus the FIPS 204-style *_ctx context-string variants)
+ * with names mangled per SHUTTLE_MODE x backend via namespace.h, so that
+ * e.g. libshuttle128_ref / libshuttle128_avx2 / libshuttle256_ref ... can
+ * all coexist in one linker namespace.
  *
  * A caller compiled against mode 128 ref will have its
  * `crypto_sign_keypair` references rewritten by the preprocessor to
@@ -33,16 +34,47 @@
  * symbols. */
 int crypto_sign_keypair(uint8_t *pk, uint8_t *sk);
 
+int crypto_sign_signature_ctx(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *ctx, size_t ctxlen,
+                              const uint8_t *sk);
+
 int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
                           size_t mlen, const uint8_t *sk);
+
+int crypto_sign_verify_ctx(const uint8_t *sig, size_t siglen,
+                           const uint8_t *m, size_t mlen,
+                           const uint8_t *ctx, size_t ctxlen,
+                           const uint8_t *pk);
 
 int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
                        size_t mlen, const uint8_t *pk);
 
+int crypto_sign_ctx(uint8_t *sm, size_t *smlen, const uint8_t *m,
+                    size_t mlen, const uint8_t *ctx, size_t ctxlen,
+                    const uint8_t *sk);
+
 int crypto_sign(uint8_t *sm, size_t *smlen, const uint8_t *m, size_t mlen,
                 const uint8_t *sk);
 
+int crypto_sign_open_ctx(uint8_t *m, size_t *mlen, const uint8_t *sm,
+                         size_t smlen, const uint8_t *ctx, size_t ctxlen,
+                         const uint8_t *pk);
+
 int crypto_sign_open(uint8_t *m, size_t *mlen, const uint8_t *sm,
                      size_t smlen, const uint8_t *pk);
+
+/* Explicit-randomness signing entry points for deterministic tests/KATs.
+ */
+int crypto_sign_signature_ctx_rnd(uint8_t *sig, size_t *siglen,
+                                  const uint8_t *m, size_t mlen,
+                                  const uint8_t *ctx, size_t ctxlen,
+                                  const uint8_t *sk,
+                                  const uint8_t rnd[RNDBYTES]);
+
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk,
+                              const uint8_t rnd[RNDBYTES]);
 
 #endif /* SHUTTLE_API_H */

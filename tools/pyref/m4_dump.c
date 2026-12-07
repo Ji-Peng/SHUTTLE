@@ -35,9 +35,6 @@
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
-                              const uint8_t *m, size_t mlen,
-                              const uint8_t *sk, const uint8_t rnd[]);
 
 /* unpack_sig is in packing.c (rANS sigDecode); gives z1[Z1LEN], h[EM]. */
 int unpack_sig(uint8_t seedC[CHALLENGESEEDBYTES], poly z1[Z1LEN],

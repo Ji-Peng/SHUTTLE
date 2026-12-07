@@ -29,7 +29,8 @@ def _inputs(mode):
     xi = bytes((0x10 + i) & 0xFF for i in range(SECRETSEEDBYTES[mode]))
     rnd = bytes((0xA0 + i) & 0xFF for i in range(RNDBYTES[mode]))
     msg = bytes((0x30 + i) & 0xFF for i in range(33))
-    return xi, rnd, msg
+    ctx = bytes((0x70 + i) & 0xFF for i in range(19))
+    return xi, rnd, msg, ctx
 
 
 def build_and_run(mode, ngcc, raw):
@@ -66,9 +67,10 @@ def parse(lines):
         parts = line.split()
         if not parts:
             continue
-        if parts[0] in ("PK", "SK", "SIG"):
+        if parts[0] in ("PK", "SK", "SIG", "SIG_CTX"):
             d[parts[0]] = bytes.fromhex(parts[1]) if len(parts) > 1 else b""
-        elif parts[0] in ("SIGLEN", "VERIFY", "MODE"):
+        elif parts[0] in ("SIGLEN", "VERIFY", "VERIFY_CTX", "CROSS_REJECT",
+                          "MODE"):
             d[parts[0]] = int(parts[1])
     return d
 
@@ -76,11 +78,12 @@ def parse(lines):
 def check_mode(mode, ngcc, raw):
     lines = build_and_run(mode, ngcc, raw)
     c = parse(lines)
-    xi, rnd, msg = _inputs(mode)
+    xi, rnd, msg, ctx = _inputs(mode)
     sh = Shuttle(mode, sha3=not ngcc, raw=raw)
 
     pk, sk = sh.keygen(xi)
     sig = sh.sign(sk, msg, rnd)
+    sig_ctx = sh.sign(sk, msg, rnd, ctx=ctx)
 
     fails = []
     if pk != c["PK"]:
@@ -89,14 +92,26 @@ def check_mode(mode, ngcc, raw):
         fails.append(("sk", _fmt(c["SK"]), _fmt(sk)))
     if sig != c["SIG"]:
         fails.append(("sig", _fmt(c["SIG"]), _fmt(sig)))
+    if sig_ctx != c["SIG_CTX"]:
+        fails.append(("sig_ctx", _fmt(c["SIG_CTX"]), _fmt(sig_ctx)))
     # cross-verification: Python verify on its own sig + the C sig must accept;
-    # C verify must accept (VERIFY == 0).
+    # C verify must accept (VERIFY == 0, VERIFY_CTX == 0) and cross-ctx reject.
     if not sh.verify(pk, msg, sig):
         fails.append(("py-verify(own)", "accept", "reject"))
     if not sh.verify(pk, msg, c["SIG"]):
         fails.append(("py-verify(C-sig)", "accept", "reject"))
+    if not sh.verify(pk, msg, sig_ctx, ctx=ctx):
+        fails.append(("py-verify(own,ctx)", "accept", "reject"))
+    if not sh.verify(pk, msg, c["SIG_CTX"], ctx=ctx):
+        fails.append(("py-verify(C-sig,ctx)", "accept", "reject"))
+    if sh.verify(pk, msg, c["SIG_CTX"]) or sh.verify(pk, msg, c["SIG"], ctx=ctx):
+        fails.append(("py-verify(cross-ctx)", "reject", "accept"))
     if c.get("VERIFY", -1) != 0:
         fails.append(("c-verify", "0", str(c.get("VERIFY"))))
+    if c.get("VERIFY_CTX", -1) != 0:
+        fails.append(("c-verify(ctx)", "0", str(c.get("VERIFY_CTX"))))
+    if c.get("CROSS_REJECT", 0) != 1:
+        fails.append(("c-verify(cross-ctx)", "1", str(c.get("CROSS_REJECT"))))
     # tamper: flip a sig byte -> Python verify must reject.
     bad = bytearray(sig)
     bad[-1] ^= 0x01

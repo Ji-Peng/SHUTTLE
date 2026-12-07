@@ -86,7 +86,7 @@ int sig_verify(unsigned char *pk, unsigned long long pk_len,
                unsigned char *m,  unsigned long long m_len);
 ```
 
-`sig_keygen` / `sig_sign` return 0 on success and a negative error code otherwise; `sig_verify` returns 0 for a valid signature and -1 for an invalid one. The companion `sig_get_pk_len_bytes` / `sig_get_sk_len_bytes` / `sig_get_sn_len_bytes` report the byte lengths. An in-tree NIST-style API (`crypto_sign_keypair` / `crypto_sign_signature` / `crypto_sign_verify`, in `api.h`) is used by the test drivers.
+`sig_keygen` / `sig_sign` return 0 on success and a negative error code otherwise; `sig_verify` returns 0 for a valid signature and -1 for an invalid one. The companion `sig_get_pk_len_bytes` / `sig_get_sk_len_bytes` / `sig_get_sn_len_bytes` report the byte lengths. An in-tree NIST-style API (`crypto_sign_keypair` / `crypto_sign_signature` / `crypto_sign_verify` and the FIPS 204-style `*_ctx` context-string variants, in `api.h`) is used by the test drivers.
 
 ## Switching the symmetric backend
 
@@ -106,9 +106,9 @@ The two backends are distinct primitives and therefore define two distinct KAT s
 
 | Level | Default (SM3) backend | SHAKE backend |
 | --- | --- | --- |
-| SHUTTLE-128 | 8963530532211686567 | 731953854505959854 |
-| SHUTTLE-256 | 10265985795260790752 | 11905238361939846185 |
-| SHUTTLE-512 | 15730569303719970285 | 14886372189450049822 |
+| SHUTTLE-128 | 9297495366871494277 | 16905913742428011778 |
+| SHUTTLE-256 | 3947022357257745279 | 2032405741605869172 |
+| SHUTTLE-512 | 5362406529154431198 | 15415870389028824815 |
 
 The `KAT_<level>_<MODE>` pins in `ref/Makefile` (mirrored in `avx2/Makefile` and `avx512/Makefile`) are authoritative. A change that alters any output re-records the pins in all three Makefiles and this table in the same commit.
 

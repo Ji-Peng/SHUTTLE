@@ -40,12 +40,18 @@
 /* ---- top-level NIST/SUPERCOP API (api.h, sign.c) ---- */
 #    define crypto_sign_keypair SHUTTLE_NAMESPACE(keypair)
 #    define crypto_sign_signature SHUTTLE_NAMESPACE(signature)
+#    define crypto_sign_signature_ctx SHUTTLE_NAMESPACE(signature_ctx)
 #    define crypto_sign_verify SHUTTLE_NAMESPACE(verify)
+#    define crypto_sign_verify_ctx SHUTTLE_NAMESPACE(verify_ctx)
 #    define crypto_sign SHUTTLE_NAMESPACE(sign)
+#    define crypto_sign_ctx SHUTTLE_NAMESPACE(sign_ctx)
 #    define crypto_sign_open SHUTTLE_NAMESPACE(open)
+#    define crypto_sign_open_ctx SHUTTLE_NAMESPACE(open_ctx)
 /* internal xi/rnd-driven entries + keygen-attempt diagnostic */
 #    define crypto_sign_keypair_xi SHUTTLE_NAMESPACE(keypair_xi)
 #    define crypto_sign_signature_rnd SHUTTLE_NAMESPACE(signature_rnd)
+#    define crypto_sign_signature_ctx_rnd \
+        SHUTTLE_NAMESPACE(signature_ctx_rnd)
 #    define shuttle_last_keygen_attempts \
         SHUTTLE_NAMESPACE(last_keygen_attempts)
 #    define shuttle_last_sign_attempts \

@@ -744,9 +744,10 @@ __attribute__((noinline))
 #    endif
 static void
 expand_a_prehash_tail(uint64_t g[25], uint8_t *ess_in, size_t ess_pre_len,
-                      unsigned phase, size_t pos, size_t m_off,
-                      size_t ess_off, uint8_t *mu, uint8_t *seedY0,
-                      keccak_state *ess_base_out, const uint8_t *m,
+                      unsigned phase, size_t pos, size_t ctx_off,
+                      size_t m_off, size_t ess_off, uint8_t *mu,
+                      uint8_t *seedY0, keccak_state *ess_base_out,
+                      const uint8_t *ctx, size_t ctxlen, const uint8_t *m,
                       size_t mlen, const uint8_t *masterK,
                       const uint8_t *rnd)
 {
@@ -754,6 +755,8 @@ expand_a_prehash_tail(uint64_t g[25], uint8_t *ess_in, size_t ess_pre_len,
         keccak_state hm;
         memcpy(hm.s, g, sizeof(hm.s));
         hm.pos = (unsigned int)pos;
+        if (ctxlen > ctx_off)
+            shake256_absorb(&hm, ctx + ctx_off, ctxlen - ctx_off);
         if (mlen > m_off)
             shake256_absorb(&hm, m + m_off, mlen - m_off);
         shake256_finalize(&hm);
@@ -792,7 +795,8 @@ expand_a_prehash_tail(uint64_t g[25], uint8_t *ess_in, size_t ess_pre_len,
 void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
                           const uint8_t *seedA, uint8_t *mu,
                           uint8_t *seedY0, keccak_state *ess_base_out,
-                          const uint8_t *tr, const uint8_t *m, size_t mlen,
+                          const uint8_t *tr, const uint8_t *ctx,
+                          size_t ctxlen, const uint8_t *m, size_t mlen,
                           const uint8_t *masterK, const uint8_t *rnd)
 {
     enum {
@@ -820,7 +824,7 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
     const __m512i zero = _mm512_setzero_si512();
     const __m512i rbit = _mm512_set1_epi64((long long)(1ULL << 63));
     const unsigned hdr_words = (unsigned)(SEEDBYTES / 8 + 1);
-    size_t pos, m_off = 0, ess_off = 0;
+    size_t pos, ctx_off = 0, m_off = 0, ess_off = 0;
     unsigned phase = 1; /* 1: HashMsg, 2: ExpandSigningSeeds(0), 3: done */
     unsigned pass, b, k, w, t;
 
@@ -828,7 +832,7 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
                        (SEEDBYTES / 8 + 1) < (SHAKE128_RATE / 8) &&
                        XOF_STREAMS == 16 && BQ == 2,
                    "ExpandA SHA3 broadcast absorb invariants");
-    _Static_assert(1 + CHALLENGESEEDBYTES < SHAKE256_RATE,
+    _Static_assert(3 + CHALLENGESEEDBYTES < SHAKE256_RATE,
                    "HashMsg prefix must fit inside block 0");
     _Static_assert((ESS_PRE_LEN % SHAKE256_RATE) + 4 < SHAKE256_RATE,
                    "ExpandSigningSeeds kappa must fit inside final block");
@@ -841,11 +845,14 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
     memcpy(hdr + 1, seedA, SEEDBYTES);
     hdr[3 + SEEDBYTES] = 0x1Fu;
 
-    /* Prepare HashMsg block 0 prefix: DS_HASH_MSG || tr. */
+    /* Prepare HashMsg block 0 prefix: DS_HASH_MSG || tr || 0x00 || |ctx|.
+     */
     memset(sec.g.u, 0, sizeof(sec.g.u));
     ((uint8_t *)sec.g.u)[0] = DS_HASH_MSG;
     memcpy((uint8_t *)sec.g.u + 1, tr, CHALLENGESEEDBYTES);
-    pos = 1 + CHALLENGESEEDBYTES;
+    ((uint8_t *)sec.g.u)[1 + CHALLENGESEEDBYTES] = 0x00u;
+    ((uint8_t *)sec.g.u)[2 + CHALLENGESEEDBYTES] = (uint8_t)ctxlen;
+    pos = 3 + CHALLENGESEEDBYTES;
 
     for (pass = 0; pass < 2; pass++) {
         long long base = (long long)(pass * 8u);
@@ -869,19 +876,39 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
             uint8_t *dst_b = buf[0] + (size_t)b * SHAKE128_RATE;
             if (phase == 1) {
                 size_t space = (size_t)SHAKE256_RATE - pos;
+                size_t c_rem = ctxlen - ctx_off;
                 size_t m_rem = mlen - m_off;
-                if (m_rem >= space) {
-                    xor_into_keccak_state(sec.g.u, pos, m + m_off, space);
-                    m_off += space;
+                size_t take_c = (c_rem < space) ? c_rem : space;
+                size_t rem_space = space - take_c;
+                if (m_rem >= rem_space) {
+                    if (take_c > 0) {
+                        xor_into_keccak_state(sec.g.u, pos, ctx + ctx_off,
+                                              take_c);
+                        ctx_off += take_c;
+                        pos += take_c;
+                    }
+                    if (rem_space > 0) {
+                        xor_into_keccak_state(sec.g.u, pos, m + m_off,
+                                              rem_space);
+                        m_off += rem_space;
+                    }
                     pos = 0;
                     shake128x8_squeezeblock_strided_and_1x(
                         dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
                 } else {
+                    if (c_rem > 0) {
+                        xor_into_keccak_state(sec.g.u, pos, ctx + ctx_off,
+                                              c_rem);
+                        ctx_off = ctxlen;
+                        pos += c_rem;
+                    }
                     if (m_rem > 0) {
                         xor_into_keccak_state(sec.g.u, pos, m + m_off,
                                               m_rem);
+                        m_off = mlen;
+                        pos += m_rem;
                     }
-                    ((uint8_t *)sec.g.u)[pos + m_rem] ^= 0x1Fu;
+                    ((uint8_t *)sec.g.u)[pos] ^= 0x1Fu;
                     ((uint8_t *)sec.g.u)[SHAKE256_RATE - 1] ^= 0x80u;
                     shake128x8_squeezeblock_strided_and_1x(
                         dst_b, sizeof(buf[0]), &st, sec.g.u, sec.g_tmp.u);
@@ -950,8 +977,9 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
 
     if (phase < 3) {
         expand_a_prehash_tail(sec.g.u, sec.ess_in, (size_t)ESS_PRE_LEN,
-                              phase, pos, m_off, ess_off, mu, seedY0,
-                              ess_base_out, m, mlen, masterK, rnd);
+                              phase, pos, ctx_off, m_off, ess_off, mu,
+                              seedY0, ess_base_out, ctx, ctxlen, m, mlen,
+                              masterK, rnd);
     }
 
     shuttle_zeroize(&sec, sizeof(sec));

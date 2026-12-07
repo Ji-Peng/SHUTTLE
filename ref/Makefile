@@ -25,7 +25,7 @@ MODES ?= 128 256 512
 # Test suite: t_params + test_xof (XOF build-verify), t_reduce + test_ntt
 # (reduce/NTT), test_pack (poly arith + all (de)serialization), and the rest.
 TESTS ?= t_params test_xof test_sm3xof t_reduce test_ntt test_pack test_sampler test_approx test_samplers \
-         test_shortfall test_irs test_rounding test_rans test_rans_canon test_sign test_msg_len test_api_bounds test_kat
+         test_shortfall test_irs test_rounding test_rans test_rans_canon test_sign test_msg_len test_ctx test_api_bounds test_kat
 CC    ?= gcc
 
 # Exact NGCC Reference flags: pure ISO C99, NO asm/intrinsics,
@@ -80,6 +80,7 @@ SH_SRCS = \
 "test_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "probe_sign=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_msg_len=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
+"test_ctx=sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_api_bounds=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)" \
 "test_ydist=polyvec.c sampler.c reduce.c approx_exp.c approx_log.c $(XOF_SRCS)" \
 "test_kat=SIG_AlgorithmInstance.c sign.c polyvec.c sampler.c sampler_u.c irs.c rounding.c packing.c poly.c poly_ntt.c reduce.c rans.c approx_exp.c approx_log.c $(KAT_XOF)"
@@ -257,7 +258,7 @@ check-warn:
 # do not link the harness-supplied drng.c) with UBSan in trap-on-first-report
 # mode.  Any undefined operation on the KeyGen/Sign/Verify, sampler, IRS,
 # rounding or rANS paths fails the run.
-UBSAN_TESTS ?= test_irs test_samplers test_shortfall test_rounding test_pack test_rans test_sign test_msg_len
+UBSAN_TESTS ?= test_irs test_samplers test_shortfall test_rounding test_pack test_rans test_sign test_msg_len test_ctx
 UBSAN_FLAGS ?= -fsanitize=undefined -fno-sanitize-recover=undefined
 check-ubsan:
 	@mkdir -p $(BINDIR)
@@ -294,12 +295,12 @@ check-rans-canon:
 # prints KAT_hash.  These are the production rANS-path hashes (test_kat builds
 # WITHOUT -DSIG_RAW).  Re-record on any output-changing diff (samplers/encoding).
 # RAW-path hashes (for -DSIG_RAW debugging) are kept in tools/pyref/README.md.
-KAT_128_NGCC = 8963530532211686567
-KAT_256_NGCC = 10265985795260790752
-KAT_512_NGCC = 15730569303719970285
-KAT_128_SHA3 = 731953854505959854
-KAT_256_SHA3 = 11905238361939846185
-KAT_512_SHA3 = 14886372189450049822
+KAT_128_NGCC = 9297495366871494277
+KAT_256_NGCC = 3947022357257745279
+KAT_512_NGCC = 5362406529154431198
+KAT_128_SHA3 = 16905913742428011778
+KAT_256_SHA3 = 2032405741605869172
+KAT_512_SHA3 = 15415870389028824815
 MODELABEL = $(if $(filter SHA3,$(MODE)),SHA3,NGCC)
 check-kat: all
 	@KAT_128=$(KAT_128_$(MODELABEL)); KAT_256=$(KAT_256_$(MODELABEL)); KAT_512=$(KAT_512_$(MODELABEL)); \

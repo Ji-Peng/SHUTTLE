@@ -3,9 +3,9 @@
 Python reference.  Byte-exact to ref/sign.c (orchestration) + ref/polyvec.c
 (producers) + ref/rounding.c + ref/irs.c + ref/packing.c.
 
-  keygen(seed)            -> (pk, sk)        == crypto_sign_keypair_xi
-  sign(sk, msg, rnd)      -> sig             == crypto_sign_signature_rnd
-  verify(pk, msg, sig)    -> bool            == (crypto_sign_verify == 0)
+  keygen(seed)                 -> (pk, sk)   == crypto_sign_keypair_xi
+  sign(sk, msg, rnd, ctx=b"")  -> sig        == crypto_sign_signature_ctx_rnd
+  verify(pk, msg, sig, ctx=b"")-> bool       == (crypto_sign_verify_ctx == 0)
 
 XOF MODE is selected by the `sha3` flag (True = SHA3_MODE SHAKE128/256;
 False = NGCC_MODE SM3 DRBG).  The default rANS sig path is used (set raw=True
@@ -178,6 +178,15 @@ class Shuttle:
             return self.tree_hash4(0x05, 0x0A, pk, n)
         return self._xof256_once(bytes([0x05]) + bytes(pk), n)
 
+    def hash_msg(self, tr, msg, ctx=b""):
+        """mu = HashMsg(tr || M') with M' = 0x00 || I2B(|ctx|, 1) || ctx || M."""
+        ctx_b = bytes(ctx)
+        if len(ctx_b) > 255:
+            raise ValueError("context string longer than 255 bytes")
+        framed = bytes([0x06]) + bytes(tr) + bytes([0x00, len(ctx_b)]) \
+            + ctx_b + bytes(msg)
+        return self._xof256_once(framed, self.p["CHALLENGESEEDBYTES"])
+
     def hash_ch(self, enc, mu):
         """seed_c = HashCh(EncodeCom || mu): flat 0x04||.. (NGCC), four-leaf
         tree over EncodeCom || mu (SHA3)."""
@@ -275,8 +284,11 @@ class Shuttle:
     # ================================================================ #
     #  Sign (sign.c sign_internal)                                     #
     # ================================================================ #
-    def sign(self, sk, msg, rnd=None):
+    def sign(self, sk, msg, rnd=None, ctx=b""):
         p = self.p
+        ctx_b = bytes(ctx)
+        if len(ctx_b) > 255:
+            raise ValueError("context string longer than 255 bytes")
         if rnd is None:
             rnd = _os.urandom(p["RNDBYTES"])
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
@@ -295,9 +307,8 @@ class Shuttle:
         if self._keygen_bproduct(agen, hAgen, s, ep) != b:
             raise ValueError("skDecode key-relation mismatch")
         bhat, Ahat = self._build_cached_matrix(b, agen, hAgen)
-        # mu = HashMsg(0x06 || tr || M).
-        mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
-                               p["CHALLENGESEEDBYTES"])
+        # mu = HashMsg(0x06 || tr || 0x00 || I2B(|ctx|, 1) || ctx || M).
+        mu = self.hash_msg(tr, msg, ctx_b)
         sk_tilde = self.rnd.stretch_s(sk_full)
         if not self.rnd.keygen_norm_ok(sk_tilde):
             raise ValueError("skDecode norm outside [BK_LOW_SQ, BK_SQ]")
@@ -347,10 +358,13 @@ class Shuttle:
         raise RuntimeError("sign: loop cap hit")
 
     # ================================================================ #
-    #  Verify (sign.c crypto_sign_verify)                              #
+    #  Verify (sign.c crypto_sign_verify_ctx)                          #
     # ================================================================ #
-    def verify(self, pk, msg, sig):
+    def verify(self, pk, msg, sig, ctx=b""):
         p = self.p
+        ctx_b = bytes(ctx)
+        if len(ctx_b) > 255:
+            return False
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
         Z1LEN = p["Z1LEN"]
         exp_len = self._sig_raw_len() if self.raw else self._sig_packed_len()
@@ -364,8 +378,7 @@ class Shuttle:
             return False
         seedC, z1, hint = dec
         tr = self.hash_pk(pk)
-        mu = self._xof256_once(bytes([0x06]) + bytes(tr) + bytes(msg),
-                               p["CHALLENGESEEDBYTES"])
+        mu = self.hash_msg(tr, msg, ctx_b)
         c = self.sample_c(seedC)
         agen, hAgen = self.expand_a(seedA)
         bhat, Ahat = self._build_cached_matrix(b, agen, hAgen)
@@ -584,9 +597,23 @@ def _selftest():
         msg = b"SHUTTLE pyref pk-len selftest"
         sig = st.sign(sk, msg, bytes(st.p["RNDBYTES"]))
         assert st.verify(pk, msg, sig) is True
+        assert st.verify(pk, msg, sig, ctx=b"domain-A") is False
+        sig_ctx = st.sign(sk, msg, bytes(st.p["RNDBYTES"]), ctx=b"domain-A")
+        assert st.verify(pk, msg, sig_ctx, ctx=b"domain-A") is True
+        assert st.verify(pk, msg, sig_ctx) is False
+        assert st.verify(pk, msg, sig_ctx, ctx=b"domain-B") is False
+        ctx255 = bytes(range(255))
+        sig255 = st.sign(sk, msg, bytes(st.p["RNDBYTES"]), ctx=ctx255)
+        assert st.verify(pk, msg, sig255, ctx=ctx255) is True
+        assert st.verify(pk, msg, sig255, ctx=b"\x00" * 256) is False
+        try:
+            st.sign(sk, msg, bytes(st.p["RNDBYTES"]), ctx=b"\x00" * 256)
+            raise AssertionError("sign accepted 256-byte ctx")
+        except ValueError:
+            pass
         for bad_pk in (b"", pk[:10], pk[:-1], pk + b"\x00", pk + b"\x00" * 4):
             assert st.verify(bad_pk, msg, sig) is False, (sha3, len(bad_pk))
-    print("sign_ref.py: self-test OK (pk-length checks + sign/verify)")
+    print("sign_ref.py: self-test OK (pk-length + ctx framing + sign/verify)")
     return 0
 
 

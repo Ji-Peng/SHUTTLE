@@ -34,10 +34,6 @@
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
-                              const uint8_t *m, size_t mlen,
-                              const uint8_t *sk,
-                              const uint8_t rnd[RNDBYTES]);
 
 static int g_fails;
 static int g_cases;
@@ -48,7 +44,21 @@ static void fill_pat(uint8_t *p, size_t n, uint8_t base)
         p[i] = (uint8_t)(base ^ (uint8_t)(7 * i));
 }
 
-/* Assert: verifying (sig[0..len)) against (pk, msg) REJECTS (nonzero). */
+static void expect_reject_ctx(const char *name, const uint8_t *sig,
+                              size_t len, const uint8_t *msg, size_t mlen,
+                              const uint8_t *ctx, size_t ctxlen,
+                              const uint8_t *pk)
+{
+    g_cases++;
+    int v = crypto_sign_verify_ctx(sig, len, msg, mlen, ctx, ctxlen, pk);
+    if (v == 0) {
+        printf("  FAIL[%s]: malformed/wrong-ctx sig ACCEPTED (v=0)\n",
+               name);
+        g_fails++;
+    } else {
+        printf("  ok[%s]: reject v=%d\n", name, v);
+    }
+}
 static void expect_reject(const char *name, const uint8_t *sig, size_t len,
                           const uint8_t *msg, size_t mlen,
                           const uint8_t *pk)
@@ -189,6 +199,41 @@ int main(void)
         memcpy(msg2, msg, sizeof msg2);
         msg2[0] ^= 0xFF;
         expect_reject("wrong-msg", sig, sl, msg2, sizeof msg2, pk);
+    }
+
+    /* ---- context-string framing negative cases ---- */
+    {
+        uint8_t ctx_buf[260];
+        uint8_t *sig_ctx = malloc(CRYPTO_BYTES);
+        size_t sl_ctx = 0;
+        if (!sig_ctx) {
+            puts("parser_negative: OOM");
+            return 2;
+        }
+        fill_pat(ctx_buf, sizeof ctx_buf, 0x9D);
+        expect_reject_ctx("empty-sig-with-nonempty-ctx", sig, sl, msg,
+                          sizeof msg, ctx_buf, 16, pk);
+        expect_reject_ctx("verify-ctxlen-256", sig, sl, msg, sizeof msg,
+                          ctx_buf, 256, pk);
+        expect_reject_ctx("verify-null-ctx-nonzero", sig, sl, msg,
+                          sizeof msg, NULL, 1, pk);
+        if (crypto_sign_signature_ctx_rnd(sig_ctx, &sl_ctx, msg,
+                                          sizeof msg, ctx_buf, 16, sk,
+                                          rnd) != 0 ||
+            crypto_sign_verify_ctx(sig_ctx, sl_ctx, msg, sizeof msg,
+                                   ctx_buf, 16, pk) != 0) {
+            puts("parser_negative: ctx positive control failed");
+            free(sig_ctx);
+            return 2;
+        }
+        expect_reject("ctx-sig-with-empty-ctx", sig_ctx, sl_ctx, msg,
+                      sizeof msg, pk);
+        expect_reject_ctx("ctx-sig-wrong-ctxlen", sig_ctx, sl_ctx, msg,
+                          sizeof msg, ctx_buf, 15, pk);
+        ctx_buf[0] ^= 0x01;
+        expect_reject_ctx("ctx-sig-flipped-ctx", sig_ctx, sl_ctx, msg,
+                          sizeof msg, ctx_buf, 16, pk);
+        free(sig_ctx);
     }
 
     free(pk);

@@ -141,7 +141,8 @@ int main(void)
     stretch_s(sk_tilde, sk_full);
 #if defined(SHUTTLE_SIGN_HYBRID9)
     expand_a_and_prehash((uint16_t *)agen, (uint16_t *)hAgen, seedA, mu,
-                         seedY, &ess, tr, m, sizeof m, masterK, rnd);
+                         seedY, &ess, tr, NULL, 0, m, sizeof m, masterK,
+                         rnd);
 #else
     (void)ess;
     expand_a(agen, hAgen, seedA);
@@ -174,10 +175,10 @@ int main(void)
                    sink += unpack_sk(seedA, b, masterK, tr, &sk_full[1],
                                      &sk_full[1 + ELL], sk));
 #if defined(SHUTTLE_SIGN_HYBRID9)
-        TIME_PHASE(o[PH_EXPAND],
-                   expand_a_and_prehash(
-                       (uint16_t *)agen, (uint16_t *)hAgen, seedA, mu,
-                       seedY, &ess, tr, m, sizeof m, masterK, rnd));
+        TIME_PHASE(o[PH_EXPAND], expand_a_and_prehash(
+                                     (uint16_t *)agen, (uint16_t *)hAgen,
+                                     seedA, mu, seedY, &ess, tr, NULL, 0,
+                                     m, sizeof m, masterK, rnd));
 #else
         TIME_PHASE(o[PH_EXPAND], expand_a(agen, hAgen, seedA));
 #endif

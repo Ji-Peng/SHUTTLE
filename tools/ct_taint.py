@@ -98,7 +98,7 @@ ALLOW = [
     ("ANY", r".*", r"polyvec\.c",
      r"while \(j > \(uint32_t\)i\);|c->coeffs\[i\] = c->coeffs\[j\];|"
      r"c->coeffs\[j\] = 1;",
-     r"sign_internal|crypto_sign_verify",
+     r"sign_internal|crypto_sign_verify(?:_ctx)?",
      "SampleC inlined: the challenge c is public"),
     ("BRANCH", r"keygen_from_xi\w*|crypto_sign_keypair_xi", r"sign\.c",
      r"ok = keygen_norm_ok\(", None,

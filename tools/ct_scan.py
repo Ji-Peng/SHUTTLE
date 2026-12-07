@@ -201,8 +201,15 @@ int main(int argc, char **argv)
     shuttle_lto_sink = crypto_sign_keypair_xi(pk, sk, xi);
     shuttle_lto_sink += crypto_sign_signature_rnd(sig, &siglen, pk,
                                                   sizeof pk, sk, rnd);
+    shuttle_lto_sink += crypto_sign_signature_ctx_rnd(sig, &siglen, pk,
+                                                      sizeof pk, xi, 16, sk,
+                                                      rnd);
     shuttle_lto_sink += crypto_sign_signature(sig, &siglen, pk, sizeof pk, sk);
+    shuttle_lto_sink += crypto_sign_signature_ctx(sig, &siglen, pk, sizeof pk,
+                                                  xi, 16, sk);
     shuttle_lto_sink += crypto_sign_verify(sig, siglen, pk, sizeof pk, pk);
+    shuttle_lto_sink += crypto_sign_verify_ctx(sig, siglen, pk, sizeof pk, xi,
+                                               16, pk);
     return shuttle_lto_sink;
 }
 """

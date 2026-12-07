@@ -34,10 +34,6 @@
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
-                              const uint8_t *m, size_t mlen,
-                              const uint8_t *sk,
-                              const uint8_t rnd[RNDBYTES]);
 
 #ifndef DIFF_FUZZ_N
 #    define DIFF_FUZZ_N 32
@@ -82,7 +78,8 @@ int main(void)
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(SIG_BYTES);
     uint8_t xi[SECRETSEEDBYTES], rnd[RNDBYTES];
-    uint8_t msg[96];
+    uint8_t msg[288];
+    uint8_t ctx[256];
     if (!pk || !sk || !sig) {
         puts("diff_fuzz: OOM");
         return 2;
@@ -99,9 +96,24 @@ int main(void)
                      (uint64_t)caseno;
         fill_det(&s, xi, sizeof xi);
         fill_det(&s, rnd, sizeof rnd);
-        /* variable message length in [1, sizeof msg], deterministic. */
-        size_t mlen = 1 + (size_t)(splitmix64(&s) % sizeof msg);
-        fill_det(&s, msg, mlen);
+        /* variable message length in [0, sizeof msg - 8], with unaligned
+         * start offset to stress multi-part and SIMD lane absorption. */
+        size_t moff = (size_t)(splitmix64(&s) & 7u);
+        size_t mlen = (size_t)(splitmix64(&s) % (sizeof msg - 7u));
+        uint8_t *mp = msg + moff;
+        fill_det(&s, mp, mlen);
+        /* Exercise empty ctx on even cases and non-empty ctx (1..255 B,
+         * including boundary lengths 5 and 255) on odd cases. */
+        size_t ctxlen = 0;
+        if (caseno & 1) {
+            if (caseno == 1)
+                ctxlen = 5;
+            else if (caseno == 3)
+                ctxlen = 255;
+            else
+                ctxlen = 1 + (size_t)(splitmix64(&s) % 255u);
+            fill_det(&s, ctx, ctxlen);
+        }
 
         if (crypto_sign_keypair_xi(pk, sk, xi) != 0) {
             /* keygen norm-window can reject this xi; emit a deterministic
@@ -111,34 +123,61 @@ int main(void)
             continue;
         }
         size_t sl = 0;
-        int rc = crypto_sign_signature_rnd(sig, &sl, msg, mlen, sk, rnd);
+        int rc =
+            (caseno & 3) == 0
+                ? crypto_sign_signature_rnd(sig, &sl, mp, mlen, sk, rnd)
+                : crypto_sign_signature_ctx_rnd(sig, &sl, mp, mlen,
+                                                (ctxlen ? ctx : NULL),
+                                                ctxlen, sk, rnd);
         if (rc != 0) {
             printf("CASE %d SIGN_FAIL rc=%d\n", caseno, rc);
             fails++;
             continue;
         }
-        int v = crypto_sign_verify(sig, sl, msg, mlen, pk);
+        int v = (caseno & 3) == 0
+                    ? crypto_sign_verify(sig, sl, mp, mlen, pk)
+                    : crypto_sign_verify_ctx(sig, sl, mp, mlen,
+                                             (ctxlen ? ctx : NULL), ctxlen,
+                                             pk);
         /* tamper: flip a byte in the z1 region; must reject. */
         uint8_t saved = sig[sl / 2];
         sig[sl / 2] ^= 0x40;
-        int vt = crypto_sign_verify(sig, sl, msg, mlen, pk);
+        int vt = crypto_sign_verify_ctx(sig, sl, mp, mlen,
+                                        (ctxlen ? ctx : NULL), ctxlen, pk);
         sig[sl / 2] = saved;
+
+        /* wrong-ctx check: flip a ctx byte (or supply 1-byte ctx vs
+         * empty). */
+        uint8_t bad_ctx_byte = 0xA5u;
+        int vc;
+        if (ctxlen == 0) {
+            vc = crypto_sign_verify_ctx(sig, sl, mp, mlen, &bad_ctx_byte,
+                                        1, pk);
+        } else {
+            ctx[ctxlen / 2] ^= 0x01u;
+            vc =
+                crypto_sign_verify_ctx(sig, sl, mp, mlen, ctx, ctxlen, pk);
+            ctx[ctxlen / 2] ^= 0x01u;
+        }
 
         uint64_t hpk = fnv1a(pk, CRYPTO_PUBLICKEYBYTES);
         uint64_t hsk = fnv1a(sk, CRYPTO_SECRETKEYBYTES);
         uint64_t hsig = fnv1a(sig, sl);
         printf(
-            "CASE %d mlen=%zu siglen=%zu pk=%016llx sk=%016llx "
-            "sig=%016llx "
-            "verify=%d tamper=%d\n",
-            caseno, mlen, sl, (unsigned long long)hpk,
-            (unsigned long long)hsk, (unsigned long long)hsig, v, vt);
+            "CASE %d ctxlen=%zu mlen=%zu siglen=%zu pk=%016llx sk=%016llx "
+            "sig=%016llx verify=%d tamper=%d badctx=%d\n",
+            caseno, ctxlen, mlen, sl, (unsigned long long)hpk,
+            (unsigned long long)hsk, (unsigned long long)hsig, v, vt, vc);
         if (v != 0) {
             printf("  FAIL: genuine sig rejected (v=%d)\n", v);
             fails++;
         }
         if (vt == 0) {
             printf("  FAIL: tampered sig ACCEPTED (vt=%d)\n", vt);
+            fails++;
+        }
+        if (vc == 0) {
+            printf("  FAIL: wrong-ctx sig ACCEPTED (vc=%d)\n", vc);
             fails++;
         }
     }

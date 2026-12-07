@@ -614,8 +614,8 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk)
 #endif
 
 static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                         size_t mlen, const uint8_t *sk,
-                         const uint8_t rnd[RNDBYTES])
+                         size_t mlen, const uint8_t *ctx, size_t ctxlen,
+                         const uint8_t *sk, const uint8_t rnd[RNDBYTES])
 {
     uint8_t seedA[SEEDBYTES];
     poly b[EM];
@@ -666,7 +666,8 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     int ret = -5;
 
     if (sig == NULL || siglen == NULL || sk == NULL || rnd == NULL ||
-        (mlen != 0 && m == NULL))
+        (mlen != 0 && m == NULL) || ctxlen > 255 ||
+        (ctxlen != 0 && ctx == NULL))
         return -2;
 
     /* Pre-loop step 1-2: skDecode directly into sk_full = [1, s, e']^T. */
@@ -694,17 +695,18 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     }
 
     /* Pre-loop step 3-5: (a_gen, A-hat_gen) = ExpandA(seedA), cached bhat,
-     * and mu = HashMsg(tr || M) (plus ExpandSigningSeeds(kappa=0)).
-     * Under SHA3 GCC AVX-512, expand_a_and_prehash interleaves the scalar
-     * GPR SHAKE256 permutations with ExpandA's 8-way ZMM SHAKE128 pass. */
+     * and mu = HashMsg(tr || M') with M' = 0x00 || I2B(|ctx|, 1) || ctx ||
+     * M (plus ExpandSigningSeeds(kappa=0)).  Under SHA3 GCC AVX-512,
+     * expand_a_and_prehash interleaves the scalar GPR SHAKE256
+     * permutations with ExpandA's 8-way ZMM SHAKE128 pass. */
 #if defined(SHUTTLE_SIGN_HYBRID9)
     PROF_CTX(PC_A);
     {
         PROF_START(t_ea);
         shuttle_zeroize(sec.seedY, sizeof sec.seedY);
         expand_a_and_prehash((uint16_t *)agen, (uint16_t *)hAgen, seedA,
-                             mu, sec.seedY, &sec.ess_base, tr, m, mlen,
-                             sec.masterK, rnd);
+                             mu, sec.seedY, &sec.ess_base, tr, ctx, ctxlen,
+                             m, mlen, sec.masterK, rnd);
         build_cached_bhat(bhat, b, agen);
         PROF_STOP(PT_EXPAND_A, t_ea);
     }
@@ -723,18 +725,21 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     }
     PROF_CTX(PC_SETUP);
 
-    /* Pre-loop step 5: mu = HashMsg(tr || M) (0x06), streamed directly
-     * without copying M onto the stack.  For SHUTTLE-512 SHA3 AVX-512VL,
-     * block 0 of ExpandSigningSeeds (0x01 || K || rnd[0..6], 136 B) does
-     * not depend on mu, so we run it in lane 1 of a 2-way XMM permutation
-     * alongside block 0 of HashMsg (lane 0), saving 1 full Keccak
-     * permutation on attempt 0 and 2 on every retry. */
+    /* Pre-loop step 5: mu = HashMsg(tr || M') (0x06) with FIPS 204-style
+     * pure-signing framing M' = 0x00 || I2B(|ctx|, 1) || ctx || M,
+     * streamed directly without copying M onto the stack.  For SHUTTLE-512
+     * SHA3 AVX-512VL, block 0 of ExpandSigningSeeds (0x01 || K ||
+     * rnd[0..6], 136 B) does not depend on mu, so we run it in lane 1 of a
+     * 2-way XMM permutation alongside block 0 of HashMsg (lane 0), saving
+     * 1 full Keccak permutation on attempt 0 and 2 on every retry. */
 #    if defined(SHA3_MODE) && defined(USE_AVX512_XOF_NWAY) && \
         defined(__AVX512VL__) && (SHUTTLE_MODE == 512)
     {
         keccak_state h_mu;
         uint8_t *b0 = (uint8_t *)h_mu.s;
         uint8_t *b1 = (uint8_t *)sec.ess_base.s;
+        const size_t take_c = (ctxlen < 5u) ? ctxlen : 5u;
+        const size_t rem0 = 5u - take_c;
 
         _Static_assert(CHALLENGESEEDBYTES == 128 && RNDBYTES == 64 &&
                            SECRETSEEDBYTES == 128 && SHAKE256_RATE == 136,
@@ -744,12 +749,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
         b0[0] = DS_HASH_MSG;
         memcpy(b0 + 1, tr, CHALLENGESEEDBYTES);
-        if (mlen >= 7) {
-            memcpy(b0 + 129, m, 7);
+        b0[129] = 0x00u;
+        b0[130] = (uint8_t)ctxlen;
+        if (mlen >= rem0) {
+            if (take_c > 0)
+                memcpy(b0 + 131, ctx, take_c);
+            if (rem0 > 0)
+                memcpy(b0 + 131 + take_c, m, rem0);
         } else {
+            if (ctxlen > 0)
+                memcpy(b0 + 131, ctx, ctxlen);
             if (mlen > 0)
-                memcpy(b0 + 129, m, mlen);
-            b0[129 + mlen] ^= 0x1Fu;
+                memcpy(b0 + 131 + ctxlen, m, mlen);
+            b0[131 + ctxlen + mlen] ^= 0x1Fu;
             b0[SHAKE256_RATE - 1] ^= 0x80u;
         }
 
@@ -759,10 +771,12 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 
         KeccakF1600_StatePermute2x(h_mu.s, sec.ess_base.s);
 
-        if (mlen >= 7) {
+        if (mlen >= rem0) {
             h_mu.pos = 0;
-            if (mlen > 7)
-                shake256_absorb(&h_mu, m + 7, mlen - 7);
+            if (ctxlen > take_c)
+                shake256_absorb(&h_mu, ctx + take_c, ctxlen - take_c);
+            if (mlen > rem0)
+                shake256_absorb(&h_mu, m + rem0, mlen - rem0);
             shake256_finalize(&h_mu);
             shake256_squeeze(mu, CHALLENGESEEDBYTES, &h_mu);
         } else {
@@ -778,16 +792,23 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
 #    else
     {
         uint8_t ds = DS_HASH_MSG;
-        const uint8_t *parts[3];
-        size_t lens[3];
+        uint8_t pre[2];
+        const uint8_t *parts[5];
+        size_t lens[5];
         xof_ctx hctx;
+        pre[0] = 0x00u;
+        pre[1] = (uint8_t)ctxlen;
         parts[0] = &ds;
         lens[0] = 1;
         parts[1] = tr;
         lens[1] = CHALLENGESEEDBYTES;
-        parts[2] = m;
-        lens[2] = mlen;
-        xof256_init_parts(&hctx, parts, lens, 3);
+        parts[2] = pre;
+        lens[2] = 2;
+        parts[3] = ctx;
+        lens[3] = ctxlen;
+        parts[4] = m;
+        lens[4] = mlen;
+        xof256_init_parts(&hctx, parts, lens, 5);
         xof256_squeeze(&hctx, mu, CHALLENGESEEDBYTES);
     }
 #    endif
@@ -1137,25 +1158,43 @@ cleanup:
     return ret;
 }
 
-int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                          size_t mlen, const uint8_t *sk)
+int crypto_sign_signature_ctx(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *ctx, size_t ctxlen,
+                              const uint8_t *sk)
 {
     /* Hedged signing by default: draw fresh rnd (RNDBYTES) from the same
      * CSPRNG used by crypto_sign_keypair, failing closed (-10) if the RBG
-     * fails.  Use crypto_sign_signature_rnd for explicit deterministic or
-     * externally seeded signing. */
+     * fails.  Use crypto_sign_signature_ctx_rnd for explicit deterministic
+     * or externally seeded signing. */
     uint8_t rnd[RNDBYTES];
     int rc;
     if (sig == NULL || siglen == NULL || sk == NULL ||
-        (mlen != 0 && m == NULL))
+        (mlen != 0 && m == NULL) || ctxlen > 255 ||
+        (ctxlen != 0 && ctx == NULL))
         return -2;
     if (shuttle_randombytes(rnd, sizeof rnd) != 0) {
         shuttle_zeroize(rnd, sizeof rnd);
         return -10;
     }
-    rc = sign_internal(sig, siglen, m, mlen, sk, rnd);
+    rc = sign_internal(sig, siglen, m, mlen, ctx, ctxlen, sk, rnd);
     shuttle_zeroize(rnd, sizeof rnd);
     return rc;
+}
+
+int crypto_sign_signature(uint8_t *sig, size_t *siglen, const uint8_t *m,
+                          size_t mlen, const uint8_t *sk)
+{
+    return crypto_sign_signature_ctx(sig, siglen, m, mlen, NULL, 0, sk);
+}
+
+int crypto_sign_signature_ctx_rnd(uint8_t *sig, size_t *siglen,
+                                  const uint8_t *m, size_t mlen,
+                                  const uint8_t *ctx, size_t ctxlen,
+                                  const uint8_t *sk,
+                                  const uint8_t rnd[RNDBYTES])
+{
+    return sign_internal(sig, siglen, m, mlen, ctx, ctxlen, sk, rnd);
 }
 
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
@@ -1163,16 +1202,18 @@ int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *sk,
                               const uint8_t rnd[RNDBYTES])
 {
-    return sign_internal(sig, siglen, m, mlen, sk, rnd);
+    return sign_internal(sig, siglen, m, mlen, NULL, 0, sk, rnd);
 }
 
 /* ===================================================================== *
- *  Verify  (crypto_sign_verify) -- alg:verify-internal                  *
+ *  Verify  (crypto_sign_verify_ctx / crypto_sign_verify)                *
  * ===================================================================== *
  * Return contract: 0 valid, -1 invalid, -2..-99 other error.
  */
-int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
-                       size_t mlen, const uint8_t *pk)
+int crypto_sign_verify_ctx(const uint8_t *sig, size_t siglen,
+                           const uint8_t *m, size_t mlen,
+                           const uint8_t *ctx, size_t ctxlen,
+                           const uint8_t *pk)
 {
     uint8_t seedA[SEEDBYTES];
     poly b[EM];
@@ -1196,8 +1237,11 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
 #else
     const size_t expected_siglen = SIG_PACKED_BYTES;
 #endif
-    if (sig == NULL || pk == NULL || (mlen != 0 && m == NULL))
+    if (sig == NULL || pk == NULL || (mlen != 0 && m == NULL) ||
+        (ctxlen != 0 && ctx == NULL))
         return -2;
+    if (ctxlen > 255)
+        return -1;
     if (siglen != expected_siglen)
         return -2; /* length mismatch: usage error, not invalid-sig */
 
@@ -1225,23 +1269,31 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
         }
     }
 
-    /* Step 2: tr = HashPK(pk) (0x05); mu = HashMsg(tr || M) (0x06). */
+    /* Step 2: tr = HashPK(pk) (0x05); mu = HashMsg(tr || M') (0x06) with
+     * M' = 0x00 || I2B(|ctx|, 1) || ctx || M. */
     PROF_CTX(PC_SETUP);
     {
         PROF_START(t_su);
         hash_pk(tr, pk);
         {
             uint8_t ds = DS_HASH_MSG;
-            const uint8_t *parts[3];
-            size_t lens[3];
+            uint8_t pre[2];
+            const uint8_t *parts[5];
+            size_t lens[5];
             xof_ctx hctx2;
+            pre[0] = 0x00u;
+            pre[1] = (uint8_t)ctxlen;
             parts[0] = &ds;
             lens[0] = 1;
             parts[1] = tr;
             lens[1] = CHALLENGESEEDBYTES;
-            parts[2] = m;
-            lens[2] = mlen;
-            xof256_init_parts(&hctx2, parts, lens, 3);
+            parts[2] = pre;
+            lens[2] = 2;
+            parts[3] = ctx;
+            lens[3] = ctxlen;
+            parts[4] = m;
+            lens[4] = mlen;
+            xof256_init_parts(&hctx2, parts, lens, 5);
             xof256_squeeze(&hctx2, mu, CHALLENGESEEDBYTES);
         }
         PROF_STOP(PT_VF_SETUP, t_su);
@@ -1311,14 +1363,21 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     return 0;
 }
 
+int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
+                       size_t mlen, const uint8_t *pk)
+{
+    return crypto_sign_verify_ctx(sig, siglen, m, mlen, NULL, 0, pk);
+}
+
 #if defined(SIG_RAW)
 #    define SHUTTLE_SIGN_BYTES ((size_t)SIG_RAW_PACKED_BYTES)
 #else
 #    define SHUTTLE_SIGN_BYTES ((size_t)CRYPTO_BYTES)
 #endif
 
-int crypto_sign(uint8_t *sm, size_t *smlen, const uint8_t *m, size_t mlen,
-                const uint8_t *sk)
+int crypto_sign_ctx(uint8_t *sm, size_t *smlen, const uint8_t *m,
+                    size_t mlen, const uint8_t *ctx, size_t ctxlen,
+                    const uint8_t *sk)
 {
     size_t siglen = 0;
     int rc;
@@ -1326,37 +1385,47 @@ int crypto_sign(uint8_t *sm, size_t *smlen, const uint8_t *m, size_t mlen,
     if (smlen != NULL)
         *smlen = 0;
     if (sm == NULL || smlen == NULL || sk == NULL ||
-        (mlen != 0 && m == NULL))
+        (mlen != 0 && m == NULL) || ctxlen > 255 ||
+        (ctxlen != 0 && ctx == NULL))
         return -2;
     if (mlen > SIZE_MAX - SHUTTLE_SIGN_BYTES)
         return -2;
 
     if (mlen > 0)
         memmove(sm + SHUTTLE_SIGN_BYTES, m, mlen);
-    rc = crypto_sign_signature(sm, &siglen, sm + SHUTTLE_SIGN_BYTES, mlen,
-                               sk);
+    rc = crypto_sign_signature_ctx(sm, &siglen, sm + SHUTTLE_SIGN_BYTES,
+                                   mlen, ctx, ctxlen, sk);
     if (rc != 0)
         return rc;
     *smlen = siglen + mlen;
     return 0;
 }
 
-int crypto_sign_open(uint8_t *m, size_t *mlen, const uint8_t *sm,
-                     size_t smlen, const uint8_t *pk)
+int crypto_sign(uint8_t *sm, size_t *smlen, const uint8_t *m, size_t mlen,
+                const uint8_t *sk)
+{
+    return crypto_sign_ctx(sm, smlen, m, mlen, NULL, 0, sk);
+}
+
+int crypto_sign_open_ctx(uint8_t *m, size_t *mlen, const uint8_t *sm,
+                         size_t smlen, const uint8_t *ctx, size_t ctxlen,
+                         const uint8_t *pk)
 {
     size_t msg_len;
     int rc;
 
     if (mlen != NULL)
         *mlen = 0;
-    if (m == NULL || mlen == NULL || sm == NULL || pk == NULL)
+    if (m == NULL || mlen == NULL || sm == NULL || pk == NULL ||
+        (ctxlen != 0 && ctx == NULL))
         return -2;
     if (smlen < SHUTTLE_SIGN_BYTES)
         return -1;
 
     msg_len = smlen - SHUTTLE_SIGN_BYTES;
-    rc = crypto_sign_verify(sm, SHUTTLE_SIGN_BYTES,
-                            sm + SHUTTLE_SIGN_BYTES, msg_len, pk);
+    rc = crypto_sign_verify_ctx(sm, SHUTTLE_SIGN_BYTES,
+                                sm + SHUTTLE_SIGN_BYTES, msg_len, ctx,
+                                ctxlen, pk);
     if (rc != 0) {
         if (msg_len > 0)
             memset(m, 0, msg_len);
@@ -1366,4 +1435,10 @@ int crypto_sign_open(uint8_t *m, size_t *mlen, const uint8_t *sm,
         memmove(m, sm + SHUTTLE_SIGN_BYTES, msg_len);
     *mlen = msg_len;
     return 0;
+}
+
+int crypto_sign_open(uint8_t *m, size_t *mlen, const uint8_t *sm,
+                     size_t smlen, const uint8_t *pk)
+{
+    return crypto_sign_open_ctx(m, mlen, sm, smlen, NULL, 0, pk);
 }

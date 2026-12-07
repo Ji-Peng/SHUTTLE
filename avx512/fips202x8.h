@@ -119,7 +119,8 @@ void shake128x8_squeezeblock_strided_and_1x(uint8_t *dst, size_t stride,
 void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
                           const uint8_t *seedA, uint8_t *mu,
                           uint8_t *seedY0, keccak_state *ess_base_out,
-                          const uint8_t *tr, const uint8_t *m, size_t mlen,
+                          const uint8_t *tr, const uint8_t *ctx,
+                          size_t ctxlen, const uint8_t *m, size_t mlen,
                           const uint8_t *masterK, const uint8_t *rnd);
 
 #if defined(__AVX512VL__)
