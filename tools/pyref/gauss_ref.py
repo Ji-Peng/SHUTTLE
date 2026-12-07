@@ -171,7 +171,8 @@ class GaussPool:
         s_bytes = ws * SAMPLE_Y_POOL_S_WORD_BYTES
         t_bytes = wt * SAMPLE_Y_POOL_T_WORD_BYTES
         f_bytes = wf_words * SAMPLE_Y_POOL_F_WORD_BYTES
-        assert len(raw) == s_bytes + t_bytes + f_bytes
+        if len(raw) != s_bytes + t_bytes + f_bytes:
+            raise ValueError("GaussPool raw length mismatch")
         self.ws = ws
         self.wt = wt
         self.wf_bits = 64 * wf_words

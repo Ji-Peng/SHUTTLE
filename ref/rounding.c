@@ -486,14 +486,14 @@ void make_hint(poly h[EM], const poly comY[EM], const poly z2[EM])
     unsigned i;
     for (p = 0; p < EM; ++p) {
         for (i = 0; i < N; ++i) {
-            int32_t w = comY[p].coeffs[i]; /* in [0,2q)              */
-            /* comY_tilde = (comY - 2*z2) mod 2q.  2*z2 can be negative /
-             * exceed 2q, so reduce to [0,2q): one masked add then one
-             * masked subtract suffices iff the pre-reduced value is in
-             * (-2q, 4q); to be safe over any z2 we use reduce_mod_2q
-             * (Barrett, [0,2q)). comY is already reduced, so highbits
-             * skips its reduce. */
-            int32_t wt = reduce_mod_2q(w - 2 * z2[p].coeffs[i]);
+            int32_t w = comY[p].coeffs[i]; /* precondition: in [0,2q) */
+            /* comY_tilde = (comY - 2*z2) mod 2q.  In Sign |z2| < q;
+             * reducing z2 to [0,q) first preserves 2*z2 mod 2q while
+             * keeping w - 2*z2r in (-2q, 2q) across all int32 z2 inputs,
+             * so a single caddq2 lands in [0,2q) without signed overflow.
+             */
+            int32_t z2r = freeze(z2[p].coeffs[i]);
+            int32_t wt = caddq2(w - 2 * z2r);
             int32_t hb = highbits_reduced(w) - highbits_reduced(wt);
             /* hb in (-H_h, H_h): fold into [0,H_h) with one masked add. */
             h[p].coeffs[i] = centermod_Hh(hb);
@@ -533,11 +533,12 @@ void use_hint(poly comY_h[EM], poly z2p[EM], const poly h[EM],
 void recon_comY0p(poly *comY0p, const poly *z0, const poly *c)
 {
     unsigned i;
-    /* comY0p = LSB(z0 - c) * j: only the first poly slot is filled here
-     * (the caller passes the first commitment-vector slot; j kills the
-     * rest). */
+    /* comY0p = LSB(z0 - c) * j: since 2q is even, LSB_{2q}(z0 - c) equals
+     * (z0 ^ c) & 1 over Z without signed subtraction. */
     for (i = 0; i < N; ++i)
-        comY0p->coeffs[i] = lsb_coeff(z0->coeffs[i] - c->coeffs[i]);
+        comY0p->coeffs[i] =
+            (int32_t)(((uint32_t)z0->coeffs[i] ^ (uint32_t)c->coeffs[i]) &
+                      1u);
 }
 
 /* ====================================================================== *

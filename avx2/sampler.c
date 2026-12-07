@@ -667,6 +667,31 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
 #endif
 }
 
+void gauss_pool_prepare(gauss_pool *p)
+{
+#if defined(SHUTTLE_SAMPLER_Y_AVX2)
+    int b, k;
+    for (k = 0; k < SAMPLE_Y_POOL_T_WORDS; k++) {
+        uint64_t tw = p->t[k] & ((UINT64_C(1) << 55) - 1u);
+        for (b = 0; b < 7; b++)
+            p->t_plane[b][k] = (uint8_t)(tw >> (8 * b));
+    }
+    for (; k < SAMPLE_Y_POOL_T_ALLOC; k++) {
+        for (b = 0; b < 7; b++)
+            p->t_plane[b][k] = 0;
+    }
+    for (k = 0; k < SAMPLE_Y_POOL_F_WORDS; k++) {
+        p->fw32[2 * k] = (uint32_t)p->f[k];
+        p->fw32[2 * k + 1] = (uint32_t)(p->f[k] >> 32);
+    }
+    for (k = 2 * SAMPLE_Y_POOL_F_WORDS; k < 8; k++)
+        p->fw32[k] = 0;
+    gauss_pool_prepare_avx2(p);
+#else
+    (void)p;
+#endif
+}
+
 void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
                     gauss_pool *pool)
 {

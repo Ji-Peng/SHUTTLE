@@ -39,6 +39,7 @@ typedef __m256i simdv;
 #define simdv_add(a, b) _mm256_add_epi32((a), (b))
 #define simdv_sub(a, b) _mm256_sub_epi32((a), (b))
 #define simdv_and(a, b) _mm256_and_si256((a), (b))
+#define simdv_xor(a, b) _mm256_xor_si256((a), (b))
 #define simdv_slli(a, n) _mm256_slli_epi32((a), (n))
 #define simdv_srai(a, n) _mm256_srai_epi32((a), (n))
 #define simdv_srli(a, n) _mm256_srli_epi32((a), (n))
@@ -89,6 +90,14 @@ static inline __m256i simd_reduce_mod_2q(__m256i a)
 {
     return simd_sbarrett_pos(a, (int32_t)DQ, SIMD_SBARRETT_2Q_M,
                              SIMD_SBARRETT_2Q_SH - 32);
+}
+
+/* caddq2: add 2Q to negative lanes (valid for [-2Q, 2Q) -> [0, 2Q)). */
+static inline __m256i simd_caddq2(__m256i a)
+{
+    __m256i mlt = _mm256_srai_epi32(a, 31);
+    return _mm256_add_epi32(a,
+                            _mm256_and_si256(mlt, _mm256_set1_epi32(DQ)));
 }
 
 /* bmodpm_q: centered residue mod q in [-(Q-1)/2, (Q-1)/2]. */

@@ -109,6 +109,11 @@ void gauss_pool_load(gauss_pool *p, const uint8_t *rand)
     gauss_pool_prepare(p);
 }
 
+void gauss_pool_prepare(gauss_pool *p)
+{
+    (void)p;
+}
+
 void sampler_sigma2(int32_t *x_out, const uint8_t *cdt_rand,
                     gauss_pool *pool)
 {

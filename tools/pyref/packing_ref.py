@@ -99,7 +99,8 @@ class Pack:
         for i in range(p["EM"]):
             b1 = [c >> sh for c in b[i]]
             out += poly_to_bytes(b1, p["DB_BITS"])
-        assert len(out) == p["CRYPTO_PUBLICKEYBYTES"], (len(out),)
+        if len(out) != p["CRYPTO_PUBLICKEYBYTES"]:
+            raise ValueError("pack_pk length mismatch: %d" % len(out))
         return bytes(out)
 
     def unpack_pk(self, pk):
@@ -135,7 +136,8 @@ class Pack:
             out += poly_to_bytes([c + p["BS_ENC"] for c in s[i]], p["DS_BITS"])
         for i in range(p["EM"]):
             out += poly_to_bytes([c + p["BE_ENC"] for c in ep[i]], p["DE_BITS"])
-        assert len(out) == p["CRYPTO_SECRETKEYBYTES"], (len(out),)
+        if len(out) != p["CRYPTO_SECRETKEYBYTES"]:
+            raise ValueError("pack_sk length mismatch: %d" % len(out))
         return bytes(out)
 
     def unpack_sk(self, sk):

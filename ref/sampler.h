@@ -385,13 +385,11 @@ typedef struct {
     uint32_t cnt_s, cnt_t, cnt_f, exhausted;
 } gauss_pool;
 
-/* Precompute per-pool-word correction masks for SIMD prescan/resolve
- * (no-op in scalar builds; called by gauss_pool_load and whenever tests
- * mutate s_*). */
-static inline void gauss_pool_prepare(gauss_pool *p)
-{
-    (void)p;
-}
+/* Synchronize derived SIMD pool tables (cb, t_plane / t_lo+t_hi, fw32)
+ * from p->s_{lo,mid,hi}, p->t, and p->f.  No-op in scalar builds; called
+ * by gauss_pool_load and whenever callers/tests mutate pool arrays
+ * directly. */
+void gauss_pool_prepare(gauss_pool *p);
 
 /* ===================================================================== *
  *  Public API                                                            *

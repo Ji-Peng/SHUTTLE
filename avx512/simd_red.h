@@ -34,6 +34,7 @@ typedef __m512i simdv;
 #define simdv_add(a, b) _mm512_add_epi32((a), (b))
 #define simdv_sub(a, b) _mm512_sub_epi32((a), (b))
 #define simdv_and(a, b) _mm512_and_si512((a), (b))
+#define simdv_xor(a, b) _mm512_xor_si512((a), (b))
 #define simdv_slli(a, n) _mm512_slli_epi32((a), (n))
 #define simdv_srai(a, n) _mm512_srai_epi32((a), (n))
 #define simdv_srli(a, n) _mm512_srli_epi32((a), (n))
@@ -84,6 +85,13 @@ static inline __m512i simd_reduce_mod_2q(__m512i a)
 {
     return simd_sbarrett_pos(a, (int32_t)DQ, SIMD_SBARRETT_2Q_M,
                              SIMD_SBARRETT_2Q_SH - 32);
+}
+
+/* caddq2: add 2Q to negative lanes (valid for [-2Q, 2Q) -> [0, 2Q)). */
+static inline __m512i simd_caddq2(__m512i a)
+{
+    __mmask16 lt = _mm512_cmplt_epi32_mask(a, _mm512_setzero_si512());
+    return _mm512_mask_add_epi32(a, lt, a, _mm512_set1_epi32(DQ));
 }
 
 /* bmodpm_q: centered residue mod q in [-(Q-1)/2, (Q-1)/2]. */

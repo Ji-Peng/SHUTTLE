@@ -162,7 +162,8 @@ class Shuttle:
         d_i = SHAKE256(leaf_tag || LE8(i) || x_i, cv), cv = min(2*lambda/8,
         64); out = SHAKE256(root_tag || d_0 || .. || d_3, outlen)."""
         cv = min(self.p["CHALLENGESEEDBYTES"], 64)
-        assert len(x) % 4 == 0
+        if len(x) % 4 != 0:
+            raise ValueError("tree_hash4 input length must be a multiple of 4")
         L = len(x) // 4
         digs = b"".join(
             self._xof256_once(bytes([leaf_tag, i]) + bytes(x[i * L:(i + 1) * L]),
@@ -281,7 +282,8 @@ class Shuttle:
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
         KVEC, Z1LEN = p["KVEC"], p["Z1LEN"]
         seedA, b, masterK, tr, s, ep, fail = self.pack.unpack_sk(sk)
-        assert fail == 0, "skDecode failed"
+        if fail != 0:
+            raise ValueError("skDecode failed")
         # Cached tr is not recomputed via HashPK(pk) on each signature: the
         # key-relation check below binds (seedA, b, s, e') to pk, and a fault
         # in tr alone only changes mu and hence seed_y/the derived mask,
@@ -302,6 +304,8 @@ class Shuttle:
         kappa = 0
         for _ in range(1000):
             seedY = self.expand_signing_seeds(masterK, rnd, mu, kappa)
+            if not any(seedY):
+                raise ValueError("derived seedY is all zero")
             kappa += 1                                   # (K4) ++ AFTER use
             y, exhausted = self.sample_y(seedY)
             if exhausted:                                # pool ran out:

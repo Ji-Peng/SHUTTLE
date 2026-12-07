@@ -231,10 +231,12 @@ int32_t highbits_reduced(int32_t x);
 int32_t hbvalue(int32_t bucket);
 
 /* MakeHint (signer, alg:makehint 1306-1319): per pk poly i, per coeff:
- *   comY_tilde = (comY - 2*z2) mod 2q          (one masked add/sub)
+ *   comY_tilde = (comY - 2*z2) mod 2q
  *   h = (highbits(comY) - highbits(comY_tilde)) mod H_h   in [0,H_h)
- * comY is in [0,2q) (mat_mul_2q output); z2 is the omitted error response.
- */
+ * Precondition: comY is in [0,2q) (mat_mul_2q output).  In Sign, |z2| < q;
+ * internally z2 is first reduced mod q via freeze (since 2*(z2 mod q) ==
+ * 2*z2 (mod 2q)), keeping w - 2*z2r in (-2q, 2q) without int32 overflow
+ * over any int32 z2. */
 void make_hint(poly h[EM], const poly comY[EM], const poly z2[EM]);
 
 /* UseHint (verifier, LIVE mod-q variant; alg:usehint 1326-1344).
