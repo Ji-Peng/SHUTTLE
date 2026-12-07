@@ -95,7 +95,7 @@ ALLOW_GATHER_SOURCES = [
         "avx512",
         "fips202x8.c",
         re.compile(
-            r"^(?:load8_u64|extract_(?:lo|hi)4_bytes|absorb_lo4_4words|"
+            r"^(?:load8_u64|load_le64_u|extract_(?:lo|hi)4_bytes|absorb_lo4_4words|"
             r"keccakx8_(?:absorb_once|squeezeblocks)|"
             r"(?:.*_)?shake(?:128|256)(?:x8"
             r"(?:_absorb_once|_squeezeblocks(?:_contig|_strided_and_1x)?|"
