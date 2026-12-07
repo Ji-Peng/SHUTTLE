@@ -21,6 +21,7 @@ cd "$(dirname "$0")"
 REPORT="${CT_SCAN_REPORT:-test/ct_scan_matrix.txt}"
 rc=0
 python3 tools/ct_scan.py \
+  --strict-build \
   --backends "${CT_BACKENDS:-all}" \
   --modes "${CT_MODES:-all}" \
   --ccs "${CT_CCS:-gcc clang}" \

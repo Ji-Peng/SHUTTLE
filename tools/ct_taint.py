@@ -281,7 +281,10 @@ def run_cell(backend, cc, opt, mode, xof, workdir, vg):
         if kind not in ("UninitCondition", "UninitValue"):
             continue
         frames = frames_of(err)
-        key = (kind, frames[0][:3] if frames else None)
+        key = (
+            kind,
+            tuple(fr[4] or f"{fr[0]}:{fr[1]}:{fr[2]}" for fr in frames),
+        )
         if key in seen:
             continue
         seen.add(key)

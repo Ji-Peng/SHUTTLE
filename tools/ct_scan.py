@@ -75,14 +75,36 @@ BAD_MNEMONIC_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Gather/scatter is allowed ONLY in these (backend, source) pairs, and only
-# because the lane pointers/offsets are PUBLIC (cite SECRET_PUBLIC_AUDIT.md
-# "NTT Boundary" / "XOF / DRNG").  Default expectation: SHUTTLE's SM3 N-way XOF
-# (auxfunc_avx2/avx512) does NOT gather; if it ever does, add a cited entry.
-ALLOW_GATHER_SOURCES = {
-    ("avx2", "fips202x4.c"): "public SHAKE lane pointers/offsets only (SECRET_PUBLIC_AUDIT NTT Boundary)",
-    ("avx512", "fips202x8.c"): "public SHAKE lane pointers/offsets only (SECRET_PUBLIC_AUDIT NTT Boundary)",
-}
+# Gather/scatter is allowed ONLY in these (backend, file, function_regex)
+# tuples, and only because the lane pointers/offsets are PUBLIC (cite
+# SECRET_PUBLIC_AUDIT.md "NTT Boundary" / "XOF / DRNG").  Default expectation:
+# SHUTTLE's SM3 N-way XOF (auxfunc_avx2/avx512) does NOT gather; if it ever
+# does, add a cited entry.
+ALLOW_GATHER_SOURCES = [
+    (
+        "avx2",
+        "fips202x4.c",
+        re.compile(
+            r"^(?:load4_u64|keccakx4_(?:absorb_once|squeezeblocks)|"
+            r"(?:.*_)?shake(?:128|256)x[48]"
+            r"(?:_absorb_once|_squeezeblocks|_squeeze_once)?)$"
+        ),
+        "public SHAKE lane pointers/offsets only (SECRET_PUBLIC_AUDIT NTT Boundary)",
+    ),
+    (
+        "avx512",
+        "fips202x8.c",
+        re.compile(
+            r"^(?:load8_u64|extract_(?:lo|hi)4_bytes|absorb_lo4_4words|"
+            r"keccakx8_(?:absorb_once|squeezeblocks)|"
+            r"(?:.*_)?shake(?:128|256)(?:x8"
+            r"(?:_absorb_once|_squeezeblocks(?:_contig|_strided_and_1x)?|"
+            r"_squeezeblock(?:_contig|_strided_and_1x)?)?|"
+            r"_hash_ch_and_irs_x8))$"
+        ),
+        "public SHAKE lane pointers/offsets only (SECRET_PUBLIC_AUDIT NTT Boundary)",
+    ),
+]
 
 # Public divisions: a div/idiv/sdiv/udiv is allowed only inside a function whose
 # name matches one of these (backend, sources, func_re, reason) entries, because
@@ -376,6 +398,21 @@ def _strip_clone_suffix(func):
         r"(?:\.(?:lto_priv|part|constprop|isra|cold)\.\d+)+$", "", func)
 
 
+def public_gather_reason(backend, src, func, mnemonic):
+    if not func or "gather" not in mnemonic.lower():
+        return None
+    src_name = Path(src).name
+    func_base = _strip_clone_suffix(func.rsplit("/", 1)[-1])
+    for allow_backend, allow_src, func_re, reason in ALLOW_GATHER_SOURCES:
+        if (
+            backend == allow_backend
+            and src_name == allow_src
+            and func_re.match(func_base)
+        ):
+            return reason
+    return None
+
+
 def public_div_reason(backend, src, func, mnemonic):
     if not func or not re.match(r"^(?:i?div|sdiv|udiv)", mnemonic, re.IGNORECASE):
         return None
@@ -424,9 +461,17 @@ def scan_objdump(text, backend, src, lto_mode=False):
         if not BAD_MNEMONIC_RE.match(mnemonic):
             continue
         eff_src = Path(loc[0]).name if (lto_mode and loc) else Path(src).name
-        if "gather" in mnemonic.lower() and (backend, eff_src) in ALLOW_GATHER_SOURCES:
-            allowed.append(line.rstrip())
-            continue
+        if "gather" in mnemonic.lower():
+            gather_reason = public_gather_reason(
+                backend, eff_src, inline_func or current_func, mnemonic
+            )
+            if not gather_reason and inline_func and current_func:
+                gather_reason = public_gather_reason(
+                    backend, eff_src, current_func, mnemonic
+                )
+            if gather_reason:
+                allowed.append(f"{line.rstrip()}  # {gather_reason}")
+                continue
         div_reason = public_div_reason(backend, eff_src, inline_func or current_func, mnemonic)
         if not div_reason and inline_func and current_func:
             div_reason = public_div_reason(backend, eff_src, current_func, mnemonic)
@@ -544,8 +589,15 @@ def compile_and_scan(backend, mode, cc, opt, xof, variant, objdir):
                 public_div_count = len(allowed) - gather_count
                 notes = []
                 if gather_count:
-                    reason = ALLOW_GATHER_SOURCES[(backend, Path(src).name)]
-                    notes.append(f"allowlisted_gather={gather_count} ({reason})")
+                    reasons = sorted(
+                        {
+                            r
+                            for b, s, _, r in ALLOW_GATHER_SOURCES
+                            if b == backend and s == Path(src).name
+                        }
+                    )
+                    r_txt = f" ({reasons[0]})" if reasons else ""
+                    notes.append(f"allowlisted_gather={gather_count}{r_txt}")
                 if public_div_count:
                     notes.append(f"allowlisted_public_div={public_div_count}")
                 allow_note = "; " + "; ".join(notes)
@@ -582,8 +634,16 @@ def self_test():
     assert len(bad) == 3 and not allowed, (bad, allowed)
     bad, allowed = scan_objdump(sample, "ref", "sampler.c")
     assert len(bad) == 2 and len(allowed) == 1, (bad, allowed)
+    # Gather in an unallowlisted function <x> inside fips202x4.c is flagged,
+    # whereas gather inside an allowlisted (file, function) pair is accepted.
     bad, allowed = scan_objdump(sample, "avx2", "fips202x4.c")
-    assert len(bad) == 2 and len(allowed) == 1, (bad, allowed)
+    assert len(bad) == 3 and not allowed, (bad, allowed)
+    g_ok = ("0000000000000000 <load4_u64>:\n"
+            "   0:\tc5 fd 92 00          \tvgatherdps (%rax,%ymm0,4),%ymm1\n"
+            "0000000000000005 <secret_helper>:\n"
+            "   5:\tc5 fd 92 00          \tvgatherdps (%rax,%ymm0,4),%ymm1\n")
+    bad, allowed = scan_objdump(g_ok, "avx2", "fips202x4.c")
+    assert len(bad) == 1 and len(allowed) == 1, (bad, allowed)
     # SM3 DRBG public-length div is allowlisted only inside a drng_* function.
     drng = ("0000000000000000 <drng_get_random>:\n"
             "   0:\t48 f7 f1             \tdiv    %rcx\n"
