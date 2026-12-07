@@ -292,20 +292,11 @@ def _build_parser():
     return ap
 
 
-def _is_legacy(args):
-    return (args.prob_bits == 10
-            and abs(args.overflow_exp - 35.0) < 1e-12
-            and args.tail_method == "bernstein"
-            and args.with_rlen
-            and not args.include_renorm_drift
-            and not args.split)
-
 
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     prob_bits = args.prob_bits
     prob_scale = 1 << prob_bits
-    legacy = _is_legacy(args)
     overrides = rans_model.parse_split_overrides(args.split)
 
     print("gen_rans_tables.py -- SHUTTLE three-table rANS frequency tables "
@@ -333,9 +324,6 @@ def main(argv=None):
         if sec in overrides:
             b0 = overrides[sec]["b0"]
             bs = overrides[sec]["bs"]
-        elif legacy:
-            b0 = rans_model.LEGACY_PINNED_SPLIT[sec]["b0"]
-            bs = rans_model.LEGACY_PINNED_SPLIT[sec]["bs"]
         else:
             b0, bs, _sm = rans_model.sweep(
                 P, prob_bits=prob_bits, overflow_exp=args.overflow_exp,

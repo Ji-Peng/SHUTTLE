@@ -272,10 +272,6 @@ def bernstein_delta(V, p=2.0 ** -35, ell_max=PROB_BITS):
 
 def clt_quantile(p):
     """Inverse standard-normal upper-tail quantile Phi^{-1}(1 - p)."""
-    # Preserve the exact historical constant 6.86 for p = 2^-35 so legacy
-    # regression checks stay byte-identical.
-    if abs(p - 2.0 ** -35) < 1e-18:
-        return 6.86
     lo, hi = 0.0, 20.0
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
     for _ in range(80):
@@ -461,11 +457,11 @@ def size_model(P, b0, bs, m, prob_bits=PROB_BITS, overflow_exp=35.0,
     """Compute reserve R and compact signature size CRYPTO_BYTES for widths.
 
     tail_method:
-      - 'bernstein': legacy max(CLT, Bernstein) bound at p = 2^-overflow_exp
+      - 'bernstein': conservative max(CLT, Bernstein) bound at p = 2^-overflow_exp
       - 'exact'    : exact tail quantile via Fourier-domain convolution of
                      the per-coefficient code-length distributions
     with_rlen:
-      - True : 2-byte LE rlen header before the rANS com region (legacy)
+      - True : 2-byte LE rlen header before the rANS com region
       - False: self-delimiting rANS com region without a 2-byte rlen field
     """
     n, lenS, lenE, lam = P["n"], P["lenS"], P["lenE"], P["lam"]
@@ -594,13 +590,6 @@ PINNED_SPLIT = {
     "128": dict(b0=2, bs=5),
     "256": dict(b0=3, bs=5),
     "512": dict(b0=1, bs=6),
-}
-
-# Legacy 10-bit / 2^-35 Bernstein / +rlen sweep optimum (historical anchor).
-LEGACY_PINNED_SPLIT = {
-    "128": dict(b0=2, bs=6),
-    "256": dict(b0=2, bs=7),
-    "512": dict(b0=2, bs=7),
 }
 
 
