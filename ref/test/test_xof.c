@@ -290,12 +290,14 @@ int main(void)
                             outp[k] = out4[k];
                         }
                         xof128_avx2_init(&c4, inp, n);
-                        xof128_avx2_squeeze(&c4, outp, 64);
+                        if (xof128_avx2_squeeze(&c4, outp, 64) != 0)
+                            gok = 0;
                         for (unsigned k = 0; k < XOF_LANES_AVX2; ++k)
                             if (memcmp(out4[k], want128, 64) != 0)
                                 gok = 0;
                         xof256_avx2_init(&c4, inp, n);
-                        xof256_avx2_squeeze(&c4, outp, 64);
+                        if (xof256_avx2_squeeze(&c4, outp, 64) != 0)
+                            gok = 0;
                         for (unsigned k = 0; k < XOF_LANES_AVX2; ++k)
                             if (memcmp(out4[k], want256, 64) != 0)
                                 gok = 0;
@@ -312,12 +314,14 @@ int main(void)
                             outp[k] = out8[k];
                         }
                         xof128_avx512_init(&c8, inp, n);
-                        xof128_avx512_squeeze(&c8, outp, 64);
+                        if (xof128_avx512_squeeze(&c8, outp, 64) != 0)
+                            gok = 0;
                         for (unsigned k = 0; k < XOF_LANES_AVX512; ++k)
                             if (memcmp(out8[k], want128, 64) != 0)
                                 gok = 0;
                         xof256_avx512_init(&c8, inp, n);
-                        xof256_avx512_squeeze(&c8, outp, 64);
+                        if (xof256_avx512_squeeze(&c8, outp, 64) != 0)
+                            gok = 0;
                         for (unsigned k = 0; k < XOF_LANES_AVX512; ++k)
                             if (memcmp(out8[k], want256, 64) != 0)
                                 gok = 0;

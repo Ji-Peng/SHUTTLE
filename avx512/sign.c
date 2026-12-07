@@ -445,7 +445,11 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
         PROF_CTX(PC_A);
         {
             PROF_START(t_kga);
-            expand_a(agen, hAgen, seedA);
+            if (expand_a(agen, hAgen, seedA) != 0) {
+                PROF_STOP(PT_KG_EXPAND_A, t_kga);
+                ret = -6;
+                break;
+            }
             PROF_STOP(PT_KG_EXPAND_A, t_kga);
         }
 
@@ -453,7 +457,11 @@ static int keygen_from_xi(uint8_t *pk, uint8_t *sk,
         PROF_CTX(PC_NOISE);
         {
             PROF_START(t_kgn);
-            expand_s(s1s2, seedsk);
+            if (expand_s(s1s2, seedsk) != 0) {
+                PROF_STOP(PT_KG_NOISE, t_kgn);
+                ret = -6;
+                break;
+            }
             PROF_STOP(PT_KG_NOISE, t_kgn);
         }
         PROF_CTX(PC_OTHER);
@@ -699,7 +707,11 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_A);
     {
         PROF_START(t_ea);
-        expand_a(agen, hAgen, seedA);
+        if (expand_a(agen, hAgen, seedA) != 0) {
+            PROF_STOP(PT_EXPAND_A, t_ea);
+            ret = -6;
+            goto cleanup;
+        }
         build_cached_bhat(bhat, b, agen);
         PROF_STOP(PT_EXPAND_A, t_ea);
     }
@@ -875,9 +887,13 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         shuttle_probe.attempts++;
         shuttle_probe.y_exhausted += (uint64_t)(exhausted != 0);
 #endif
-        /* Pool exhaustion restarts the attempt and is public in runtime.
-         */
+        /* Pool exhaustion restarts the attempt and is public in runtime; a
+         * negative status indicates an XOF squeeze failure and aborts. */
         SHUTTLE_CT_DECLASSIFY(&exhausted, sizeof(exhausted));
+        if (exhausted < 0) {
+            ret = -6;
+            goto cleanup;
+        }
         if (exhausted) {
             shuttle_zeroize(sec.seedY, sizeof sec.seedY);
             continue;
@@ -1234,7 +1250,10 @@ int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
     PROF_CTX(PC_A);
     {
         PROF_START(t_va);
-        expand_a(agen, hAgen, seedA);
+        if (expand_a(agen, hAgen, seedA) != 0) {
+            PROF_STOP(PT_VF_A, t_va);
+            return -1;
+        }
         build_cached_bhat(bhat, b, agen);
         PROF_STOP(PT_VF_A, t_va);
     }

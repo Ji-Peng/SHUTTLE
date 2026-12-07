@@ -165,6 +165,12 @@ void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
  * ===================================================================== */
 #define SHUTTLE_XOF_FINALIZED_POISON 0xA5u
 
+#if defined(__GNUC__) || defined(__clang__)
+#    define SHUTTLE_WARN_UNUSED __attribute__((warn_unused_result))
+#else
+#    define SHUTTLE_WARN_UNUSED
+#endif
+
 #if defined(SHUTTLE_XOF_DECLARE_AVX2)
 #    if defined(SHA3_MODE)
 #        include "fips202x4.h"
@@ -180,17 +186,15 @@ typedef sm3xof_ctx_avx2 xof_ctx_avx2;     /* 8-lane (SM3) */
 void xof256_avx2_init(xof_ctx_avx2 *ctx,
                       const uint8_t *const seed[XOF_LANES_AVX2],
                       size_t seed_len);
-int xof256_avx2_squeeze(xof_ctx_avx2 *ctx,
-                        uint8_t *const out[XOF_LANES_AVX2],
-                        size_t out_len);
+SHUTTLE_WARN_UNUSED int xof256_avx2_squeeze(
+    xof_ctx_avx2 *ctx, uint8_t *const out[XOF_LANES_AVX2], size_t out_len);
 /* xof128_avx2_* alias xof256_avx2_* under NGCC_MODE; distinct under
  * SHA3_MODE */
 void xof128_avx2_init(xof_ctx_avx2 *ctx,
                       const uint8_t *const seed[XOF_LANES_AVX2],
                       size_t seed_len);
-int xof128_avx2_squeeze(xof_ctx_avx2 *ctx,
-                        uint8_t *const out[XOF_LANES_AVX2],
-                        size_t out_len);
+SHUTTLE_WARN_UNUSED int xof128_avx2_squeeze(
+    xof_ctx_avx2 *ctx, uint8_t *const out[XOF_LANES_AVX2], size_t out_len);
 #endif /* SHUTTLE_XOF_DECLARE_AVX2 */
 
 #if defined(SHUTTLE_XOF_DECLARE_AVX512)
@@ -208,15 +212,15 @@ typedef sm3xof_ctx_avx512 xof_ctx_avx512; /* 16-lane (SM3) */
 void xof256_avx512_init(xof_ctx_avx512 *ctx,
                         const uint8_t *const seed[XOF_LANES_AVX512],
                         size_t seed_len);
-int xof256_avx512_squeeze(xof_ctx_avx512 *ctx,
-                          uint8_t *const out[XOF_LANES_AVX512],
-                          size_t out_len);
+SHUTTLE_WARN_UNUSED int xof256_avx512_squeeze(
+    xof_ctx_avx512 *ctx, uint8_t *const out[XOF_LANES_AVX512],
+    size_t out_len);
 void xof128_avx512_init(xof_ctx_avx512 *ctx,
                         const uint8_t *const seed[XOF_LANES_AVX512],
                         size_t seed_len);
-int xof128_avx512_squeeze(xof_ctx_avx512 *ctx,
-                          uint8_t *const out[XOF_LANES_AVX512],
-                          size_t out_len);
+SHUTTLE_WARN_UNUSED int xof128_avx512_squeeze(
+    xof_ctx_avx512 *ctx, uint8_t *const out[XOF_LANES_AVX512],
+    size_t out_len);
 #endif /* SHUTTLE_XOF_DECLARE_AVX512 */
 
 #endif /* SHUTTLE_SYMMETRIC_H */

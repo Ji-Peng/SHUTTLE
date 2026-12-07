@@ -131,10 +131,10 @@ _Static_assert(
  * bytes, which the N-way primitive guarantees equals the scalar xof over
  * nonces[stream]. */
 #    if !defined(SHA3_MODE)
-static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
-                            const uint8_t *const nonces[XOF_STREAMS],
-                            size_t nonce_len, size_t block_len,
-                            int use_xof128, unsigned nfill)
+static int xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
+                           const uint8_t *const nonces[XOF_STREAMS],
+                           size_t nonce_len, size_t block_len,
+                           int use_xof128, unsigned nfill)
 {
     const unsigned passes = (nfill + (unsigned)XOF_LANES_AVX512 - 1) /
                             (unsigned)XOF_LANES_AVX512;
@@ -143,6 +143,7 @@ static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
         const uint8_t *seedp[XOF_LANES_AVX512];
         uint8_t *outp[XOF_LANES_AVX512];
         xof_ctx_avx512 ctx;
+        int rc;
         for (k = 0; k < (unsigned)XOF_LANES_AVX512; k++) {
             unsigned s = pass * (unsigned)XOF_LANES_AVX512 + k;
             seedp[k] = nonces[s];
@@ -150,13 +151,16 @@ static void xof_nway_fill16(uint8_t *const dst[XOF_STREAMS],
         }
         if (use_xof128) {
             xof128_avx512_init(&ctx, seedp, nonce_len);
-            xof128_avx512_squeeze(&ctx, outp, block_len);
+            rc = xof128_avx512_squeeze(&ctx, outp, block_len);
         } else {
             xof256_avx512_init(&ctx, seedp, nonce_len);
-            xof256_avx512_squeeze(&ctx, outp, block_len);
-            shuttle_zeroize(&ctx, sizeof(ctx));
+            rc = xof256_avx512_squeeze(&ctx, outp, block_len);
         }
+        shuttle_zeroize(&ctx, sizeof(ctx));
+        if (rc != 0)
+            return -1;
     }
+    return 0;
 }
 #    endif /* !SHA3_MODE */
 #endif     /* USE_AVX512_XOF_NWAY && __AVX512F__ */
@@ -575,8 +579,8 @@ static void uniform_reject_chunk_sha3(expand_a_sha3_lane *ls,
 /* ===================================================================== *
  *  ExpandA (DS 0x02, xof128, 16 lanes; A_gen direct in NTT domain)     *
  * ===================================================================== */
-void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
-              const uint8_t seedA[SEEDBYTES])
+int expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
+             const uint8_t seedA[SEEDBYTES])
 {
     /* Flat views over the two output arrays. */
     uint16_t *abar = (uint16_t *)agen;  /* EM*n coeffs   */
@@ -651,7 +655,7 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 uniform_reject_chunk_sha3(&ls, hbar + (size_t)t * wh, wh);
             }
         }
-        return;
+        return 0;
     }
 #elif defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
     /* N-WAY BATCHED INITIAL FILL: draw the refill==0 FIRST SLICE
@@ -678,8 +682,16 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 dst[t] = us[t].buf;
             }
             /* ExpandA uses xof128 (public material, tag 0x02). */
-            xof_nway_fill16(dst, nonces, us[0].nonce_len, UNIFORM_DRAW,
-                            /*use_xof128=*/1, /*nfill=*/XOF_STREAMS);
+            if (xof_nway_fill16(dst, nonces, us[0].nonce_len, UNIFORM_DRAW,
+                                /*use_xof128=*/1,
+                                /*nfill=*/XOF_STREAMS) != 0) {
+                shuttle_zeroize(
+                    us, (size_t)XOF_STREAMS * sizeof(uniform_stream));
+                free(us);
+                shuttle_zeroize(agen, (size_t)EM * sizeof(poly16));
+                shuttle_zeroize(hAgen, (size_t)EM * ELL * sizeof(poly16));
+                return -1;
+            }
             for (t = 0; t < XOF_STREAMS; t++) {
                 /* First slice resident; ctx not yet live -- a continuation
                  * slice (rare) lazily inits the scalar ctx and skips
@@ -692,7 +704,7 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 uniform_reject_chunk(&us[t], hbar + (size_t)t * wh, wh);
             }
             free(us);
-            return;
+            return 0;
         }
         /* malloc failure: fall through to the scalar per-lane path below.
          */
@@ -705,6 +717,7 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
         uniform_reject_chunk(&us, abar + (size_t)t * wa, wa);
         uniform_reject_chunk(&us, hbar + (size_t)t * wh, wh);
     }
+    return 0;
 }
 
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \
@@ -1066,7 +1079,8 @@ static void sm3xof_copy_lane(xof_ctx *dst, const xof_ctx_avx512 *src,
  * Returns the malloc'd bulk buffer (caller frees) or NULL on OOM. */
 static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
                                  uint8_t tag, const uint8_t *seed,
-                                 size_t K, size_t *bulk_bytes_out)
+                                 size_t K, size_t *bulk_bytes_out,
+                                 int *xof_err)
 {
     const size_t lanes = (size_t)XOF_LANES_AVX512;
     const size_t passes = (size_t)XOF_STREAMS / lanes;
@@ -1082,6 +1096,7 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
     uint8_t *bulk;
     size_t i, p, k, t;
 
+    *xof_err = 0;
     *bulk_bytes_out = bulk_bytes;
     bulk = (uint8_t *)malloc(bulk_bytes);
     if (!bulk)
@@ -1105,7 +1120,14 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
         uint8_t *outp[XOF_LANES_AVX512];
         for (k = 0; k < lanes; k++)
             outp[k] = bulk + (p * lanes + k) * lane_bytes;
-        xof256_avx512_squeeze(&nctx[p], outp, lane_bytes);
+        if (xof256_avx512_squeeze(&nctx[p], outp, lane_bytes) != 0) {
+            shuttle_zeroize(bulk, bulk_bytes);
+            free(bulk);
+            shuttle_zeroize(nonces, sizeof(nonces));
+            shuttle_zeroize(nctx, sizeof(nctx));
+            *xof_err = -1;
+            return NULL;
+        }
     }
     (void)i;
 #    else
@@ -1120,7 +1142,14 @@ static uint8_t *gauss_bulk_setup(gauss_stream gss[XOF_STREAMS],
                 t = p * lanes + k;
                 outp[k] = bulk + t * lane_bytes + off;
             }
-            xof256_avx512_squeeze(&nctx[p], outp, blk);
+            if (xof256_avx512_squeeze(&nctx[p], outp, blk) != 0) {
+                shuttle_zeroize(bulk, bulk_bytes);
+                free(bulk);
+                shuttle_zeroize(nonces, sizeof(nonces));
+                shuttle_zeroize(nctx, sizeof(nctx));
+                *xof_err = -1;
+                return NULL;
+            }
         }
     }
 #    endif
@@ -1194,8 +1223,7 @@ static void noise_minibatch(gauss_stream *gs, int32_t *dst, size_t *cnt,
     noise_consume_minibatch(gs, dst, cnt, want, Z, entries);
 }
 
-void expand_s(poly s1s2[ELL + EM],
-              const uint8_t seedsk[CHALLENGESEEDBYTES])
+int expand_s(poly s1s2[ELL + EM], const uint8_t seedsk[CHALLENGESEEDBYTES])
 {
     int32_t *sbar = s1s2[0].coeffs;   /* ELL*n contiguous */
     int32_t *ebar = s1s2[ELL].coeffs; /* EM*n contiguous  */
@@ -1224,8 +1252,10 @@ void expand_s(poly s1s2[ELL + EM],
                                                    sizeof(gauss_stream));
         if (gss) {
             size_t bulk_bytes = 0;
-            uint8_t *bulk = gauss_bulk_setup(gss, DS_EXPAND_S, seedsk,
-                                             BULK_K_EXPAND_S, &bulk_bytes);
+            int xof_err = 0;
+            uint8_t *bulk =
+                gauss_bulk_setup(gss, DS_EXPAND_S, seedsk, BULK_K_EXPAND_S,
+                                 &bulk_bytes, &xof_err);
             if (bulk) {
                 for (t = 0; t < XOF_STREAMS; t++) {
                     size_t cnt = 0;
@@ -1244,9 +1274,15 @@ void expand_s(poly s1s2[ELL + EM],
                 shuttle_zeroize(
                     gss, (size_t)XOF_STREAMS * sizeof(gauss_stream));
                 free(gss);
-                return;
+                return 0;
             }
+            shuttle_zeroize(gss,
+                            (size_t)XOF_STREAMS * sizeof(gauss_stream));
             free(gss);
+            if (xof_err != 0) {
+                shuttle_zeroize(s1s2, (size_t)(ELL + EM) * sizeof(poly));
+                return -1;
+            }
         }
         /* malloc failure: fall through to the scalar per-lane path. */
     }
@@ -1266,6 +1302,7 @@ void expand_s(poly s1s2[ELL + EM],
                             RCDT_NOISE_E, RCDT_NOISE_E_ENTRIES);
         shuttle_zeroize(&gs, sizeof(gs));
     }
+    return 0;
 }
 
 /* ===================================================================== *
@@ -1423,6 +1460,7 @@ void sample_y_stream_init(sample_y_stream *ys,
 #    endif
     ys->pos = 0;
     ys->avail = 0;
+    ys->err = 0;
     ys->hwm = 0;
 #else
     uint8_t in[1 + SECRETSEEDBYTES + 1];
@@ -1437,12 +1475,15 @@ void sample_y_stream_init(sample_y_stream *ys,
     ys->next_lane = 0;
     ys->pos = 0;
     ys->avail = 0;
+    ys->err = 0;
 #endif
 }
 
-static void sample_y_stream_ensure_hint(sample_y_stream *ys, size_t need,
-                                        size_t min_future_bytes)
+static int sample_y_stream_ensure_hint(sample_y_stream *ys, size_t need,
+                                       size_t min_future_bytes)
 {
+    if (ys->err != 0)
+        return -1;
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
     if (min_future_bytes < need)
         min_future_bytes = need;
@@ -1514,11 +1555,17 @@ static void sample_y_stream_ensure_hint(sample_y_stream *ys, size_t need,
                 outp[j] =
                     dst + (size_t)j * (size_t)SAMPLE_Y_LANE_UNIT_BYTES;
             }
-            xof256_avx512_squeeze(
+            int rc = xof256_avx512_squeeze(
                 (xof_ctx_avx512 *)(void *)ys->nway_opaque, outp,
                 SAMPLE_Y_LANE_UNIT_BYTES);
             PROF_SQ(SAMPLE_Y_UNIT_BYTES);
             PROF_STOP(PT_G_SHAKE, ts);
+            if (rc != 0) {
+                ys->err = -1;
+                ys->hwm = sizeof(ys->buf);
+                SAMPLE_Y_ZEROIZE(ys->buf, sizeof(ys->buf));
+                return -1;
+            }
         }
         ys->avail += SAMPLE_Y_UNIT_BYTES;
         if (ys->pos + ys->avail > ys->hwm)
@@ -1545,11 +1592,12 @@ static void sample_y_stream_ensure_hint(sample_y_stream *ys, size_t need,
         ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
 #endif
+    return 0;
 }
 
-void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
+int sample_y_stream_ensure(sample_y_stream *ys, size_t need)
 {
-    sample_y_stream_ensure_hint(ys, need, need);
+    return sample_y_stream_ensure_hint(ys, need, need);
 }
 
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
@@ -1583,7 +1631,11 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
             min_batches = batch_cap;
         init_min_bytes = sign_bytes + (size_t)SAMPLE_Y_POOL_BYTES +
                          min_batches * (size_t)SAMPLE_Y_BATCH_BYTES;
-        sample_y_stream_ensure_hint(ys, sign_bytes, init_min_bytes);
+        if (sample_y_stream_ensure_hint(ys, sign_bytes, init_min_bytes) !=
+            0) {
+            SAMPLE_Y_ZEROIZE(dst, total * sizeof(int32_t));
+            return -1;
+        }
     }
     memcpy(signs, ys->buf + ys->pos, sign_bytes);
     memset(signs + sign_bytes, 0, sizeof(signs) - sign_bytes);
@@ -1591,7 +1643,11 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     ys->pos += sign_bytes;
     ys->avail -= sign_bytes;
 
-    sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES);
+    if (sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES) != 0) {
+        SAMPLE_Y_ZEROIZE(signs, sizeof(signs));
+        SAMPLE_Y_ZEROIZE(dst, total * sizeof(int32_t));
+        return -1;
+    }
     gauss_pool_load(&pool, ys->buf + ys->pos);
     ys->pos += SAMPLE_Y_POOL_BYTES;
     ys->avail -= SAMPLE_Y_POOL_BYTES;
@@ -1601,10 +1657,24 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
             ((total - coefcnt) + (size_t)(GAUSS_BATCH - 1)) >> 5;
         if (rem_batches > batch_cap - batches)
             rem_batches = batch_cap - batches;
-        sample_y_stream_ensure_hint(
-            ys,
-            (rem_batches >= 2u ? 2u : 1u) * (size_t)SAMPLE_Y_BATCH_BYTES,
-            rem_batches * (size_t)SAMPLE_Y_BATCH_BYTES);
+        if (sample_y_stream_ensure_hint(
+                ys,
+                (rem_batches >= 2u ? 2u : 1u) *
+                    (size_t)SAMPLE_Y_BATCH_BYTES,
+                rem_batches * (size_t)SAMPLE_Y_BATCH_BYTES) != 0) {
+            SAMPLE_Y_ZEROIZE(signs, sizeof(signs));
+#if defined(PROF_TIME) || defined(PROF_RAND) ||              \
+    !(defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \
+      defined(__AVX512BW__) && defined(__AVX512VBMI2__) &&   \
+      defined(__BMI2__) && defined(__POPCNT__))
+            SAMPLE_Y_ZEROIZE(x, sizeof(x));
+            SAMPLE_Y_ZEROIZE(yv, sizeof(yv));
+            SAMPLE_Y_ZEROIZE(thr, sizeof(thr));
+#endif
+            SAMPLE_Y_ZEROIZE(&pool, sizeof(pool));
+            SAMPLE_Y_ZEROIZE(dst, total * sizeof(int32_t));
+            return -1;
+        }
 
 #if !(defined(PROF_TIME) || defined(PROF_RAND)) &&         \
     defined(USE_AVX512_SAMPLER) && defined(__AVX512F__) && \

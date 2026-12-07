@@ -131,7 +131,8 @@ static void oracle_expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
 }
 
 /* Independent scalar oracle for SampleC. */
-static void oracle_sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES],
+static void oracle_sample_c(poly *c,
+                            const uint8_t seedC[CHALLENGESEEDBYTES],
                             size_t *refills)
 {
     uint8_t nonce[1 + CHALLENGESEEDBYTES + 2];
@@ -206,7 +207,10 @@ int main(void)
         int wt = 0;
 
         fill_seed(seedA, SEEDBYTES, (uint8_t)s);
-        expand_a(a_got, h_got, seedA);
+        if (expand_a(a_got, h_got, seedA) != 0) {
+            printf("FAIL: ExpandA returned nonzero status (seed %d)\n", s);
+            fail = 1;
+        }
         oracle_expand_a(a_ref, h_ref, seedA, &a_refills);
         total_a_refills += a_refills;
 
@@ -217,8 +221,9 @@ int main(void)
         }
         if (memcmp(a_got, a_ref, sizeof(a_got)) != 0 ||
             memcmp(h_got, h_ref, sizeof(h_got)) != 0) {
-            printf("FAIL: ExpandA shortfall mismatch vs oracle (seed %d)\n",
-                   s);
+            printf(
+                "FAIL: ExpandA shortfall mismatch vs oracle (seed %d)\n",
+                s);
             fail = 1;
         }
 
@@ -260,8 +265,9 @@ int main(void)
             fail = 1;
         }
         if (memcmp(&c_got, &c_ref, sizeof(c_got)) != 0) {
-            printf("FAIL: SampleC shortfall mismatch vs oracle (seed %d)\n",
-                   s);
+            printf(
+                "FAIL: SampleC shortfall mismatch vs oracle (seed %d)\n",
+                s);
             fail = 1;
         }
         for (i = 0; i < N; i++) {

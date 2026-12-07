@@ -145,8 +145,10 @@ static int test_expand_a(void)
     int b;
 
     fill_seed(seedA, SEEDBYTES, 0x55);
-    expand_a(a1, h1, seedA);
-    expand_a(a2, h2, seedA);
+    if (expand_a(a1, h1, seedA) != 0 || expand_a(a2, h2, seedA) != 0) {
+        printf("    ExpandA returned nonzero status\n");
+        fail = 1;
+    }
     if (memcmp(a1, a2, sizeof(a1)) != 0 ||
         memcmp(h1, h2, sizeof(h1)) != 0) {
         printf("    ExpandA NOT deterministic\n");
@@ -216,8 +218,10 @@ static int test_expand_s(void)
     int fail = 0, p, i;
 
     fill_seed(seedsk, CHALLENGESEEDBYTES, 0x66);
-    expand_s(s1, seedsk);
-    expand_s(s2, seedsk);
+    if (expand_s(s1, seedsk) != 0 || expand_s(s2, seedsk) != 0) {
+        printf("    ExpandS returned nonzero status\n");
+        fail = 1;
+    }
     if (memcmp(s1, s2, sizeof(s1)) != 0) {
         printf("    ExpandS NOT deterministic\n");
         fail = 1;
@@ -760,8 +764,10 @@ static int test_cursor_determinism(void)
     uint8_t seedsk[CHALLENGESEEDBYTES];
     int fail = 0;
     fill_seed(seedsk, CHALLENGESEEDBYTES, 0xAB);
-    expand_s(a, seedsk);
-    expand_s(b, seedsk);
+    if (expand_s(a, seedsk) != 0 || expand_s(b, seedsk) != 0) {
+        printf("    ExpandS re-run returned nonzero status\n");
+        fail = 1;
+    }
     if (memcmp(a, b, sizeof(a)) != 0) {
         printf("    ExpandS re-run not byte-identical (cursor non-det)\n");
         fail = 1;

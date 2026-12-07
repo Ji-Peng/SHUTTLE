@@ -199,8 +199,8 @@ static void uniform_reject_chunk(uniform_stream *us, uint16_t *dst,
     }
 }
 
-void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
-              const uint8_t seedA[SEEDBYTES])
+int expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
+             const uint8_t seedA[SEEDBYTES])
 {
     uint16_t *abar = (uint16_t *)agen;
     uint16_t *hbar = (uint16_t *)hAgen;
@@ -222,6 +222,7 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
         uniform_reject_chunk(&us, abar + (size_t)t * wa, wa);
         uniform_reject_chunk(&us, hbar + (size_t)t * wh, wh);
     }
+    return 0;
 }
 
 /* ===================================================================== *
@@ -295,8 +296,7 @@ static void noise_minibatch(gauss_stream *gs, int32_t *dst, size_t *cnt,
     shuttle_zeroize(mag, sizeof(mag));
 }
 
-void expand_s(poly s1s2[ELL + EM],
-              const uint8_t seedsk[CHALLENGESEEDBYTES])
+int expand_s(poly s1s2[ELL + EM], const uint8_t seedsk[CHALLENGESEEDBYTES])
 {
     int32_t *sbar = s1s2[0].coeffs;
     int32_t *ebar = s1s2[ELL].coeffs;
@@ -334,6 +334,7 @@ void expand_s(poly s1s2[ELL + EM],
 #endif
         shuttle_zeroize(&gs, sizeof(gs));
     }
+    return 0;
 }
 
 /* ===================================================================== *
@@ -402,10 +403,13 @@ void sample_y_stream_init(sample_y_stream *ys,
     ys->next_lane = 0;
     ys->pos = 0;
     ys->avail = 0;
+    ys->err = 0;
 }
 
-void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
+int sample_y_stream_ensure(sample_y_stream *ys, size_t need)
 {
+    if (ys->err != 0)
+        return -1;
     while (ys->avail < need) {
         if (ys->pos + ys->avail + (size_t)SAMPLE_Y_LANE_UNIT_BYTES >
             sizeof(ys->buf)) {
@@ -427,6 +431,7 @@ void sample_y_stream_ensure(sample_y_stream *ys, size_t need)
         ys->next_lane = (ys->next_lane + 1u) & (SAMPLE_Y_LANES - 1u);
         ys->avail += SAMPLE_Y_LANE_UNIT_BYTES;
     }
+    return 0;
 }
 
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
@@ -445,14 +450,21 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
     if (total > (size_t)KVEC * (size_t)N)
         return 1;
 
-    sample_y_stream_ensure(ys, sign_bytes);
+    if (sample_y_stream_ensure(ys, sign_bytes) != 0) {
+        shuttle_zeroize(dst, total * sizeof(int32_t));
+        return -1;
+    }
     memcpy(signs, ys->buf + ys->pos, sign_bytes);
     memset(signs + sign_bytes, 0, sizeof(signs) - sign_bytes);
     PROF_USE(PU_SIGNS, sign_bytes);
     ys->pos += sign_bytes;
     ys->avail -= sign_bytes;
 
-    sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES);
+    if (sample_y_stream_ensure(ys, SAMPLE_Y_POOL_BYTES) != 0) {
+        shuttle_zeroize(signs, sizeof(signs));
+        shuttle_zeroize(dst, total * sizeof(int32_t));
+        return -1;
+    }
     gauss_pool_load(&pool, ys->buf + ys->pos);
     ys->pos += SAMPLE_Y_POOL_BYTES;
     ys->avail -= SAMPLE_Y_POOL_BYTES;
@@ -461,7 +473,15 @@ int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
         const uint8_t *batch;
         int consumed;
 
-        sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES);
+        if (sample_y_stream_ensure(ys, SAMPLE_Y_BATCH_BYTES) != 0) {
+            shuttle_zeroize(signs, sizeof(signs));
+            shuttle_zeroize(x, sizeof(x));
+            shuttle_zeroize(yv, sizeof(yv));
+            shuttle_zeroize(thr, sizeof(thr));
+            shuttle_zeroize(&pool, sizeof(pool));
+            shuttle_zeroize(dst, total * sizeof(int32_t));
+            return -1;
+        }
         batch = ys->buf + ys->pos;
 
         {

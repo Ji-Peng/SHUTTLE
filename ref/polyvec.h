@@ -57,9 +57,10 @@ void expand_signing_seeds(uint8_t seedY[SECRETSEEDBYTES],
 
 /* ===================================================================== *
  *  ExpandA (xof128, tag 0x02, 16 lanes; A_gen direct in NTT domain)     *
+ *  Returns 0 on success, -1 on N-way XOF squeeze failure.               *
  * ===================================================================== */
-void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
-              const uint8_t seedA[SEEDBYTES]);
+int expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
+             const uint8_t seedA[SEEDBYTES]);
 
 #define UNIFORM_LANE_COEFFS ((size_t)EM * N * (1u + ELL) / XOF_STREAMS)
 #define UNIFORM_DRAW_RAW                                                \
@@ -76,9 +77,10 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
 
 /* ===================================================================== *
  *  ExpandS (xof256, tag 0x03, 16 lanes; BaseSampler + zero-fold + sign) *
+ *  Returns 0 on success, -1 on N-way XOF squeeze failure.               *
  * ===================================================================== */
-void expand_s(poly s1s2[ELL + EM],
-              const uint8_t seedsk[CHALLENGESEEDBYTES]);
+int expand_s(poly s1s2[ELL + EM],
+             const uint8_t seedsk[CHALLENGESEEDBYTES]);
 
 /* ===================================================================== *
  *  SampleC (xof256, tag 0x07, single ctx; partial Fisher-Yates)         *
@@ -162,15 +164,20 @@ typedef struct {
 #endif
     size_t pos;   /* offset of first unread byte in buf */
     size_t avail; /* unread bytes starting at buf + pos */
+    int err;      /* sticky nonzero error if an N-way XOF squeeze failed */
 #if defined(USE_AVX512_XOF_NWAY)
     size_t hwm; /* high-water mark of bytes written into buf */
 #endif
     uint8_t buf[SAMPLE_Y_STREAM_BUF];
 } sample_y_stream;
 
+/* sample_y_stream_ensure returns 0 on success, -1 on XOF squeeze error.
+ * sample_y_stream_vec and sample_y return 0 on success, 1 on
+ * pool/batch-cap exhaustion (restartable), and -1 on XOF squeeze failure
+ * (must abort). */
 void sample_y_stream_init(sample_y_stream *ys,
                           const uint8_t seedY[SECRETSEEDBYTES]);
-void sample_y_stream_ensure(sample_y_stream *ys, size_t need);
+int sample_y_stream_ensure(sample_y_stream *ys, size_t need);
 int sample_y_stream_vec(sample_y_stream *ys, int32_t *dst, size_t total,
                         size_t batch_cap);
 int sample_y(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
