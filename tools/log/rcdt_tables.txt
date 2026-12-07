@@ -7,7 +7,8 @@ re-checks Renyi divergence and the induced post-zero-fold noise stddev gaps.
 
 === SHUTTLE_RCDT_Z: sigma=3.22265625, w=36, rows=36, theta=96 ===
   INV-NOMAX: OK (36 rows, 0 mid/high limb == 0xFFFFFFFF)
-  top24 prefixes: 17 distinct nonzero + 19 zero rows -> 18 distinct values (p_s = 18/2^24)
+  top16 prefixes: 14 distinct nonzero (rows 0..13) + 22 zero (rows 14..35) -> 15 distinct values (p_s = 15/2^16)
+  low80 tails: OK (all 36 rows nonzero)
   first row: {0x402F7FA2, 0x12C69654, 0xC7999458}
   Renyi R_1025 = 1 + 2^(-95.40)
   Renyi R_inf       = 1 + 2^(-89.55)

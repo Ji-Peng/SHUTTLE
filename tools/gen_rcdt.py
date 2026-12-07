@@ -124,21 +124,43 @@ def assert_inv_nomax(name, rows):
     return True
 
 
-def assert_wide_top24(name, rows):
-    """ASSERT that the nonzero top-24-bit prefixes (hi >> 8) of the wide RCDT
-    table are pairwise distinct, and return (num_nonzero, num_distinct_total).
-    The 24-bit fast-path CDT check treats a fresh 24-bit word f as ambiguous
-    iff f == 0 or f == (row[2] >> 8), so distinctness pins the exact per-draw
-    CDT pool consumption probability p_s = num_distinct_total / 2^24."""
+WIDE_EXPECTED_NZ_TOP16 = 14
+
+
+def assert_wide_top16_and_low80(name, rows, expected_nz=WIDE_EXPECTED_NZ_TOP16):
+    """ASSERT the two structural invariants of SHUTTLE_RCDT_Z required by
+    SampleY's 16-bit prefix + 80-bit tie-pool split and SIMD prescan/resolve:
+      1. Rows 0..expected_nz-1 have pairwise distinct nonzero top-16 prefixes
+         (hi >> 16), and rows expected_nz..len(rows)-1 all have (hi >> 16) == 0,
+         giving |H_16| = expected_nz + 1 = 15 and p_s = 15/2^16.
+      2. Every row has a nonzero low-80 tail (lo | mid | (hi & 0xFFFF)) != 0,
+         so the pool-overflow sentinel w_s = 0 satisfies 0 <_u Z_low80[i] == 1
+         on all rows across scalar, AVX2, and AVX-512."""
     seen = set()
-    for i, (_lo, _mid, hi) in enumerate(rows):
-        t24 = hi >> 8
-        if t24 != 0:
-            if t24 in seen:
+    for i, (lo, mid, hi) in enumerate(rows):
+        t16 = hi >> 16
+        low80 = lo | mid | (hi & 0xFFFF)
+        if low80 == 0:
+            raise SystemExit(
+                f"gen_rcdt: zero low-80 tail in {name}[{i}] "
+                "(breaks w_s=0 overflow sentinel)")
+        if i < expected_nz:
+            if t16 == 0:
                 raise SystemExit(
-                    f"gen_rcdt: duplicate nonzero top24 0x{t24:06X} in {name}[{i}]")
-            seen.add(t24)
-    has_zero = any((hi >> 8) == 0 for _lo, _mid, hi in rows)
+                    f"gen_rcdt: expected nonzero top16 in {name}[{i}], got 0")
+            if t16 in seen:
+                raise SystemExit(
+                    f"gen_rcdt: duplicate nonzero top16 0x{t16:04X} in {name}[{i}]")
+            seen.add(t16)
+        else:
+            if t16 != 0:
+                raise SystemExit(
+                    f"gen_rcdt: expected zero top16 in {name}[{i}], got 0x{t16:04X}")
+    if len(seen) != expected_nz:
+        raise SystemExit(
+            f"gen_rcdt: {name} has {len(seen)} nonzero top16 rows, "
+            f"expected {expected_nz}")
+    has_zero = len(rows) > expected_nz
     return len(seen), len(seen) + (1 if has_zero else 0)
 
 
@@ -184,8 +206,8 @@ def build_body():
             raise SystemExit(
                 f"gen_rcdt: {name} has {len(rows)} rows, expected {expected_rows}")
         assert_inv_nomax(name, rows)
-        nz_top24, distinct_top24 = (
-            assert_wide_top24(name, rows) if kind == "wide" else (0, 0)
+        nz_top16, distinct_top16 = (
+            assert_wide_top16_and_low80(name, rows) if kind == "wide" else (0, 0)
         )
         body.append(emit_table(name, rows))
 
@@ -201,9 +223,11 @@ def build_body():
         log.append(f"  INV-NOMAX: OK ({len(rows)} rows, 0 mid/high limb == "
                    "0xFFFFFFFF)")
         if kind == "wide":
-            log.append(f"  top24 prefixes: {nz_top24} distinct nonzero + "
-                       f"{len(rows) - nz_top24} zero rows -> "
-                       f"{distinct_top24} distinct values (p_s = {distinct_top24}/2^24)")
+            log.append(f"  top16 prefixes: {nz_top16} distinct nonzero "
+                       f"(rows 0..{nz_top16 - 1}) + {len(rows) - nz_top16} zero "
+                       f"(rows {nz_top16}..{len(rows) - 1}) -> "
+                       f"{distinct_top16} distinct values (p_s = {distinct_top16}/2^16)")
+            log.append(f"  low80 tails: OK (all {len(rows)} rows nonzero)")
         log.append(f"  first row: "
                    + "{" + ", ".join(f"0x{x:08X}" for x in rows[0]) + "}")
         log.append(f"  Renyi R_{a_order} = {bs.format_divergence(r_a)}")
