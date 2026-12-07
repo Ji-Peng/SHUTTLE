@@ -308,6 +308,11 @@ static inline unsigned popcnt32_u32(uint32_t x)
 
 /* Bit position of the k-th (1-based) set bit of x, 1 <= k <= popcnt(x),
  * computed by a 5-step branchless binary search over half-width popcounts.
+ *
+ * Portability note: the secret-masked shift count (x >>= w & up) relies on
+ * x86-64 AVX2/BMI2 hardware having constant 1-cycle variable-shift latency
+ * (shr/shrx); do not copy variable-shift idioms into portable ref/ code
+ * targeting cores that may lack a constant-time barrel shifter.
  */
 static inline unsigned ct_select_nth_bit_u32(uint32_t x, unsigned k)
 {

@@ -19,7 +19,7 @@ Three classes of branch are public by design and are allowlisted after review:
 
 ### Discrete-Gaussian Sampling (`SampleY` / `SampleDGauss`)
 - The wide coefficient is formed by the straight-line convolution `z = k*x + y` (a fixed multiply-add, no branch).
-- Acceptance is a branchless unsigned compare `ct_lt(u, p_hat)` between the 64-bit Bernoulli draw `u` and the Q64 threshold `p_hat`, implemented with the Hacker's-Delight borrow identity rather than a compare-and-jump.
+- Acceptance is a branchless unsigned compare `ct_lt(u, p_hat)` between the 63-bit Bernoulli draw `u = (u_h << 55) | w_T` (an 8-bit prefix concatenated with a 55-bit pool tail on ambiguity) and the Q63 threshold `p_hat` (`shuttle_exp63_thr`), implemented with borrow arithmetic in `ref`, MSB-to-LSB bias-`0x80` byte-plane compares in `avx2`, and native unsigned 64-bit mask compares (`vpcmpuqq`) in `avx512` rather than a compare-and-jump.
 - The `z = 0` half-mass correction is folded with an independent candidate bit `f` as `keep = accept & (1 ^ (z0 & f))`, where `z0 = [[z == 0]]` is computed by a branchless zero test on the full magnitude `z`, and the output sign is applied separately by the barrier-protected masked select `ct_sel(sign, -z, z)`.
 - Each mini-batch consumes a fixed amount of random material regardless of how many candidates are accepted.
 - The pool-ambiguity tests are equality tests against public constants, and a pool word is selected by a masked OR over all words, so no secret index addresses memory; the pool counters and the flag `e` stay secret until the restart decision.
@@ -44,7 +44,7 @@ Three classes of branch are public by design and are allowlisted after review:
 - This is the precise countermeasure to the *Flush, Gauss, and Reload* cache attack on the BLISS CDT sampler, whose binary search touched a cache line determined by the secret sample.
 
 ### Bernoulli Evaluation (`ApproxExp`)
-- SHUTTLE is integer-only. `ApproxExp` uses no branch, no division, and no floating point. It splits the exponent by a fixed-point reciprocal multiply into a power of two `2^-n`, a table index `j` and a residual; fetches `T[j] = 2^(-j/16)` from the 16-entry table by a masked full scan; evaluates a degree-6 polynomial in the residual with 32x32->64 partial products; and applies `2^-n` by a shift. The certified worst-case relative error over all 9472 reachable inputs is `2^-56.57`.
+- SHUTTLE is integer-only. `ApproxExp` (`shuttle_exp63_thr`) uses no branch, no division, and no floating point. It splits the exponent by a fixed-point reciprocal multiply into a power of two `2^-n`, a table index `j` and a residual; fetches `T[j] = round(2^63 * 2^(-j/16))` from the 16-entry table by a masked full scan (or in-register `vpermd`/`vpermq` permutes on the SIMD backends); evaluates a degree-6 polynomial in the residual with 32x32->64 partial products; and applies `2^-n` by a shift to emit the Q63 threshold. The certified worst-case relative error over all 9472 reachable inputs is `2^-56.57`.
 - Because the table fetch reads every entry and there is no compare-jump, the acceptance threshold is computed by the identical instruction stream and memory trace for every `(x, y)`.
 
 ### IRS Transition Test (`ApproxLog` / `SamplerU` / `RejectSample`)
@@ -56,8 +56,8 @@ Three classes of branch are public by design and are allowlisted after review:
   mask = nz - 1;
   ```
   so the load address is data-independent, followed by a branch-free Q62 Horner with rounded high-half multiplies.
-- `SamplerU` extracts an 80-bit exponent by a branchless count-leading-zeros over OR-with-sentinel limbs selected by arithmetic nonzero masks; the underlying `lzcnt`/`bsr` are not variable-latency and require no integer-to-float conversion.
-- Inside `RejectSample`, sign normalization is a two's-complement mask flip `(t - 1) >> 63`; the 15-pair interval test runs all fixed boundary pairs and ORs the result; and the polynomial update `z_i -= f * v_i` with `f in {-1, +1}` is unconditional.
+- `SamplerU` extracts an 80-bit leading-zero exponent by a branchless arithmetic binary search over MSB-first limbs (`ct_clz80_msb_first` in `ref` and `avx512`) or an in-register `vpshufb` nibble LUT (`irs_clz80_x2` in `avx2`), mapping an all-zero 80-bit coin deterministically to `e = 80`; no hardware `lzcnt`/`bsr` or integer-to-float conversion is emitted.
+- Inside `RejectSample`, sign normalization is a two's-complement mask flip `(t - 1) >> 63`; the 15-pair interval test evaluates all 30 boundaries unconditionally (by OR-accumulation of pair indicators in `ref` and by XOR-parity across the 30 descending thresholds in `avx2`/`avx512`); and the polynomial update `z_i -= f * v_i` with `f in {-1, +1}` is unconditional.
 - The one permitted data-dependent branch is the ascending-`j` test `c_j == 1` on the challenge support, which the verifier recomputes from `seed_c` and is therefore public.
 - No division or modulo appears; the rate constant is applied by a fixed-point reciprocal multiply.
 
@@ -79,9 +79,9 @@ Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3,
 
 | Method | Tool / Harness | Leakage Class | Coverage | Result |
 | --- | --- | --- | --- | --- |
-| Taint gate *(authoritative)* | Valgrind Memcheck run of KeyGen, Sign and Verify with the key-generation seed, the secret-key part and `rnd` marked secret; no suppression file | Secret-dependent conditional branch or memory address | `ref`, `avx2`; all modes; `{gcc,clang} x {-O2,-O3,-Os} x {ngcc,sha3}` (72 cells) | All cells pass; the only reports are the reviewed public-by-design branches. AVX-512 is not run (Valgrind cannot decode it). |
-| Object-code scan *(authoritative)* | KyberSlash-style disassembly of compiled secret-handling objects | Variable-latency divide, secret gather/scatter, `sqrt`, int<->float convert/compare; conditional jumps in barrier-protected select code | Full matrix, all three backends | Zero flagged instructions in every secret object; rANS unit division-free with *no* allowlist; only public-length divisions and public-lane SHAKE gathers allowlisted. |
-| Statistical timing | `dudect` Welch t-test, per-kernel + full-sign | First-order timing dependence on secret input | backend x mode; `N = 512` / `2e5` | Per-kernel cells PASS (worst `|t| ~= 2.5`) once inputs are pre-generated; full-sign `t` is the public `B_v` rejection channel, not a leak. |
+| Taint gate *(authoritative)* | Valgrind Memcheck run of KeyGen, Sign and Verify with the key-generation seed, the secret-key part and `rnd` marked secret; no suppression file; deduplicated by `(kind, full stack IPs)` | Secret-dependent conditional branch or memory address | `ref`, `avx2`; all modes; `{gcc,clang} x {-O2,-O3,-Os} x {ngcc,sha3}` across default (`-fwrapv`) and `--submission-flags` (`-flto -fomit-frame-pointer`) (`144` cells) | All cells pass; the only reports are the reviewed public-by-design branches. AVX-512 is not run under Valgrind (no EVEX decoder) and is covered by the static, statistical, and equivalence gates below. |
+| Object-code scan *(authoritative)* | KyberSlash-style disassembly of compiled secret-handling objects (`--strict-build`, default + `-flto`) | Variable-latency divide, secret gather/scatter, `sqrt`, int<->float convert/compare; conditional jumps in barrier-protected select code | Full matrix, all three backends (`216` cells) | Zero flagged instructions in every secret object and LTO binary; rANS unit division-free with *no* allowlist; only public-length divisions and function-scoped public-lane SHAKE gathers allowlisted. |
+| Statistical timing | `dudect` Welch t-test, per-kernel + full-sign (pre-generated key pool, fresh `rnd` in both classes) | First-order timing dependence on secret input | backend x mode; `N = 512` / `2e5` | Per-kernel and pre-generated full-sign cells PASS once inputs are pre-generated outside the timed window and both classes draw fresh `rnd`. |
 | Cross-backend KAT + diff. fuzz | Known-answer vectors + randomized fuzzing | SIMD-vs-scalar divergence on the CT paths | backend x mode x `{ngcc,sha3}` | `ref == avx2 == avx512` byte-identical; SIMD kernels run the same straight-line logic as the scalar oracle. |
 | Boundary + fault + parser | Boundary doc, fault harness, malformed-sig corpus | Misclassified declassification, parser nondeterminism | backend x mode | Every exception cites a boundary entry; every malformed signature is a deterministic reject; no fault forges. |
 | Memory safety | ASan/LSan over `keygen -> sign -> verify` | Heap errors / leaks in the Gaussian path | backend x mode x `{ngcc,sha3}` | All cells PASS, no leak. |
@@ -89,9 +89,9 @@ Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3,
 ### Valgrind Taint Gate Details
 - Executes `KeyGen`, `Sign`, and `Verify` under Valgrind Memcheck with every secret input marked as undefined data (`VALGRIND_MAKE_MEM_UNDEFINED`), with no suppression file.
 - Memcheck reports each conditional branch and each memory address that depends on a secret.
-- A report fails the gate unless it matches the reviewed allowlist of public-by-design branches, keyed on function, file, and source line.
-- Covers `ref` and `avx2` across 72 build cells (`2 backends x 3 modes x 2 compilers x 3 opt levels x 2 hash modes`).
-- `avx512` is checked statically only because Valgrind cannot decode AVX-512 instructions; its kernels share the source structure of the `avx2` kernels.
+- Reports are deduplicated by `(kind, full call-stack IPs)` rather than innermost source line alone so caller-scoped public subtrees (`ExpandA`, `SampleC`, `pack_sig`) and `line=0` / inlined frames never mask distinct instruction sites; every unique report fails the gate unless it matches the reviewed allowlist of public-by-design branches.
+- Covers `ref` and `avx2` across 72 default (`-fwrapv`) build cells and 72 `--submission-flags` (`-flto -fomit-frame-pointer`) build cells (`2 backends x 3 modes x 2 compilers x 3 opt levels x 2 hash modes`).
+- `avx512` cannot execute under Valgrind because Valgrind lacks an EVEX/AVX-512 instruction decoder, and `avx512` implements dedicated AVX-512 kernels (16-lane unsigned-mask RCDT prescan/resolve, 16-lane Q63 Bernoulli/zero-fold/`vpcompressd` compaction, `_kxor_mask8` IRS boundary parity, 32-way bit-unpack, and 9-way hybrid SHAKE signing) that do not share the `avx2` kernel structure. Instead, `avx512` is covered by three complementary gates: (1) `tools/ct_scan.py --strict-build` across all default and `-flto` build cells (`gcc`/`clang` x `-O2`/`-O3`/`-Os` x `ngcc`/`sha3`), checking forbidden variable-latency/FP/gather mnemonics (with `vpgather*` scoped strictly to named `fips202x8.c` lane-load helpers) plus `ct.h` and `/* ct: no branch */` jump checks; (2) native `dudect` Welch `t`-tests (`dudect_components` and `dudect_sign`); and (3) cross-backend byte-exact KATs and differential fuzzing against the Valgrind-tainted `ref` and `avx2` backends.
 
 ### Object-Code Disassembly Scan
 - Source-level constant-time code is insufficient because `gcc -Os` re-emits a genuine hardware `idiv` for a divide-by-constant that `-O3` would lower to a reciprocal multiply.
@@ -102,7 +102,7 @@ Build matrix: `{ref, avx2, avx512} x {128, 256, 512} x {gcc, clang} x {-O2, -O3,
   - integer<->float convert/compare (`cvtsi2sd`, `comisd`, etc. — included because SHUTTLE is integer-only, so any float instruction betrays a hidden floating-point path).
 - Only two classes of exception are allowlisted, each citing the boundary document:
   1. Divisions on *public-length* block counts inside named DRBG/XOF/Gaussian-length functions.
-  2. Public-lane pointer gathers of the 4- and 8-way SHAKE permutations.
+  2. Public-lane pointer gathers scoped strictly to named 4- and 8-way SHAKE lane-load helpers (`fips202x4.c` / `fips202x8.c`: `load4_u64`, `load8_u64`, `extract_hi4_bytes`).
 - The rANS translation unit (the single most dangerous division site) carries **no exception at all**.
 - Additionally, the scan fails on any conditional jump compiled from a barrier-protected select or from a source line marked as branch-free, on all three backends.
 - Result: zero flagged instructions in every secret object across the entire matrix. Because the branch check covers only marked code, discovery of new secret branches relies on the dynamic taint gate.

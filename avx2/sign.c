@@ -325,11 +325,13 @@ static void build_cached_bhat(poly16 bhat[EM], const poly b[EM],
                               const poly16 agen[EM])
 {
     int i;
-    /* b = b1 * alpha_b with b1 < 2^DB_BITS (pkDecode also checks b < q;
-     * skDecode does not), agen in [0,q): d = b - agen lies in (-q, 3q).
-     * One conditional add and two conditional subtracts of q map d to
-     * d mod q in [0,q), i.e. freeze(d), on that whole range; the loop is
-     * branch-free and vectorizes. */
+    /* b = b1 * alpha_b with 0 <= b1 < CEIL_Q_ALPHA_B (range-checked in
+     * both unpack_pk and unpack_sk, so b in [0, q); even for raw
+     * DB_BITS-bit b1, b < 2^DB_BITS * alpha_b < 3q), agen in [0, q): d = b
+     * - agen lies in
+     * (-q, q) (and within (-q, 3q) unconditionally).  One conditional add
+     * and two conditional subtracts of q map d to d mod q in [0, q), i.e.
+     * freeze(d), on (-q, 3q); the loop is branch-free and vectorizes. */
     _Static_assert(
         (((int64_t)1 << DB_BITS) - 1) * (int64_t)ALPHA_B < 3 * (int64_t)Q,
         "b - agen must lie in (-q, 3q)");
