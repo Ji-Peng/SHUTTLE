@@ -258,6 +258,17 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
         1u ^ (((acc | (0u - acc)) >> 31) & 1u)); /* ct: no branch */
 }
 
+/* Constant-time byte non-zero check: returns 1 iff at least one byte in
+ * a[0..len) is non-zero, 0 iff all bytes are zero, without early exit. */
+static int ct_bytes_nonzero(const uint8_t *a, size_t len)
+{
+    uint32_t acc = 0;
+    size_t i;
+    for (i = 0; i < len; ++i)
+        acc |= (uint32_t)a[i];
+    return (int)ct_is_nonzero_u32(acc);
+}
+
 /* Set v to the constant polynomial "1" (coeff 0 = 1, all others 0).  This
  * is the leading slot of the full secret vector sk_full = [1, s, e']^T
  * (the "constant 1" of the spec), the multiplicative identity of R. */
@@ -686,8 +697,19 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * (0x01).  Uses the CURRENT kappa. */
         PROF_CTX(PC_GAUSS);
         {
+            int seed_ok;
             PROF_START(t_sy);
+            /* Zeroize seedY before derivation and abort if it remains
+             * all-zero, catching a zeroed buffer or skipped derivation. */
+            shuttle_zeroize(seedY, sizeof seedY);
             expand_signing_seeds(seedY, masterK, rnd, mu, kappa);
+            seed_ok = ct_bytes_nonzero(seedY, sizeof seedY);
+            SHUTTLE_CT_DECLASSIFY(&seed_ok, sizeof(seed_ok));
+            if (!seed_ok) {
+                PROF_STOP(PT_SAMPLE_Y, t_sy);
+                ret = -6;
+                goto cleanup;
+            }
 
             /* Step b: kappa++ AFTER use.  Both restart causes below
              * re-enter with kappa already advanced; there is NO reset. */

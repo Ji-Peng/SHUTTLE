@@ -816,6 +816,8 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
     _Static_assert((ESS_PRE_LEN % SHAKE256_RATE) + 4 < SHAKE256_RATE,
                    "ExpandSigningSeeds kappa must fit inside final block");
 
+    shuttle_zeroize(seedY0, SECRETSEEDBYTES);
+
     /* Prepare ExpandA broadcast header. */
     memset(hdr, 0, sizeof(hdr));
     hdr[0] = DS_EXPAND_A;

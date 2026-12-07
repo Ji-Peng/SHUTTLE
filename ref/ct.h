@@ -183,4 +183,11 @@ static inline unsigned int ct_clz80_msb_first(const uint8_t rho_a[10])
     return (unsigned int)(base + ct_clz32(word));
 }
 
+/* 1u iff x != 0, else 0u, hidden behind a value barrier. */
+static inline uint32_t ct_is_nonzero_u32(uint32_t x)
+{
+    uint32_t b = ((x | (0u - x)) >> 31) & 1u;
+    return ct_barrier_u32(b);
+}
+
 #endif /* SHUTTLE_CT_H */

@@ -305,6 +305,17 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
         1u ^ (((acc | (0u - acc)) >> 31) & 1u)); /* ct: no branch */
 }
 
+/* Constant-time byte non-zero check: returns 1 iff at least one byte in
+ * a[0..len) is non-zero, 0 iff all bytes are zero, without early exit. */
+static int ct_bytes_nonzero(const uint8_t *a, size_t len)
+{
+    uint32_t acc = 0;
+    size_t i;
+    for (i = 0; i < len; ++i)
+        acc |= (uint32_t)a[i];
+    return (int)ct_is_nonzero_u32(acc);
+}
+
 /* Set v to the constant polynomial "1" (coeff 0 = 1, all others 0).  This
  * is the leading slot of the full secret vector sk_full = [1, s, e']^T
  * (the "constant 1" of the spec), the multiplicative identity of R. */
@@ -672,6 +683,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
     PROF_CTX(PC_A);
     {
         PROF_START(t_ea);
+        shuttle_zeroize(sec.seedY, sizeof sec.seedY);
         expand_a_and_prehash((uint16_t *)agen, (uint16_t *)hAgen, seedA,
                              mu, sec.seedY, &sec.ess_base, tr, m, mlen,
                              sec.masterK, rnd);
@@ -800,11 +812,15 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
          * (0x01).  Uses the CURRENT kappa. */
         PROF_CTX(PC_GAUSS);
         {
+            int seed_ok;
             PROF_START(t_sy);
+            /* Zeroize seedY before each derivation and abort if it remains
+             * all-zero, catching a zeroed buffer or skipped derivation. */
 #if defined(SHUTTLE_SIGN_HYBRID9)
             if (iter > 0) {
                 keccak_state ess = sec.ess_base;
                 uint8_t kbuf[4];
+                shuttle_zeroize(sec.seedY, sizeof sec.seedY);
                 kbuf[0] = (uint8_t)(kappa & 0xFFu);
                 kbuf[1] = (uint8_t)((kappa >> 8) & 0xFFu);
                 kbuf[2] = (uint8_t)((kappa >> 16) & 0xFFu);
@@ -819,6 +835,7 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
             {
                 keccak_state ess = sec.ess_base;
                 uint8_t kbuf[4];
+                shuttle_zeroize(sec.seedY, sizeof sec.seedY);
                 kbuf[0] = (uint8_t)(kappa & 0xFFu);
                 kbuf[1] = (uint8_t)((kappa >> 8) & 0xFFu);
                 kbuf[2] = (uint8_t)((kappa >> 16) & 0xFFu);
@@ -829,8 +846,16 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                 shuttle_zeroize(&ess, sizeof ess);
             }
 #else
+            shuttle_zeroize(sec.seedY, sizeof sec.seedY);
             expand_signing_seeds(sec.seedY, sec.masterK, rnd, mu, kappa);
 #endif
+            seed_ok = ct_bytes_nonzero(sec.seedY, sizeof sec.seedY);
+            SHUTTLE_CT_DECLASSIFY(&seed_ok, sizeof(seed_ok));
+            if (!seed_ok) {
+                PROF_STOP(PT_SAMPLE_Y, t_sy);
+                ret = -6;
+                goto cleanup;
+            }
 
             /* Step b: kappa++ AFTER use.  Both restart causes below
              * re-enter with kappa already advanced; there is NO reset. */
@@ -849,8 +874,10 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         /* Pool exhaustion restarts the attempt and is public in runtime.
          */
         SHUTTLE_CT_DECLASSIFY(&exhausted, sizeof(exhausted));
-        if (exhausted)
+        if (exhausted) {
+            shuttle_zeroize(sec.seedY, sizeof sec.seedY);
             continue;
+        }
 
         /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
         compress_y(sec.yp, sec.y);
@@ -930,6 +957,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
       defined(__AVX512F__))
             irs_coins(sec.irs_coin, sec.seedY);
 #endif
+            /* Clear seedY once consumed so a retry cannot reuse it if the
+             * iter > 0 update branch is skipped. */
+            shuttle_zeroize(sec.seedY, sizeof sec.seedY);
 
             /* NOTE: passes y (uncompressed), NOT y'. */
             reject_sample(sec.irs_coin, sec.z_tilde, sec.y, &sec.c,
