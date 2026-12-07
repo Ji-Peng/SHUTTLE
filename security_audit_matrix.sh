@@ -14,6 +14,7 @@ cd "$(dirname "$0")"
 
 mkdir -p test
 FAULT_REPORT=test/fault_injection_matrix.txt
+MASK_FAULT_REPORT=test/mask_fault_matrix.txt
 PARSER_REPORT=test/parser_negative_matrix.txt
 MATRIX_REPORT=${SECURITY_AUDIT_REPORT:-test/security_audit_matrix.txt}
 BACKENDS=${SECURITY_AUDIT_BACKENDS:-ref avx2 avx512}
@@ -58,6 +59,8 @@ overall=PASS
 # what we assert; the real cap is SIGN_MAX_ITER=1000 in production).
 run_group 'fault injection matrix' test/security_fault_injection.c "$FAULT_REPORT" \
     -DSIGN_MAX_ITER=12 || overall=FAIL
+run_group 'mask fault matrix' test/test_mask_fault.c "$MASK_FAULT_REPORT" \
+    -DSHUTTLE_TEST_MASK_FAULT_HOOK -Wl,--wrap=sample_y || overall=FAIL
 run_group 'parser negative matrix' test/parser_negative.c "$PARSER_REPORT" || overall=FAIL
 
 {
@@ -66,8 +69,9 @@ run_group 'parser negative matrix' test/parser_negative.c "$PARSER_REPORT" || ov
     printf 'backends: %s\n' "$BACKENDS"
     printf 'modes: %s\n' "$MODES"
     printf 'fault_report: %s\n' "$FAULT_REPORT"
+    printf 'mask_fault_report: %s\n' "$MASK_FAULT_REPORT"
     printf 'parser_report: %s\n\n' "$PARSER_REPORT"
-    for report in "$FAULT_REPORT" "$PARSER_REPORT"; do
+    for report in "$FAULT_REPORT" "$MASK_FAULT_REPORT" "$PARSER_REPORT"; do
         printf '## %s\n' "$report"
         tail -n 8 "$report"
         printf '\n'

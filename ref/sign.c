@@ -105,6 +105,12 @@
 #include "test/prof.h" /* PROF_* probes -- all ((void)0) unless PROF_TIME/PROF_RAND */
 #include "zeroize.h"
 
+#ifdef SHUTTLE_TEST_MASK_FAULT_HOOK
+/* Test-only fault-injection hook invoked immediately after the initial
+ * mask gates succeed; never compiled into production or library builds. */
+void shuttle_test_post_mask_gate_hook(poly y[KVEC], poly yp[KVEC]);
+#endif
+
 /* Defensive cap on the retry loops.  IRS is rejection-free, so the only
  * aborts are the bounded-probability B_v restart and (rANS path)
  * sigEncode=bottom; the loop terminates with overwhelming probability in a
@@ -767,6 +773,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                 goto cleanup;
             }
         }
+#ifdef SHUTTLE_TEST_MASK_FAULT_HOOK
+        shuttle_test_post_mask_gate_hook(y, yp);
+#endif
 
         /* Steps e-g: commitment via the FULL matrix.  mat_mul_2q does
          *   bar_w = iNTT(A-hat o NTT(y')) mod q, then

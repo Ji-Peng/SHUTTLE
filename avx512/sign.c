@@ -109,6 +109,12 @@
 #include "test/prof.h" /* PROF_* probes -- all ((void)0) unless PROF_TIME/PROF_RAND */
 #include "zeroize.h"
 
+#ifdef SHUTTLE_TEST_MASK_FAULT_HOOK
+/* Test-only fault-injection hook invoked immediately after the initial
+ * mask gates succeed; never compiled into production or library builds. */
+void shuttle_test_post_mask_gate_hook(poly y[KVEC], poly yp[KVEC]);
+#endif
+
 #if defined(USE_AVX2_NTT) || defined(USE_AVX512_NTT)
 #    define SHUTTLE_SIGN_SIMD 1
 #    include "simd_red.h"
@@ -917,6 +923,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
                 goto cleanup;
             }
         }
+#ifdef SHUTTLE_TEST_MASK_FAULT_HOOK
+        shuttle_test_post_mask_gate_hook(sec.y, sec.yp);
+#endif
 
         /* Steps e-g: commitment via the FULL matrix.  mat_mul_2q does
          *   bar_w = iNTT(A-hat o NTT(y')) mod q, then
