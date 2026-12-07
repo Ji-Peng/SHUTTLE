@@ -266,6 +266,8 @@ static void hash_ch_and_irs(
     uint8_t *dig[SHAKE256_LANES];
     unsigned i;
 
+    _Static_assert(TREE_CV_BYTES <= SHAKE256_RATE,
+                   "HashCh leaf digest must fit one SHAKE256 block");
     _Static_assert(TREE_CH_CHUNK >= SHAKE256_RATE - 2,
                    "HashCh leaf chunk must fill at least block 0");
     _Static_assert((SECRETSEEDBYTES % 8) == 0 &&

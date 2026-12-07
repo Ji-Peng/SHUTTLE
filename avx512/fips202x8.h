@@ -92,6 +92,11 @@ void shake256x8(uint8_t *out0, uint8_t *out1, uint8_t *out2, uint8_t *out3,
                 const uint8_t *in5, const uint8_t *in6, const uint8_t *in7,
                 size_t inlen);
 
+/* Fused 8-way SHAKE256 for four HashCh leaves (lanes 0..3, digest length
+ * ch_diglen) and four IRS coin streams (lanes 4..7, irs_lane_bytes each).
+ * Preconditions (enforced at runtime via abort()):
+ *   ch_diglen <= SHAKE256_RATE, ch_chunk >= SHAKE256_RATE - 2,
+ *   (seed_y_len % 8) == 0, and 3 + seed_y_len < SHAKE256_RATE. */
 #define shake256_hash_ch_and_irs_x8 \
     FIPS202X8_NAMESPACE(shake256_hash_ch_and_irs_x8)
 void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],

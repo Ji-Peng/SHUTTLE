@@ -17,6 +17,7 @@
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "fips202.h"
@@ -567,8 +568,9 @@ static inline void extract_hi4_bytes(uint8_t *o0, uint8_t *o1, uint8_t *o2,
  * while lanes 4..7 compute the four IRS coin lanes
  *   SHAKE256(irs_tag || seed_y[0..seed_y_len) || LE16(i),
  *            irs_lane_bytes).
- * Caller guarantees ch_chunk >= SHAKE256_RATE - 2, (seed_y_len % 8) == 0,
- * and 3 + seed_y_len < SHAKE256_RATE. */
+ * Preconditions (enforced below via abort()):
+ *   ch_diglen <= SHAKE256_RATE, ch_chunk >= SHAKE256_RATE - 2,
+ *   (seed_y_len % 8) == 0, and 3 + seed_y_len < SHAKE256_RATE. */
 void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                                  size_t ch_diglen, uint8_t ch_leaf_tag,
                                  const uint8_t *ch_in, size_t ch_chunk,
@@ -576,10 +578,7 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                                  uint8_t irs_tag, const uint8_t *seed_y,
                                  size_t seed_y_len)
 {
-    struct {
-        keccakx8_state st;
-        uint8_t irs_blk[SHAKE256_RATE];
-    } s;
+    keccakx8_state st;
     const uint8_t *in0 = ch_in;
     const uint8_t *in1 = ch_in + ch_chunk;
     const uint8_t *in2 = ch_in + 2 * ch_chunk;
@@ -589,35 +588,50 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
     uint8_t *irs2 = irs_coins + 2 * irs_lane_bytes;
     uint8_t *irs3 = irs_coins + 3 * irs_lane_bytes;
     const __m512i zero = _mm512_setzero_si512();
-    const size_t irs_words = (seed_y_len >> 3) + 1;
+    const size_t seed_words = seed_y_len >> 3;
+    const size_t irs_words = seed_words + 1;
     size_t in_off, ch_rem, irs_off = 0, irs_rem = irs_lane_bytes;
     size_t w;
 
-    /* Broadcast-absorb IRS input block into lanes 4..7 (zero gather). */
-    memset(s.irs_blk, 0, irs_words * 8);
-    s.irs_blk[0] = irs_tag;
-    memcpy(s.irs_blk + 1, seed_y, seed_y_len);
-    s.irs_blk[3 + seed_y_len] = 0x1Fu;
-    for (w = 0; w < irs_words; ++w) {
-        s.st.s[w] = _mm512_maskz_set1_epi64(
-            0xF0u, (long long)load_le64_u(s.irs_blk + 8 * w));
+    if (ch_diglen > SHAKE256_RATE || ch_chunk < SHAKE256_RATE - 2 ||
+        (seed_y_len & 7u) != 0 || 3 + seed_y_len >= SHAKE256_RATE) {
+        abort();
     }
-    s.st.s[seed_y_len >> 3] =
-        _mm512_or_si512(s.st.s[seed_y_len >> 3],
-                        _mm512_set_epi64(3LL << 8, 2LL << 8, 1LL << 8, 0LL,
-                                         0LL, 0LL, 0LL, 0LL));
+
+    /* Broadcast-absorb IRS input block (irs_tag || seed_y || LE16(i) ||
+     * 0x1F) directly into lanes 4..7 without a staging buffer or gather.
+     */
+    if (seed_words == 0) {
+        st.s[0] = _mm512_maskz_set1_epi64(
+            0xF0u,
+            (long long)((uint64_t)irs_tag | (UINT64_C(0x1F) << 24)));
+    } else {
+        st.s[0] = _mm512_maskz_set1_epi64(
+            0xF0u,
+            (long long)((uint64_t)irs_tag | (load_le64_u(seed_y) << 8)));
+        for (w = 1; w < seed_words; ++w) {
+            st.s[w] = _mm512_maskz_set1_epi64(
+                0xF0u, (long long)load_le64_u(seed_y + 8 * w - 1));
+        }
+        st.s[seed_words] = _mm512_maskz_set1_epi64(
+            0xF0u, (long long)((uint64_t)seed_y[seed_y_len - 1] |
+                               (UINT64_C(0x1F) << 24)));
+    }
+    st.s[seed_words] = _mm512_or_si512(
+        st.s[seed_words], _mm512_set_epi64(3LL << 8, 2LL << 8, 1LL << 8,
+                                           0LL, 0LL, 0LL, 0LL, 0LL));
     for (w = irs_words; w < SHAKE256_RATE / 8 - 1; ++w)
-        s.st.s[w] = zero;
+        st.s[w] = zero;
     if (irs_words == SHAKE256_RATE / 8) {
-        s.st.s[SHAKE256_RATE / 8 - 1] = _mm512_or_si512(
-            s.st.s[SHAKE256_RATE / 8 - 1],
+        st.s[SHAKE256_RATE / 8 - 1] = _mm512_or_si512(
+            st.s[SHAKE256_RATE / 8 - 1],
             _mm512_maskz_set1_epi64(0xF0u, (long long)(1ULL << 63)));
     } else {
-        s.st.s[SHAKE256_RATE / 8 - 1] =
+        st.s[SHAKE256_RATE / 8 - 1] =
             _mm512_maskz_set1_epi64(0xF0u, (long long)(1ULL << 63));
     }
     for (w = SHAKE256_RATE / 8; w < 25; ++w)
-        s.st.s[w] = zero;
+        st.s[w] = zero;
 
     /* Block 0 of HashCh leaves (2-byte prefix + first 134 B of each
      * chunk). */
@@ -629,21 +643,21 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
             (uint64_t)ch_leaf_tag | (2ULL << 8) | (load_le64_u(in2) << 16);
         uint64_t v3 =
             (uint64_t)ch_leaf_tag | (3ULL << 8) | (load_le64_u(in3) << 16);
-        s.st.s[0] = _mm512_xor_si512(
-            s.st.s[0], _mm512_zextsi256_si512(_mm256_set_epi64x(
-                           (long long)v3, (long long)v2, (long long)v1,
-                           (long long)v0)));
+        st.s[0] = _mm512_xor_si512(
+            st.s[0], _mm512_zextsi256_si512(
+                         _mm256_set_epi64x((long long)v3, (long long)v2,
+                                           (long long)v1, (long long)v0)));
     }
     for (w = 1; w < SHAKE256_RATE / 8; w += 4) {
-        absorb_lo4_4words(s.st.s, w, in0 + 8 * w - 2, in1 + 8 * w - 2,
+        absorb_lo4_4words(st.s, w, in0 + 8 * w - 2, in1 + 8 * w - 2,
                           in2 + 8 * w - 2, in3 + 8 * w - 2);
     }
-    KeccakF1600_StatePermute8x(s.st.s);
+    KeccakF1600_StatePermute8x(st.s);
     if (irs_rem) {
         size_t take =
             irs_rem < SHAKE256_RATE ? irs_rem : (size_t)SHAKE256_RATE;
         extract_hi4_bytes(irs0 + irs_off, irs1 + irs_off, irs2 + irs_off,
-                          irs3 + irs_off, take, s.st.s);
+                          irs3 + irs_off, take, st.s);
         irs_off += take;
         irs_rem -= take;
     }
@@ -654,7 +668,7 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
     /* Remaining full absorb blocks of HashCh leaves. */
     while (ch_rem >= SHAKE256_RATE) {
         for (w = 0; w < 16; w += 4) {
-            absorb_lo4_4words(s.st.s, w, in0 + in_off + 8 * w,
+            absorb_lo4_4words(st.s, w, in0 + in_off + 8 * w,
                               in1 + in_off + 8 * w, in2 + in_off + 8 * w,
                               in3 + in_off + 8 * w);
         }
@@ -664,16 +678,15 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                 (long long)load_le64_u(in2 + in_off + 128),
                 (long long)load_le64_u(in1 + in_off + 128),
                 (long long)load_le64_u(in0 + in_off + 128));
-            s.st.s[16] =
-                _mm512_xor_si512(s.st.s[16], _mm512_zextsi256_si512(v));
+            st.s[16] =
+                _mm512_xor_si512(st.s[16], _mm512_zextsi256_si512(v));
         }
-        KeccakF1600_StatePermute8x(s.st.s);
+        KeccakF1600_StatePermute8x(st.s);
         if (irs_rem) {
             size_t take =
                 irs_rem < SHAKE256_RATE ? irs_rem : (size_t)SHAKE256_RATE;
             extract_hi4_bytes(irs0 + irs_off, irs1 + irs_off,
-                              irs2 + irs_off, irs3 + irs_off, take,
-                              s.st.s);
+                              irs2 + irs_off, irs3 + irs_off, take, st.s);
             irs_off += take;
             irs_rem -= take;
         }
@@ -689,7 +702,7 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
         uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
         w = 0;
         for (; w + 4 <= nwords; w += 4) {
-            absorb_lo4_4words(s.st.s, w, in0 + in_off + 8 * w,
+            absorb_lo4_4words(st.s, w, in0 + in_off + 8 * w,
                               in1 + in_off + 8 * w, in2 + in_off + 8 * w,
                               in3 + in_off + 8 * w);
         }
@@ -699,8 +712,7 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
                 (long long)load_le64_u(in2 + in_off + 8 * w),
                 (long long)load_le64_u(in1 + in_off + 8 * w),
                 (long long)load_le64_u(in0 + in_off + 8 * w));
-            s.st.s[w] =
-                _mm512_xor_si512(s.st.s[w], _mm512_zextsi256_si512(v));
+            st.s[w] = _mm512_xor_si512(st.s[w], _mm512_zextsi256_si512(v));
         }
         if (tail) {
             memcpy(&t0, in0 + in_off + 8 * nwords, tail);
@@ -713,22 +725,22 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
             __m256i v = _mm256_set_epi64x(
                 (long long)(t3 | pad), (long long)(t2 | pad),
                 (long long)(t1 | pad), (long long)(t0 | pad));
-            s.st.s[nwords] = _mm512_xor_si512(s.st.s[nwords],
-                                              _mm512_zextsi256_si512(v));
+            st.s[nwords] =
+                _mm512_xor_si512(st.s[nwords], _mm512_zextsi256_si512(v));
         }
-        s.st.s[SHAKE256_RATE / 8 - 1] = _mm512_xor_si512(
-            s.st.s[SHAKE256_RATE / 8 - 1],
+        st.s[SHAKE256_RATE / 8 - 1] = _mm512_xor_si512(
+            st.s[SHAKE256_RATE / 8 - 1],
             _mm512_zextsi256_si512(
                 _mm256_set1_epi64x((long long)(1ULL << 63))));
     }
-    KeccakF1600_StatePermute8x(s.st.s);
+    KeccakF1600_StatePermute8x(st.s);
     extract_lo4_bytes(ch_dig[0], ch_dig[1], ch_dig[2], ch_dig[3],
-                      ch_diglen, s.st.s);
+                      ch_diglen, st.s);
     if (irs_rem) {
         size_t take =
             irs_rem < SHAKE256_RATE ? irs_rem : (size_t)SHAKE256_RATE;
         extract_hi4_bytes(irs0 + irs_off, irs1 + irs_off, irs2 + irs_off,
-                          irs3 + irs_off, take, s.st.s);
+                          irs3 + irs_off, take, st.s);
         irs_off += take;
         irs_rem -= take;
     }
@@ -736,12 +748,12 @@ void shake256_hash_ch_and_irs_x8(uint8_t *const ch_dig[4],
     while (irs_rem) {
         size_t take =
             irs_rem < SHAKE256_RATE ? irs_rem : (size_t)SHAKE256_RATE;
-        KeccakF1600_StatePermute8x(s.st.s);
+        KeccakF1600_StatePermute8x(st.s);
         extract_hi4_bytes(irs0 + irs_off, irs1 + irs_off, irs2 + irs_off,
-                          irs3 + irs_off, take, s.st.s);
+                          irs3 + irs_off, take, st.s);
         irs_off += take;
         irs_rem -= take;
     }
 
-    shuttle_zeroize(&s, sizeof s);
+    shuttle_zeroize(&st, sizeof st);
 }
