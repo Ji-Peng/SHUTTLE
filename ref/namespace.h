@@ -227,6 +227,7 @@
 #    define recon_comY0p SHUTTLE_NAMESPACE(recon_comY0p)
 #    define poly_array_sqnorm SHUTTLE_NAMESPACE(poly_array_sqnorm)
 #    define keygen_norm_ok SHUTTLE_NAMESPACE(keygen_norm_ok)
+#    define mask_zero_ok SHUTTLE_NAMESPACE(mask_zero_ok)
 #    define mask_norm_ok SHUTTLE_NAMESPACE(mask_norm_ok)
 #    define response_norm_ok SHUTTLE_NAMESPACE(response_norm_ok)
 

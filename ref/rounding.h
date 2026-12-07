@@ -275,11 +275,19 @@ int64_t poly_array_sqnorm(const poly *v, unsigned int len);
  * STRETCHED vector (alpha_1*1, alpha_s*s, alpha_e*e'), KVEC long. */
 int keygen_norm_ok(const poly stretched[KVEC]);
 
+/* Sign per-polynomial uncompressed-mask zero-count gate: returns 1 iff
+ * every polynomial of the uncompressed Gaussian mask y has at most
+ * BY{0,S,E}_POLY_Z_MAX zero coefficients (inclusive).  Honest masks fail
+ * with probability <= 2^-136 per polynomial (combined with mask_norm_ok,
+ * union <= 2^-130 across all KVEC polynomials); failure indicates a
+ * truncated or zeroed mask and must abort signing without restarting. */
+int mask_zero_ok(const poly y[KVEC]);
+
 /* Sign per-polynomial mask lower-norm gate: returns 1 iff every polynomial
  * of y' = CompressY(y) satisfies ||y'_j||^2 >= BY{0,S,E}_POLY_LOW_SQ
- * (inclusive).  Honest masks fail with probability <= 2^-128; failure
- * indicates a faulted/truncated mask and must abort signing without
- * restarting. */
+ * (inclusive).  Honest masks fail with probability <= 2^-133 per
+ * polynomial; failure indicates a faulted/truncated mask and must abort
+ * signing without restarting. */
 int mask_norm_ok(const poly yp[KVEC]);
 
 /* Sign/Verify gate: returns 1 iff ||(z1, z2')||^2 <= BV_SQ.  z1 is Z1LEN

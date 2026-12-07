@@ -399,4 +399,27 @@ static inline int64_t simd_sign_hint_z2p_poly(
     return simd_hsum_epi64(acc);
 }
 
+/* Branchless exact count of zero int32 coefficients over n (multiple of 8)
+ * slots.  vpcmpeqd yields -1 on zero lanes and 0 otherwise, so subtracting
+ * the mask increments the per-lane counter by 1 on each zero coefficient.
+ */
+static inline uint32_t simd_poly_zero_count(const int32_t *a,
+                                            unsigned int n)
+{
+    const __m256i vz = _mm256_setzero_si256();
+    __m256i acc = _mm256_setzero_si256();
+    unsigned int k;
+    for (k = 0; k < n; k += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)&a[k]);
+        acc = _mm256_sub_epi32(acc, _mm256_cmpeq_epi32(v, vz));
+    }
+    {
+        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc),
+                                  _mm256_extracti128_si256(acc, 1));
+        s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+        s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+        return (uint32_t)_mm_cvtsi128_si32(s);
+    }
+}
+
 #endif /* SHUTTLE_SIMD_RED_H */

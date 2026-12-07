@@ -389,4 +389,21 @@ static inline int64_t simd_sign_sqnorm_z1(const poly *z1)
     return _mm512_reduce_add_epi64(acc);
 }
 
+/* Branchless exact count of zero int32 coefficients over n (multiple of
+ * 16) slots using masked 16-lane increments. */
+static inline uint32_t simd_poly_zero_count(const int32_t *a,
+                                            unsigned int n)
+{
+    const __m512i vz = _mm512_setzero_si512();
+    const __m512i vone = _mm512_set1_epi32(1);
+    __m512i acc = _mm512_setzero_si512();
+    unsigned int k;
+    for (k = 0; k < n; k += 16) {
+        __m512i v = _mm512_loadu_si512((const void *)&a[k]);
+        __mmask16 m = _mm512_cmpeq_epi32_mask(v, vz);
+        acc = _mm512_mask_add_epi32(acc, m, acc, vone);
+    }
+    return (uint32_t)_mm512_reduce_add_epi32(acc);
+}
+
 #endif /* SHUTTLE_SIMD_RED_H */

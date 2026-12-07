@@ -793,6 +793,49 @@ static int test_norm(void)
         }
     }
 
+    /* mask_zero_ok: boundary at BY{0,S,E}_POLY_Z_MAX zeros per poly. */
+    {
+        poly v[KVEC];
+        int j;
+        unsigned k;
+        memset(v, 0, sizeof(v));
+        if (mask_zero_ok(v)) {
+            printf("  [mz] all-zero mask accepted\n");
+            fails++;
+        }
+        for (j = 0; j < KVEC; ++j)
+            for (k = 0; k < N; ++k)
+                v[j].coeffs[k] = (k & 1u) ? -17 : 23;
+        if (!mask_zero_ok(v)) {
+            printf("  [mz] zero-free mask rejected\n");
+            fails++;
+        }
+        for (j = 0; j < KVEC; ++j) {
+            unsigned cap =
+                (j == 0) ? (unsigned)BY0_POLY_Z_MAX
+                         : ((j < 1 + ELL) ? (unsigned)BYS_POLY_Z_MAX
+                                          : (unsigned)BYE_POLY_Z_MAX);
+            for (k = 0; k < cap; ++k)
+                v[j].coeffs[k] = 0;
+        }
+        if (!mask_zero_ok(v)) {
+            printf("  [mz] exact BY*_POLY_Z_MAX zeros rejected\n");
+            fails++;
+        }
+        for (j = 0; j < KVEC; ++j) {
+            unsigned cap =
+                (j == 0) ? (unsigned)BY0_POLY_Z_MAX
+                         : ((j < 1 + ELL) ? (unsigned)BYS_POLY_Z_MAX
+                                          : (unsigned)BYE_POLY_Z_MAX);
+            v[j].coeffs[cap] = 0;
+            if (mask_zero_ok(v)) {
+                printf("  [mz] poly %d at Z_MAX+1 accepted\n", j);
+                fails++;
+            }
+            v[j].coeffs[cap] = -99;
+        }
+    }
+
     /* response_norm_ok: boundary at BV_SQ.  Split target across z1 (Z1LEN)
      * and z2' (EM). */
     {

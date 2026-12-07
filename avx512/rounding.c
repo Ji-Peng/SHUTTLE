@@ -1092,6 +1092,37 @@ int keygen_norm_ok(const poly stretched[KVEC])
     return ge_lo & le_hi;
 }
 
+static uint32_t poly_zero_count(const poly *a)
+{
+#ifdef SHUTTLE_ROUNDING_SIMD
+    return simd_poly_zero_count(a->coeffs, N);
+#else
+    uint32_t zcnt = 0;
+    unsigned int i;
+    for (i = 0; i < N; ++i)
+        zcnt += 1u ^ ct_is_nonzero_u32((uint32_t)a->coeffs[i]);
+    return zcnt;
+#endif
+}
+
+int mask_zero_ok(const poly y[KVEC])
+{
+    /* Per-polynomial uncompressed-mask zero-count gate: accept iff
+     *   zeros(y[0]) <= BY0_POLY_Z_MAX,
+     *   zeros(y[j]) <= BYS_POLY_Z_MAX  for 1 <= j <= ELL,
+     *   zeros(y[j]) <= BYE_POLY_Z_MAX  for 1 + ELL <= j < KVEC.
+     * Every count lies in [0, N] with N <= 1024, so unsigned subtraction
+     * (cap - zcnt) sets bit 31 iff zcnt > cap; ORing the borrow words
+     * rejects without branching if any polynomial exceeds its cap. */
+    uint32_t bad = (uint32_t)BY0_POLY_Z_MAX - poly_zero_count(&y[0]);
+    int j;
+    for (j = 1; j < 1 + ELL; ++j)
+        bad |= (uint32_t)BYS_POLY_Z_MAX - poly_zero_count(&y[j]);
+    for (j = 1 + ELL; j < KVEC; ++j)
+        bad |= (uint32_t)BYE_POLY_Z_MAX - poly_zero_count(&y[j]);
+    return (int)(1u ^ (ct_barrier_u32(bad >> 31) & 1u));
+}
+
 int mask_norm_ok(const poly yp[KVEC])
 {
     /* Per-polynomial mask lower-norm gate: accept iff

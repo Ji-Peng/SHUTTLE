@@ -795,12 +795,15 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
         compress_y(sec.yp, sec.y);
 
-        /* Per-polynomial mask lower-norm gate (honest failure probability
-         * <= 2^-128 across all KVEC polynomials).  A failure indicates a
-         * faulted or truncated mask; wipe all secrets and abort without
-         * restarting. */
+        /* Per-polynomial uncompressed zero-count and compressed lower-norm
+         * mask gates (combined honest failure probability <= 2^-130 across
+         * all KVEC polynomials).  A failure indicates a faulted or
+         * truncated mask; wipe all secrets and abort without restarting.
+         */
         {
-            int ok = mask_norm_ok(sec.yp);
+            int zok = mask_zero_ok(sec.y);
+            int nok = mask_norm_ok(sec.yp);
+            int ok = zok & nok;
             SHUTTLE_CT_DECLASSIFY(&ok, sizeof(ok));
             if (!ok) {
                 ret = -6;
