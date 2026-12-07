@@ -648,9 +648,9 @@ def emit_asm(fwd_path):
         L += store_block(b)
 
     # level 1 GS (len=128, cross-block), then level 0 GS (len=256) with
-    # final scaling folded in.  The old version stored level-0 outputs and then
-    # made a second full memory pass for *1/n; processing 4 YMM-pairs at a time
-    # lets the 8 outputs fit in ymm4..ymm11 before scaling and storing.
+    # final scaling folded in: processing 4 YMM-pairs at a time lets the 8
+    # outputs fit in ymm4..ymm11, so they are scaled by 1/n before the store
+    # instead of in a second memory pass.
     L += ["",
           "/* --- level 1 (len=128): cross-BLOCK GS (B0<->B1,B2<->B3) --- */"]
     for pi, (b0, b1) in enumerate(L1_PAIRS):

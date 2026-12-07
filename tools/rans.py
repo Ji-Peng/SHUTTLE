@@ -5,7 +5,7 @@ GOLDEN reference the C ref/rans.c must match byte-for-byte; it is also the
 KAT oracle seed.
 
 Engine: 32-bit state x, L = 2^23 renorm lower bound, 8-bit renormalization,
-parameterized prob_bits (10 legacy / 12 b3; each frequency table sums to
+parameterized prob_bits (12 for every table; each frequency table sums to
 M = 2^prob_bits), RANS_N = 2 interleaved streams.  The merged symbol stream
 is (Q0[.], Qs[.], h[.]) in logical order; symbol t is coded on rANS state
 t % RANS_N.  Encode pushes in REVERSE t (so decode pulls forward t); flush
