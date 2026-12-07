@@ -265,8 +265,16 @@ class Rounding:
         return self.p["BK_LOW_SQ"] <= nsq <= self.p["BK_SQ"]
 
     def mask_norm_ok(self, yp):
-        nsq = sum(self._poly_sqnorm(p) for p in yp)
-        return nsq >= self.p["BY_LOW_SQ"]
+        ell = self.p["ELL"]
+        if self._poly_sqnorm(yp[0]) < self.p["BY0_POLY_LOW_SQ"]:
+            return False
+        for j in range(1, 1 + ell):
+            if self._poly_sqnorm(yp[j]) < self.p["BYS_POLY_LOW_SQ"]:
+                return False
+        for j in range(1 + ell, self.p["KVEC"]):
+            if self._poly_sqnorm(yp[j]) < self.p["BYE_POLY_LOW_SQ"]:
+                return False
+        return True
 
     def response_norm_ok(self, z1, z2p):
         nsq = sum(self._poly_sqnorm(p) for p in z1)

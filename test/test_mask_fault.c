@@ -1,6 +1,6 @@
 /*
  * test_mask_fault.c -- linker --wrap fault-injection regression test for
- * the compressed-mask lower-norm gate (||y'||^2 >= BY_LOW_SQ).
+ * the per-polynomial compressed-mask lower-norm gate.
  *
  * Wraps `sample_y` (using -Wl,--wrap=<namespaced sample_y>) to zero out
  * trailing coefficients [g_keep..N) of every mask polynomial, simulating a
@@ -32,6 +32,7 @@ int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
 #define WRAP(x) WRAP_(x)
 
 static int g_keep = -1;
+static int g_zero_poly = -1;
 static int g_sample_y_calls = 0;
 
 int REAL(sample_y)(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES]);
@@ -47,6 +48,8 @@ int WRAP(sample_y)(poly y[KVEC], const uint8_t seedY[SECRETSEEDBYTES])
             for (k = (unsigned)g_keep; k < N; ++k)
                 y[i].coeffs[k] = 0;
     }
+    if (g_zero_poly >= 0 && g_zero_poly < KVEC)
+        memset(&y[g_zero_poly], 0, sizeof(y[0]));
     return r;
 }
 
@@ -106,6 +109,24 @@ int main(void)
             fails++;
         }
     }
+    g_keep = -1;
+
+    /* (3) Zeroing any single mask polynomial (including y[0] alone) must
+     * also abort immediately with rc == -6 on the first attempt. */
+    for (i = 0; i < KVEC; ++i) {
+        int rc;
+        g_zero_poly = (int)i;
+        g_sample_y_calls = 0;
+        siglen = 999999;
+        rc = crypto_sign_signature_rnd(sig, &siglen, msg, sizeof msg - 1,
+                                       sk, rnd);
+        if (rc != -6 || g_sample_y_calls != 1) {
+            printf("FAIL: mode=%d zero_poly=%u rc=%d calls=%d\n",
+                   SHUTTLE_MODE, i, rc, g_sample_y_calls);
+            fails++;
+        }
+    }
+    g_zero_poly = -1;
 
     printf("test_mask_fault (mode=%d): %s (fails=%d)\n", SHUTTLE_MODE,
            fails ? "FAIL" : "PASS", fails);

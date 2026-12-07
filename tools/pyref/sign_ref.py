@@ -308,7 +308,7 @@ class Shuttle:
                 continue                                 # restart, kappa++
             yp = self.rnd.compress_y(y)
             if not self.rnd.mask_norm_ok(yp):
-                raise ValueError("mask norm below BY_LOW_SQ")
+                raise ValueError("mask norm below per-polynomial floor")
             comY = self.rnd.mat_mul_2q(yp, bhat, Ahat)
             comY_0 = [[self.rnd.lsb_coeff(comY[j][k]) for k in range(n)]
                       for j in range(EM)]

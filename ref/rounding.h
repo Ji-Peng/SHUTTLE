@@ -273,10 +273,11 @@ int64_t poly_array_sqnorm(const poly *v, unsigned int len);
  * STRETCHED vector (alpha_1*1, alpha_s*s, alpha_e*e'), KVEC long. */
 int keygen_norm_ok(const poly stretched[KVEC]);
 
-/* Sign mask lower-norm gate: returns 1 iff ||y'||^2 >= BY_LOW_SQ
- * (inclusive).  Input is the compressed mask y' = CompressY(y), KVEC
- * long.  Honest masks fail with probability <= 2^-128; failure indicates
- * a faulted/truncated mask and must abort signing without restarting. */
+/* Sign per-polynomial mask lower-norm gate: returns 1 iff every polynomial
+ * of y' = CompressY(y) satisfies ||y'_j||^2 >= BY{0,S,E}_POLY_LOW_SQ
+ * (inclusive).  Honest masks fail with probability <= 2^-128; failure
+ * indicates a faulted/truncated mask and must abort signing without
+ * restarting. */
 int mask_norm_ok(const poly yp[KVEC]);
 
 /* Sign/Verify gate: returns 1 iff ||(z1, z2')||^2 <= BV_SQ.  z1 is Z1LEN

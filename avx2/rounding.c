@@ -1420,12 +1420,23 @@ int keygen_norm_ok(const poly stretched[KVEC])
 
 int mask_norm_ok(const poly yp[KVEC])
 {
-    int64_t nsq = poly_array_sqnorm(yp, (unsigned)KVEC);
-    /* Mask lower-norm gate: accept iff ||y'||^2 >= BY_LOW_SQ.
-     * Both nsq >= 0 and BY_LOW_SQ > 0 are well below 2^62, so unsigned
-     * subtraction sets bit 63 iff nsq < BY_LOW_SQ. */
-    uint64_t diff = (uint64_t)nsq - (uint64_t)BY_LOW_SQ;
-    return (int)(1u ^ (ct_barrier_u32((uint32_t)(diff >> 63)) & 1u));
+    /* Per-polynomial mask lower-norm gate: accept iff
+     *   ||yp[0]||^2 >= BY0_POLY_LOW_SQ,
+     *   ||yp[j]||^2 >= BYS_POLY_LOW_SQ  for 1 <= j <= ELL,
+     *   ||yp[j]||^2 >= BYE_POLY_LOW_SQ  for 1 + ELL <= j < KVEC.
+     * Every polynomial's squared norm is >= 0 and well below 2^62, so
+     * unsigned subtraction sets bit 63 iff nsq < threshold; ORing the
+     * borrow words rejects without branching if any polynomial falls
+     * short.
+     */
+    uint64_t bad =
+        (uint64_t)poly_sqnorm(&yp[0]) - (uint64_t)BY0_POLY_LOW_SQ;
+    int j;
+    for (j = 1; j < 1 + ELL; ++j)
+        bad |= (uint64_t)poly_sqnorm(&yp[j]) - (uint64_t)BYS_POLY_LOW_SQ;
+    for (j = 1 + ELL; j < KVEC; ++j)
+        bad |= (uint64_t)poly_sqnorm(&yp[j]) - (uint64_t)BYE_POLY_LOW_SQ;
+    return (int)(1u ^ (ct_barrier_u32((uint32_t)(bad >> 63)) & 1u));
 }
 
 int response_norm_ok(const poly z1[Z1LEN], const poly z2p[EM])

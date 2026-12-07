@@ -1,10 +1,13 @@
 gen_bounds.py -- SHUTTLE exact integer squared-norm thresholds
 
 Inclusive-gate rounding rule:
-  BK_SQ     = floor(B_k^2)    (KeyGen upper, '<='  on B_k)
-  BK_LOW_SQ = ceil(B_k'^2)    (KeyGen lower, '>='  on B_k')
-  BV_SQ     = floor(B_v^2)    (Sign+Verify, '<='  on B_v, SHARED)
-  BY_LOW_SQ = Chernoff lower bound on ||y'||^2 (honest Pr <= 2^-130 < 2^-128)
+  BK_SQ           = floor(B_k^2)    (KeyGen upper, '<='  on B_k)
+  BK_LOW_SQ       = ceil(B_k'^2)    (KeyGen lower, '>='  on B_k')
+  BV_SQ           = floor(B_v^2)    (Sign+Verify, '<='  on B_v, SHARED)
+  BY0_POLY_LOW_SQ = Chernoff floor on ||y'_0||^2       (Pr <= 2^-133)
+  BYS_POLY_LOW_SQ = Chernoff floor on ||y'_{s,i}||^2   (Pr <= 2^-133)
+  BYE_POLY_LOW_SQ = Chernoff floor on ||y'_{e,i}||^2   (Pr <= 2^-133)
+  (union over KVEC <= 7 polys <= 2^-130 < 2^-128)
 
 === SHUTTLE-128 ===
   B_k  = 295.96    B_k^2  = 87592.3216
@@ -13,8 +16,11 @@ Inclusive-gate rounding rule:
     -> BK_LOW_SQ = ceil(B_k'^2)  = 84100   (accept iff nsq >= BK_LOW_SQ)
   B_v  = 7564.99    B_v^2  = 57229073.7001
     -> BV_SQ     = floor(B_v^2)  = 57229073   (Sign+Verify, accept iff nsq <= BV_SQ)
-  Mask y' (r=825, |y|<=9471, E[||y'||^2]=29094967.21):
-    -> BY_LOW_SQ = 16501514   (t*=1.795484743977e-05, log2_bound=-130.0000)
+  Per-poly mask floors (r=825, |y|<=9471, n=256, ell=3, m=3):
+    y'_0   (alpha_1=97, E=18539.77) -> BY0_POLY_LOW_SQ = 4152   (t*=2.392221781312e-02, log2_bound=-133.010348)
+    y'_s,i (alpha_s=8, E=2722522.00) -> BYS_POLY_LOW_SQ = 609755   (t*=1.629050321599e-04, log2_bound=-133.000078)
+    y'_e,i (alpha_e=5, E=6969620.48) -> BYE_POLY_LOW_SQ = 1560965   (t*=6.363510541822e-05, log2_bound=-133.000058)
+    union over 7 polys: log2_bound = -130.194177 (<= -130)
 
 === SHUTTLE-256 ===
   B_k  = 297.34    B_k^2  = 88411.0756
@@ -23,8 +29,11 @@ Inclusive-gate rounding rule:
     -> BK_LOW_SQ = ceil(B_k'^2)  = 85264   (accept iff nsq >= BK_LOW_SQ)
   B_v  = 10260.51    B_v^2  = 105278065.4601
     -> BV_SQ     = floor(B_v^2)  = 105278065   (Sign+Verify, accept iff nsq <= BV_SQ)
-  Mask y' (r=825, |y|<=9471, E[||y'||^2]=65040913.77):
-    -> BY_LOW_SQ = 41524851   (t*=9.230389856748e-06, log2_bound=-130.0000)
+  Per-poly mask floors (r=825, |y|<=9471, n=512, ell=3, m=2):
+    y'_0   (alpha_1=49, E=145182.17) -> BY0_POLY_LOW_SQ = 54072   (t*=2.971098872017e-03, log2_bound=-133.001345)
+    y'_s,i (alpha_s=7, E=7111878.53) -> BYS_POLY_LOW_SQ = 2648780   (t*=6.065213215905e-05, log2_bound=-133.000050)
+    y'_e,i (alpha_e=4, E=21780048.00) -> BYE_POLY_LOW_SQ = 8111860   (t*=1.980485059256e-05, log2_bound=-133.000020)
+    union over 6 polys: log2_bound = -130.415293 (<= -130)
 
 === SHUTTLE-512 ===
   B_k  = 293.30    B_k^2  = 86024.8900
@@ -33,6 +42,9 @@ Inclusive-gate rounding rule:
     -> BK_LOW_SQ = ceil(B_k'^2)  = 84100   (accept iff nsq >= BK_LOW_SQ)
   B_v  = 22939.62    B_v^2  = 526226165.7444
     -> BV_SQ     = floor(B_v^2)  = 526226165   (Sign+Verify, accept iff nsq <= BV_SQ)
-  Mask y' (r=825, |y|<=9471, E[||y'||^2]=285606592.85):
-    -> BY_LOW_SQ = 214220815   (t*=2.808859979239e-06, log2_bound=-130.0000)
+  Per-poly mask floors (r=825, |y|<=9471, n=1024, ell=3, m=2):
+    y'_0   (alpha_1=123, E=46153.14) -> BY0_POLY_LOW_SQ = 23697   (t*=1.051244750032e-02, log2_bound=-133.002862)
+    y'_s,i (alpha_s=4, E=43560096.00) -> BYS_POLY_LOW_SQ = 22365784   (t*=1.113823290449e-05, log2_bound=-133.000014)
+    y'_e,i (alpha_e=3, E=77440075.85) -> BYE_POLY_LOW_SQ = 39761346   (t*=6.265263679725e-06, log2_bound=-133.000006)
+    union over 6 polys: log2_bound = -130.415523 (<= -130)
 

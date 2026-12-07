@@ -750,33 +750,46 @@ static int test_norm(void)
         }
     }
 
-    /* mask_norm_ok: lower bound BY_LOW_SQ inclusivity and zero/small
-     * mask rejection. */
+    /* mask_norm_ok: per-polynomial lower bounds BY{0,S,E}_POLY_LOW_SQ
+     * inclusivity and single-polynomial shortfall/zero rejection. */
     {
         poly v[KVEC];
+        int j;
         /* all-zero mask : reject */
         memset(v, 0, sizeof(v));
         if (mask_norm_ok(v)) {
             printf("  [mn] zero mask accepted\n");
             fails++;
         }
-        /* nsq == BY_LOW_SQ : accept */
-        set_sqnorm(v, KVEC, BY_LOW_SQ);
-        if (poly_array_sqnorm(v, KVEC) != BY_LOW_SQ) {
-            printf("  [mn] set_sqnorm failed to reach BY_LOW_SQ\n");
-            fails++;
-        } else if (!mask_norm_ok(v)) {
-            printf("  [mn] nsq==BY_LOW_SQ rejected\n");
+        /* every polynomial at its exact floor : accept */
+        set_sqnorm(&v[0], 1, BY0_POLY_LOW_SQ);
+        for (j = 1; j < 1 + ELL; ++j)
+            set_sqnorm(&v[j], 1, BYS_POLY_LOW_SQ);
+        for (j = 1 + ELL; j < KVEC; ++j)
+            set_sqnorm(&v[j], 1, BYE_POLY_LOW_SQ);
+        if (!mask_norm_ok(v)) {
+            printf("  [mn] exact per-poly floors rejected\n");
             fails++;
         }
-        /* nsq == BY_LOW_SQ - 1 : reject */
-        set_sqnorm(v, KVEC, BY_LOW_SQ - 1);
-        if (poly_array_sqnorm(v, KVEC) != BY_LOW_SQ - 1) {
-            printf("  [mn] set_sqnorm failed to reach BY_LOW_SQ-1\n");
-            fails++;
-        } else if (mask_norm_ok(v)) {
-            printf("  [mn] nsq==BY_LOW_SQ-1 accepted\n");
-            fails++;
+        /* any single polynomial at floor - 1 (or zero) : reject */
+        for (j = 0; j < KVEC; ++j) {
+            int64_t thr = (j == 0) ? BY0_POLY_LOW_SQ
+                                   : ((j < 1 + ELL) ? BYS_POLY_LOW_SQ
+                                                    : BYE_POLY_LOW_SQ);
+            set_sqnorm(&v[j], 1, thr - 1);
+            if (poly_sqnorm(&v[j]) != thr - 1) {
+                printf("  [mn] set_sqnorm failed on poly %d\n", j);
+                fails++;
+            } else if (mask_norm_ok(v)) {
+                printf("  [mn] poly %d at floor-1 accepted\n", j);
+                fails++;
+            }
+            memset(&v[j], 0, sizeof(v[j]));
+            if (mask_norm_ok(v)) {
+                printf("  [mn] zeroed poly %d accepted\n", j);
+                fails++;
+            }
+            set_sqnorm(&v[j], 1, thr + 100);
         }
     }
 
