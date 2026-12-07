@@ -21,14 +21,13 @@ QSET = {128: "q15361n256", 256: "q61441n512", 512: "q59393n1024"}
 from sign_ref import Shuttle
 
 # fixed deterministic inputs (must match sign_dump.c).
-SEEDBYTES = {128: 16, 256: 32, 512: 64}
+RNDBYTES = {128: 16, 256: 32, 512: 64}
 SECRETSEEDBYTES = {128: 32, 256: 64, 512: 128}
 
 
 def _inputs(mode):
-    sb = SEEDBYTES[mode]
     xi = bytes((0x10 + i) & 0xFF for i in range(SECRETSEEDBYTES[mode]))
-    rnd = bytes((0xA0 + i) & 0xFF for i in range(sb))
+    rnd = bytes((0xA0 + i) & 0xFF for i in range(RNDBYTES[mode]))
     msg = bytes((0x30 + i) & 0xFF for i in range(33))
     return xi, rnd, msg
 

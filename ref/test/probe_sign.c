@@ -63,7 +63,7 @@ int main(int argc, char **argv)
     uint8_t *pk = malloc(CRYPTO_PUBLICKEYBYTES);
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(CRYPTO_BYTES);
-    uint8_t xi[SECRETSEEDBYTES], rnd[SEEDBYTES], msg[32];
+    uint8_t xi[SECRETSEEDBYTES], rnd[RNDBYTES], msg[32];
     size_t siglen;
     double n, mean, sd, z, p_tail;
     const shuttle_probe_t *P = &shuttle_probe;

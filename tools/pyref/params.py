@@ -22,7 +22,7 @@ _P = {
         QINV=15359, MONT=4092, NINV_TOMONT=3004,
         NTT_LEVELS=8,
         # params.h size pins
-        PK_SIZE=1168, SK_SIZE=2192, CRYPTO_BYTES=1169,
+        PK_SIZE=1184, SK_SIZE=2208, CRYPTO_BYTES=1169,
     ),
     256: dict(
         LAMBDA=256, N=512, Q=61441, ELL=3, EM=2, TAU=58,
@@ -35,7 +35,7 @@ _P = {
         BY0_POLY_Z_MAX=25, BYS_POLY_Z_MAX=25, BYE_POLY_Z_MAX=25,
         QINV=61439, MONT=4095, NINV_TOMONT=32632,
         NTT_LEVELS=9,
-        PK_SIZE=1824, SK_SIZE=3552, CRYPTO_BYTES=2371,
+        PK_SIZE=1856, SK_SIZE=3584, CRYPTO_BYTES=2371,
     ),
     512: dict(
         LAMBDA=512, N=1024, Q=59393, ELL=3, EM=2, TAU=115,
@@ -48,7 +48,7 @@ _P = {
         BY0_POLY_Z_MAX=29, BYS_POLY_Z_MAX=29, BYE_POLY_Z_MAX=29,
         QINV=59391, MONT=6143, NINV_TOMONT=36794,
         NTT_LEVELS=10,
-        PK_SIZE=3648, SK_SIZE=7104, CRYPTO_BYTES=4784,
+        PK_SIZE=3712, SK_SIZE=7168, CRYPTO_BYTES=4784,
     ),
 }
 # EM for 128 is 3 (the dict expr above was a placeholder)
@@ -78,9 +78,11 @@ def params(set_id):
     q = p["Q"]
     ell, em = p["ELL"], p["EM"]
     # derived seed/hash byte lengths (params.h)
-    p["SEEDBYTES"] = p["LAMBDA"] // 8
+    p["SEEDBYTES"] = 2 * p["LAMBDA"] // 8        # seedA
+    p["RNDBYTES"] = p["LAMBDA"] // 8             # hedged signing rnd
     p["SECRETSEEDBYTES"] = 2 * p["LAMBDA"] // 8  # xi, seed_y
     p["CHALLENGESEEDBYTES"] = p["LAMBDA"] // 4
+    p["EXPAND_SEEDS_BYTES"] = 6 * p["LAMBDA"] // 8
     p["DQ"] = 2 * q
     p["KVEC"] = 1 + ell + em
     p["Z1LEN"] = 1 + ell

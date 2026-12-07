@@ -19,9 +19,9 @@ This repository ships three byte-exact implementations of SHUTTLE -- a pure-C99 
 
 | Level | Ring degree $n$ | Modulus $q$ | NTT layout | Public key | Secret key | Signature (`CRYPTO_BYTES`) |
 | --- | --- | --- | --- | --- | --- | --- |
-| SHUTTLE-128 | 256 | 15361 | signed int16 | 1168 B | 2192 B | 1169 B |
-| SHUTTLE-256 | 512 | 61441 | unsigned uint16 (valley) | 1824 B | 3552 B | 2371 B |
-| SHUTTLE-512 | 1024 | 59393 | unsigned uint16 (valley) | 3648 B | 7104 B | 4784 B |
+| SHUTTLE-128 | 256 | 15361 | signed int16 | 1184 B | 2208 B | 1169 B |
+| SHUTTLE-256 | 512 | 61441 | unsigned uint16 (valley) | 1856 B | 3584 B | 2371 B |
+| SHUTTLE-512 | 1024 | 59393 | unsigned uint16 (valley) | 3712 B | 7168 B | 4784 B |
 
 The module rank is fixed at $\ell = 3$ secret components across all levels; the error-vector component count and the challenge Hamming weight grow with the level. Public-key and secret-key sizes are exact and pinned by compile-time assertions. The signature is entropy-coded; `CRYPTO_BYTES` is the fixed capacity returned by the interface (`sig_get_sn_len_bytes`), and shorter encodings are zero-padded to it. Every value in this table is reproduced by the build (see Reproducible constants).
 
@@ -106,9 +106,9 @@ The two backends are distinct primitives and therefore define two distinct KAT s
 
 | Level | Default (SM3) backend | SHAKE backend |
 | --- | --- | --- |
-| SHUTTLE-128 | 6359741222161841568 | 12829697383674517978 |
-| SHUTTLE-256 | 11722879271635550055 | 10294428919746730751 |
-| SHUTTLE-512 | 2048130439896383851 | 15266866881891991231 |
+| SHUTTLE-128 | 8963530532211686567 | 731953854505959854 |
+| SHUTTLE-256 | 10265985795260790752 | 11905238361939846185 |
+| SHUTTLE-512 | 15730569303719970285 | 14886372189450049822 |
 
 The `KAT_<level>_<MODE>` pins in `ref/Makefile` (mirrored in `avx2/Makefile` and `avx512/Makefile`) are authoritative. A change that alters any output re-records the pins in all three Makefiles and this table in the same commit.
 

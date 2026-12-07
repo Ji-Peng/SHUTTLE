@@ -824,6 +824,10 @@ void expand_a_and_prehash(uint16_t *abar, uint16_t *hbar,
     unsigned phase = 1; /* 1: HashMsg, 2: ExpandSigningSeeds(0), 3: done */
     unsigned pass, b, k, w, t;
 
+    _Static_assert((SEEDBYTES % 8) == 0 &&
+                       (SEEDBYTES / 8 + 1) < (SHAKE128_RATE / 8) &&
+                       XOF_STREAMS == 16 && BQ == 2,
+                   "ExpandA SHA3 broadcast absorb invariants");
     _Static_assert(1 + CHALLENGESEEDBYTES < SHAKE256_RATE,
                    "HashMsg prefix must fit inside block 0");
     _Static_assert((ESS_PRE_LEN % SHAKE256_RATE) + 4 < SHAKE256_RATE,

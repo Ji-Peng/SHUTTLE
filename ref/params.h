@@ -124,7 +124,10 @@
 /* ============================================================= *
  *  Shared seed / hash length macros                            *
  * ============================================================= */
-#define SEEDBYTES (LAMBDA / 8) /* public seedA: 16 / 32 / 64 */
+#define SEEDBYTES (2 * LAMBDA / 8) /* public seedA: 32 / 64 / 128 */
+#ifndef RNDBYTES
+#    define RNDBYTES (LAMBDA / 8) /* hedged signing rnd: 16 / 32 / 64 */
+#endif
 /* SECRETSEEDBYTES: secret seeds whose guesses can be checked against
  * public data (the KeyGen seed xi against seedA in pk; the masking seed
  * seed_y against the commitment the verifier recomputes from a signature).
@@ -384,12 +387,12 @@
 #define POLYW0_PACKEDBYTES ((N + 7) / 8) /* EncodeCom w_0 block      */
 
 /* ---- public-key / secret-key / signature sizes ---- */
-/* pk = SEEDBYTES + EM * POLYPK_PACKEDBYTES = 1168 / 1824 / 3648 (exact).
+/* pk = SEEDBYTES + EM * POLYPK_PACKEDBYTES = 1184 / 1856 / 3712 (exact).
  */
 #define CRYPTO_PUBLICKEYBYTES (SEEDBYTES + EM * POLYPK_PACKEDBYTES)
 
 /* CRYPTO_SECRETKEYBYTES.  The realized skEncode layout (packing.c pack_sk)
- * sums EXACTLY to this expression, which equals 2192/3552/7104; pack_sk
+ * sums EXACTLY to this expression, which equals 2208/3584/7168; pack_sk
  * carries a _Static_assert that its byte cursor lands here, and t_pack
  * asserts/reports the realized length per mode.  Mirrors the skEncode
  * layout: seedA(SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b/alpha_b body)
@@ -405,14 +408,14 @@
  * are the spec byte counts; the _Static_asserts below fail the build if
  * any field-width or vector-length edit silently moves a key size. */
 #if SHUTTLE_MODE == 128
-#    define PK_SIZE_EXPECT 1168
-#    define SK_SIZE_EXPECT 2192
+#    define PK_SIZE_EXPECT 1184
+#    define SK_SIZE_EXPECT 2208
 #elif SHUTTLE_MODE == 256
-#    define PK_SIZE_EXPECT 1824
-#    define SK_SIZE_EXPECT 3552
+#    define PK_SIZE_EXPECT 1856
+#    define SK_SIZE_EXPECT 3584
 #elif SHUTTLE_MODE == 512
-#    define PK_SIZE_EXPECT 3648
-#    define SK_SIZE_EXPECT 7104
+#    define PK_SIZE_EXPECT 3712
+#    define SK_SIZE_EXPECT 7168
 #endif
 
 /* CRYPTO_BYTES: the exact fixed rANS signature length returned by
@@ -462,8 +465,8 @@ _Static_assert(N % 8 == 0, "comY_0 field (N*1) has no padding bits");
  * moves pk or sk away from the spec byte count fails the build here.
  */
 _Static_assert(CRYPTO_PUBLICKEYBYTES == PK_SIZE_EXPECT,
-               "pk size must match the spec table (1168/1824/3648)");
+               "pk size must match the spec table (1184/1856/3712)");
 _Static_assert(CRYPTO_SECRETKEYBYTES == SK_SIZE_EXPECT,
-               "sk size must match the spec table (2192/3552/7104)");
+               "sk size must match the spec table (2208/3584/7168)");
 
 #endif /* SHUTTLE_PARAMS_H */

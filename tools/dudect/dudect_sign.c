@@ -49,7 +49,7 @@ int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
-                              const uint8_t rnd[SEEDBYTES]);
+                              const uint8_t rnd[RNDBYTES]);
 
 #ifndef DUDECT_N
 #    define DUDECT_N 200000
@@ -103,7 +103,7 @@ int main(void)
     uint8_t *sig = malloc(SIG_BYTES);
     int64_t *cyc = calloc(NN, sizeof *cyc);
     uint8_t *cls = malloc(NN);
-    uint8_t xi[SECRETSEEDBYTES], rnd[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES], rnd[RNDBYTES];
     uint8_t msg[33];
     if (!pkf || !skf || !pk || !sk_pool || !sig || !cyc || !cls) {
         puts("dudect_sign: OOM");

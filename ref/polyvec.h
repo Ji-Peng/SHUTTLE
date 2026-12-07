@@ -39,13 +39,15 @@
 #include "xof.h"
 
 #ifndef RNDBYTES
-#    define RNDBYTES SEEDBYTES
+#    define RNDBYTES (LAMBDA / 8)
 #endif
 
 /* ===================================================================== *
  *  Deterministic seed expanders (single-context one-shot, xof256)       *
  * ===================================================================== */
-#define EXPAND_SEEDS_BYTES (5 * LAMBDA / 8) /* 80 / 160 / 320 */
+#define EXPAND_SEEDS_BYTES (6 * LAMBDA / 8) /* 96 / 192 / 384 */
+_Static_assert(EXPAND_SEEDS_BYTES == SEEDBYTES + 2 * CHALLENGESEEDBYTES,
+               "EXPAND_SEEDS_BYTES must match seedA || seedsk || masterK");
 void expand_seeds(uint8_t T[EXPAND_SEEDS_BYTES],
                   const uint8_t xi[SECRETSEEDBYTES], uint32_t kappa);
 

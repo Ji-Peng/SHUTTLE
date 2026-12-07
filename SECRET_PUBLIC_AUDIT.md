@@ -57,7 +57,7 @@ SHUTTLE's parameter sets are `128/256/512` (module dims `1+ELL+EM = KVEC = 7/6/6
 
 ## Packing
 
-- Key packing treats the secret-key seed and the secret polynomials (`s`, `e'`) as `secret`; public-key bytes and the cached `bn` are `declassified` public-key material. The SHUTTLE `skEncode` layout is `seedA (SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b body) + masterSeed (CHALLENGESEEDBYTES) + tr (CHALLENGESEEDBYTES) + ELL*(secret s) + EM*(secret e')`, summing to `CRYPTO_SECRETKEYBYTES = 2192 / 3552 / 7104`.
+- Key packing treats the secret-key seed and the secret polynomials (`s`, `e'`) as `secret`; public-key bytes and the cached `bn` are `declassified` public-key material. The SHUTTLE `skEncode` layout is `seedA (SEEDBYTES) + EM*POLYPK_PACKEDBYTES (b body) + masterSeed (CHALLENGESEEDBYTES) + tr (CHALLENGESEEDBYTES) + ELL*(secret s) + EM*(secret e')`, summing to `CRYPTO_SECRETKEYBYTES = 2208 / 3584 / 7168`.
 - Sign-side signature packing handles secret-derived `c`, `h`, and `z1` until the complete signature is emitted; zero padding is `declassified` and authenticated by verify.
 - Verify-side unpacking treats all signature bytes as attacker-controlled `public`; branches on malformed lengths, padding, rANS decode failure, the non-power-of-2 hint range (a decoded hint `>= H_h = 30/120/58` must REJECT, never `mod H_h`-wrap), and signature size are public parser behavior.
 

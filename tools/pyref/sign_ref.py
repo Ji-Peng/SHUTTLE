@@ -56,11 +56,11 @@ class Shuttle:
     # ================================================================ #
     def expand_seeds(self, xi, kappa):
         """T = ExpandSeeds; absorb 0x00||xi||LE16(EM)||LE32(kappa); squeeze
-        5*LAMBDA/8 bytes."""
+        6*LAMBDA/8 bytes."""
         p = self.p
         inb = (bytes([0x00]) + bytes(xi)
                + p["EM"].to_bytes(2, "little") + kappa.to_bytes(4, "little"))
-        return self._xof256_once(inb, 5 * p["LAMBDA"] // 8)
+        return self._xof256_once(inb, p["EXPAND_SEEDS_BYTES"])
 
     def expand_signing_seeds(self, K, rnd, mu, kappa):
         p = self.p
@@ -278,7 +278,7 @@ class Shuttle:
     def sign(self, sk, msg, rnd=None):
         p = self.p
         if rnd is None:
-            rnd = _os.urandom(p["SEEDBYTES"])
+            rnd = _os.urandom(p["RNDBYTES"])
         n, ELL, EM = p["N"], p["ELL"], p["EM"]
         KVEC, Z1LEN = p["KVEC"], p["Z1LEN"]
         seedA, b, masterK, tr, s, ep, fail = self.pack.unpack_sk(sk)
@@ -582,7 +582,7 @@ def _selftest():
         st = Shuttle(128, sha3=sha3)
         pk, sk = st.keygen(bytes(range(st.p["SECRETSEEDBYTES"])))
         msg = b"SHUTTLE pyref pk-len selftest"
-        sig = st.sign(sk, msg, bytes(st.p["SEEDBYTES"]))
+        sig = st.sign(sk, msg, bytes(st.p["RNDBYTES"]))
         assert st.verify(pk, msg, sig) is True
         for bad_pk in (b"", pk[:10], pk[:-1], pk + b"\x00", pk + b"\x00" * 4):
             assert st.verify(bad_pk, msg, sig) is False, (sha3, len(bad_pk))

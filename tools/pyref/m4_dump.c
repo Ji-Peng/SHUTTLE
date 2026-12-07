@@ -67,7 +67,7 @@ int main(int argc, char **argv)
     uint8_t *pk = malloc(CRYPTO_PUBLICKEYBYTES);
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(CRYPTO_BYTES);
-    uint8_t xi[SECRETSEEDBYTES], rnd[SEEDBYTES], msg[64];
+    uint8_t xi[SECRETSEEDBYTES], rnd[RNDBYTES], msg[64];
 
     printf("MODE %d RESERVED %d B0 %d BS %d NSIG %ld N %d ELL %d EM %d\n",
            (int)SHUTTLE_MODE, (int)RANS_RESERVED_BYTES, (int)RANS_B0,

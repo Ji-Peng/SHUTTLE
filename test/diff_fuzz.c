@@ -1,21 +1,24 @@
 /*
  * diff_fuzz.c -- cross-backend differential fuzz driver for SHUTTLE.
  *
- * For a deterministic schedule of DIFF_FUZZ_N (seed, msg) cases per mode, run
- *   keygen(xi) -> sign(sk, msg, rnd) -> verify(pk, sig, msg)
- * and emit a NORMALIZED, backend-independent transcript: one `CASE` line per
- * case carrying FNV-1a hashes of pk / sk / sig plus siglen and the verify code.
- * `integration_audit_matrix.sh` runs this on ref/avx2/avx512, normalizes the
- * `CASE` / `PASS diff_fuzz` lines, and `cmp`s every backend against the first:
- * any mismatch is the ML-DSA-bug class (functional-clean but backend-divergent
- * on some input, the AABBCC escape). Catches both one-backend-only and
- * all-backend-shared divergences when paired with the Python reference KAT.
+ * For a deterministic schedule of DIFF_FUZZ_N (seed, msg) cases per mode,
+ * run keygen(xi) -> sign(sk, msg, rnd) -> verify(pk, sig, msg) and emit a
+ * NORMALIZED, backend-independent transcript: one `CASE` line per case
+ * carrying FNV-1a hashes of pk / sk / sig plus siglen and the verify code.
+ * `integration_audit_matrix.sh` runs this on ref/avx2/avx512, normalizes
+ * the `CASE` / `PASS diff_fuzz` lines, and `cmp`s every backend against
+ * the first: any mismatch is the ML-DSA-bug class (functional-clean but
+ * backend-divergent on some input, the AABBCC escape). Catches both
+ * one-backend-only and all-backend-shared divergences when paired with the
+ * Python reference KAT.
  *
- * It ALSO cross-verifies: sign on THIS backend, verify on THIS backend, AND a
- * tampered-sig must reject -- so the transcript also encodes the reject path.
+ * It ALSO cross-verifies: sign on THIS backend, verify on THIS backend,
+ * AND a tampered-sig must reject -- so the transcript also encodes the
+ * reject path.
  *
  * Build (per mode m), NGCC default, RAW or rANS:
- *   gcc -O2 -std=c99 -I. -Itest -I../tools -Intt/<qset> -DDISABLE_NAMESPACE=1 \
+ *   gcc -O2 -std=c99 -I. -Itest -I../tools -Intt/<qset>
+ * -DDISABLE_NAMESPACE=1 \
  *       -DSHUTTLE_MODE=<m> -DDIFF_FUZZ_N=32 \
  *       test/diff_fuzz.c <full sign source list> -o out/diff_fuzz_<m>
  *   (the avx2/avx512 backends compile the SAME driver via -I../ref/test.)
@@ -31,9 +34,10 @@
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                              size_t mlen, const uint8_t *sk,
-                              const uint8_t rnd[SEEDBYTES]);
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk,
+                              const uint8_t rnd[RNDBYTES]);
 
 #ifndef DIFF_FUZZ_N
 #    define DIFF_FUZZ_N 32
@@ -56,8 +60,9 @@ static uint64_t fnv1a(const uint8_t *p, size_t n)
     return h;
 }
 
-/* Deterministic per-case seed schedule: SplitMix64 from (mode, case). The seed
- * is the SAME on every backend, so a divergence is a real backend bug. */
+/* Deterministic per-case seed schedule: SplitMix64 from (mode, case). The
+ * seed is the SAME on every backend, so a divergence is a real backend
+ * bug. */
 static uint64_t splitmix64(uint64_t *s)
 {
     uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
@@ -76,7 +81,7 @@ int main(void)
     uint8_t *pk = malloc(CRYPTO_PUBLICKEYBYTES);
     uint8_t *sk = malloc(CRYPTO_SECRETKEYBYTES);
     uint8_t *sig = malloc(SIG_BYTES);
-    uint8_t xi[SECRETSEEDBYTES], rnd[SEEDBYTES];
+    uint8_t xi[SECRETSEEDBYTES], rnd[RNDBYTES];
     uint8_t msg[96];
     if (!pk || !sk || !sig) {
         puts("diff_fuzz: OOM");
@@ -88,7 +93,8 @@ int main(void)
 
     int fails = 0;
     for (int caseno = 0; caseno < DIFF_FUZZ_N; caseno++) {
-        /* deterministic seed = (mode<<16) ^ caseno -- identical per backend. */
+        /* deterministic seed = (mode<<16) ^ caseno -- identical per
+         * backend. */
         uint64_t s = ((uint64_t)LAMBDA << 32) ^ (uint64_t)(0xABCDu) ^
                      (uint64_t)caseno;
         fill_det(&s, xi, sizeof xi);
@@ -99,7 +105,8 @@ int main(void)
 
         if (crypto_sign_keypair_xi(pk, sk, xi) != 0) {
             /* keygen norm-window can reject this xi; emit a deterministic
-             * KEYGEN_REJECT line (identical across backends) and continue. */
+             * KEYGEN_REJECT line (identical across backends) and continue.
+             */
             printf("CASE %d KEYGEN_REJECT\n", caseno);
             continue;
         }
@@ -120,10 +127,12 @@ int main(void)
         uint64_t hpk = fnv1a(pk, CRYPTO_PUBLICKEYBYTES);
         uint64_t hsk = fnv1a(sk, CRYPTO_SECRETKEYBYTES);
         uint64_t hsig = fnv1a(sig, sl);
-        printf("CASE %d mlen=%zu siglen=%zu pk=%016llx sk=%016llx sig=%016llx "
-               "verify=%d tamper=%d\n",
-               caseno, mlen, sl, (unsigned long long)hpk,
-               (unsigned long long)hsk, (unsigned long long)hsig, v, vt);
+        printf(
+            "CASE %d mlen=%zu siglen=%zu pk=%016llx sk=%016llx "
+            "sig=%016llx "
+            "verify=%d tamper=%d\n",
+            caseno, mlen, sl, (unsigned long long)hpk,
+            (unsigned long long)hsk, (unsigned long long)hsig, v, vt);
         if (v != 0) {
             printf("  FAIL: genuine sig rejected (v=%d)\n", v);
             fails++;

@@ -7,7 +7,7 @@
  *
  * PRNG byte schedules (KAT-normative):
  *   ExpandSeeds        : absorb 0x00 || xi || LE16(EM) || LE32(kappa);
- *                        squeeze 5*LAMBDA/8 bytes.
+ *                        squeeze 6*LAMBDA/8 bytes.
  *   ExpandSigningSeeds : absorb 0x01 || K || rnd || mu || LE32(kappa);
  *                        squeeze 2*LAMBDA/8 bytes.
  *   ExpandA (per lane) : absorb 0x02 || seedA || LE16(t);

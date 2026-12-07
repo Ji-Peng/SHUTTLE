@@ -39,7 +39,7 @@ int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
-                              const uint8_t rnd[SEEDBYTES]);
+                              const uint8_t rnd[RNDBYTES]);
 
 /* Harness global required only to link SIG_AlgorithmInstance.c so
  * concurrent lock-free sig_verify calls can also be exercised. */
@@ -85,7 +85,7 @@ static void *worker_fn(void *vp)
     uint8_t *sig_det = (uint8_t *)malloc(SIG_PACKED_BYTES);
     uint8_t *bad_sig = (uint8_t *)malloc(SIG_PACKED_BYTES);
     uint8_t xi[SECRETSEEDBYTES];
-    uint8_t rnd[SEEDBYTES];
+    uint8_t rnd[RNDBYTES];
     uint8_t msg[96];
     int it;
     size_t i;
@@ -118,7 +118,7 @@ static void *worker_fn(void *vp)
         for (i = 0; i < sizeof(msg); i++)
             msg[i] = (uint8_t)((unsigned)(arg->tid * 37 + it * 13) ^
                                (unsigned)(i * 5));
-        for (i = 0; i < SEEDBYTES; i++)
+        for (i = 0; i < RNDBYTES; i++)
             rnd[i] = (uint8_t)((unsigned)(arg->tid * 19 + it * 7) +
                                (unsigned)i);
 

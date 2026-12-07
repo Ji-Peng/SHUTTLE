@@ -27,7 +27,7 @@ int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
-                              const uint8_t rnd[SEEDBYTES]);
+                              const uint8_t rnd[RNDBYTES]);
 
 static uint64_t g_rng = 0x243f6a8885a308d3ULL;
 
@@ -123,7 +123,7 @@ int main(void)
     uint8_t *sig = (uint8_t *)malloc(CRYPTO_BYTES);
     uint8_t *msg = (uint8_t *)malloc(max_len);
     uint8_t xi[SECRETSEEDBYTES];
-    uint8_t rnd[SEEDBYTES];
+    uint8_t rnd[RNDBYTES];
     size_t idx;
     int fails = 0;
 

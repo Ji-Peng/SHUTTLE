@@ -123,9 +123,9 @@ int main(void)
     };
 
     int fails = 0;
-    fails += test_mode("SHUTTLE-128", 1168, 2192, 1169, m128);
-    fails += test_mode("SHUTTLE-256", 1824, 3552, 2371, m256);
-    fails += test_mode("SHUTTLE-512", 3648, 7104, 4784, m512);
+    fails += test_mode("SHUTTLE-128", 1184, 2208, 1169, m128);
+    fails += test_mode("SHUTTLE-256", 1856, 3584, 2371, m256);
+    fails += test_mode("SHUTTLE-512", 3712, 7168, 4784, m512);
 
     if (fails != 0) {
         printf("test_colink: FAIL (%d)\n", fails);

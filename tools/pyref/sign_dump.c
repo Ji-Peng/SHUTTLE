@@ -5,8 +5,8 @@
  * The Python side (xcheck_sign.py) reproduces these BYTE-FOR-BYTE.
  *
  * Build (per mode, DISABLE_NAMESPACE, default rANS sig path):
- *   gcc -O2 -std=c99 -DSHUTTLE_MODE=<m> -DDISABLE_NAMESPACE=1 [-DSHA3_MODE]
- *       -I../../ref -I../../tools -I../../ref/ntt/<qset>
+ *   gcc -O2 -std=c99 -DSHUTTLE_MODE=<m> -DDISABLE_NAMESPACE=1
+ * [-DSHA3_MODE] -I../../ref -I../../tools -I../../ref/ntt/<qset>
  *       sign_dump.c <scheme .c files> -o sign_dump_<m>
  * (add -DSIG_RAW to exercise the fixed-length raw path.)
  */
@@ -19,9 +19,10 @@
 
 int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
                            const uint8_t xi[SECRETSEEDBYTES]);
-int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen, const uint8_t *m,
-                              size_t mlen, const uint8_t *sk,
-                              const uint8_t rnd[/*RNDBYTES*/]);
+int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
+                              const uint8_t *m, size_t mlen,
+                              const uint8_t *sk,
+                              const uint8_t rnd[RNDBYTES]);
 int crypto_sign_verify(const uint8_t *sig, size_t siglen, const uint8_t *m,
                        size_t mlen, const uint8_t *pk);
 
@@ -48,13 +49,13 @@ int main(void)
 
     /* fixed deterministic inputs (must match the Python driver). */
     uint8_t xi[SECRETSEEDBYTES];
-    uint8_t rnd[SEEDBYTES]; /* RNDBYTES == SEEDBYTES */
+    uint8_t rnd[RNDBYTES];
     uint8_t msg[33];
     int i;
 
     for (i = 0; i < (int)SECRETSEEDBYTES; ++i)
         xi[i] = (uint8_t)(0x10 + i);
-    for (i = 0; i < (int)SEEDBYTES; ++i)
+    for (i = 0; i < (int)RNDBYTES; ++i)
         rnd[i] = (uint8_t)(0xA0 + i);
     for (i = 0; i < 33; ++i)
         msg[i] = (uint8_t)(0x30 + i);
@@ -68,7 +69,8 @@ int main(void)
     puthex("PK", pk, CRYPTO_PUBLICKEYBYTES);
     puthex("SK", sk, CRYPTO_SECRETKEYBYTES);
 
-    if (crypto_sign_signature_rnd(sig, &siglen, msg, sizeof msg, sk, rnd) != 0) {
+    if (crypto_sign_signature_rnd(sig, &siglen, msg, sizeof msg, sk,
+                                  rnd) != 0) {
         printf("ERR sign\n");
         return 1;
     }

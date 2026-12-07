@@ -12,7 +12,7 @@
  *   (drop -DSIG_RAW to exercise the rANS wire format.)
  *
  * Coverage:
- *   (a) keygen -> pk size 1168/1824/3648 + sk size 2192/3552/7104.
+ *   (a) keygen -> pk size 1184/1856/3712 + sk size 2208/3584/7168.
  *   (b) keygen norm-window gate triggers: accept rate ~41/42/42 % over
  * many keygens (kappa retry distribution sane). (c) sign(m) -> sig; (d)
  * verify(pk,sig,m) == 0 (ACCEPT). (e) verify rejects a tampered sig (flip
@@ -39,7 +39,7 @@ int crypto_sign_keypair_xi(uint8_t *pk, uint8_t *sk,
 int crypto_sign_signature_rnd(uint8_t *sig, size_t *siglen,
                               const uint8_t *m, size_t mlen,
                               const uint8_t *sk,
-                              const uint8_t rnd[/*RNDBYTES==SEEDBYTES*/]);
+                              const uint8_t rnd[RNDBYTES]);
 #ifdef SHUTTLE_BENCH
 #    if defined(__GNUC__) || defined(__clang__)
 #        pragma GCC diagnostic push
@@ -96,7 +96,7 @@ int main(void)
     uint8_t *sig = malloc(SIG_BYTES);
     uint8_t *sig2 = malloc(SIG_BYTES);
     uint8_t xi[SECRETSEEDBYTES];
-    uint8_t rnd[SEEDBYTES]; /* RNDBYTES == SEEDBYTES */
+    uint8_t rnd[RNDBYTES];
     uint8_t msg[128];
 
     printf("== SHUTTLE-%d test_sign (%s packing, sig=%zu bytes) ==\n",

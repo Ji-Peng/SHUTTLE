@@ -4,7 +4,7 @@
  * Compile-and-run gate: prints the key per-set constants for the
  * built SHUTTLE_MODE and compile-time-asserts the structural invariants
  * (vector lengths, the H_h / mask-width / 2n-th-root relations, and the
- * exact public-key sizes pk == 1168 / 1824 / 3648).
+ * exact public-key sizes pk == 1184 / 1856 / 3712).
  *
  * Built for all three modes by the Makefile (`TESTS` includes t_params).
  * Must be -Werror-clean under the reference flags (-std=c99 -Wpedantic
@@ -24,7 +24,8 @@ _Static_assert((INT64_C(1) << DQ_BITS) >= Q, "2^DQ_BITS >= Q");
 _Static_assert((INT64_C(1) << (DQ_BITS - 1)) < Q,
                "DQ_BITS is tight (ceil)");
 _Static_assert(DQ == 2 * Q, "DQ == 2*Q");
-_Static_assert(SEEDBYTES == LAMBDA / 8, "SEEDBYTES == lambda/8");
+_Static_assert(SEEDBYTES == 2 * LAMBDA / 8, "SEEDBYTES == 2*lambda/8");
+_Static_assert(RNDBYTES == LAMBDA / 8, "RNDBYTES == lambda/8");
 _Static_assert(SECRETSEEDBYTES == 2 * LAMBDA / 8,
                "SECRETSEEDBYTES == 2*lambda/8");
 _Static_assert(CHALLENGESEEDBYTES == LAMBDA / 4,
@@ -37,15 +38,15 @@ _Static_assert(CRYPTO_PUBLICKEYBYTES ==
 
 /* Per-set pinned public-key sizes (the headline acceptance check). */
 #if SHUTTLE_MODE == 128
-_Static_assert(CRYPTO_PUBLICKEYBYTES == 1168, "pk(128) == 1168");
+_Static_assert(CRYPTO_PUBLICKEYBYTES == 1184, "pk(128) == 1184");
 _Static_assert(N == 256 && Q == 15361 && ELL == 3 && EM == 3 && KVEC == 7,
                "SHUTTLE-128 primaries");
 #elif SHUTTLE_MODE == 256
-_Static_assert(CRYPTO_PUBLICKEYBYTES == 1824, "pk(256) == 1824");
+_Static_assert(CRYPTO_PUBLICKEYBYTES == 1856, "pk(256) == 1856");
 _Static_assert(N == 512 && Q == 61441 && ELL == 3 && EM == 2 && KVEC == 6,
                "SHUTTLE-256 primaries");
 #elif SHUTTLE_MODE == 512
-_Static_assert(CRYPTO_PUBLICKEYBYTES == 3648, "pk(512) == 3648");
+_Static_assert(CRYPTO_PUBLICKEYBYTES == 3712, "pk(512) == 3712");
 _Static_assert(N == 1024 && Q == 59393 && ELL == 3 && EM == 2 && KVEC == 6,
                "SHUTTLE-512 primaries");
 #endif
@@ -60,6 +61,7 @@ int main(void)
     printf("KVEC                  = %d\n", KVEC);
     printf("Z1LEN                 = %d\n", Z1LEN);
     printf("SEEDBYTES             = %d\n", SEEDBYTES);
+    printf("RNDBYTES              = %d\n", RNDBYTES);
     printf("SECRETSEEDBYTES       = %d\n", SECRETSEEDBYTES);
     printf("CHALLENGESEEDBYTES    = %d\n", CHALLENGESEEDBYTES);
     printf("DB_BITS               = %d\n", DB_BITS);

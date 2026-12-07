@@ -9,9 +9,9 @@
  *       integer_to_bytes / bytes_to_integer round-trip + overflow -> -1.
  *   (b) pack_pk / unpack_pk round-trip (random seedA + random b in [0,q),
  *       each coeff a multiple of alpha_b); packed length ==
- * 1168/1824/3648. unpack_pk_bn (fast trusted path) byte-identical to
+ * 1184/1856/3712. unpack_pk_bn (fast trusted path) byte-identical to
  * unpack_pk's b. (c) pack_sk / unpack_sk round-trip (seedA/masterSeed/tr
- * verbatim; s/e' exact after shift); realized sk length == 2192/3552/7104;
+ * verbatim; s/e' exact after shift); realized sk length == 2208/3584/7168;
  * reported. (d) pack_com / unpack_com round-trip for in-range commitments.
  *   (e) NEGATIVE (range-reject): a comY_h coeff set to a value in [H_h,
  * 2^d_h) makes unpack_com return -1 (range-CHECK-then-reject, NOT mod-H_h
