@@ -840,9 +840,6 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
              * out restarts the attempt (kappa already advanced); the flag
              * depends only on this attempt's discarded randomness. */
             exhausted = sample_y(sec.y, sec.seedY);
-
-            /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
-            compress_y(sec.yp, sec.y);
             PROF_STOP(PT_SAMPLE_Y, t_sy);
         }
 #ifdef SHUTTLE_PROBE
@@ -854,6 +851,9 @@ static int sign_internal(uint8_t *sig, size_t *siglen, const uint8_t *m,
         SHUTTLE_CT_DECLASSIFY(&exhausted, sizeof(exhausted));
         if (exhausted)
             continue;
+
+        /* Step d: y' = CompressY(y).  Keep BOTH live (IRS uses y). */
+        compress_y(sec.yp, sec.y);
 
         /* Mask lower-norm gate: require ||y'||^2 >= BY_LOW_SQ (honest
          * failure probability <= 2^-128).  A failure indicates a faulted
