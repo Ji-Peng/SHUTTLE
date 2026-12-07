@@ -147,18 +147,31 @@ void shake256_lanes4(uint8_t *const out[SHAKE256_LANES], size_t outlen,
 /* ===================================================================== *
  *  AVX2 / AVX512 lane-batched variant prototypes.                        *
  *                                                                        *
- *  Same xof_ctx mapping per MODE but a LANE-BATCHED ctx.  The signature *
- *  shape mirrors the existing N-way SM3 contract EXACTLY: lengths are *
- *  SHARED across lanes, the pointer arrays are PER-LANE, nothing is *
- *  validated.  The bytes->bits *8 shim applies identically in the N-way *
- *  NGCC squeeze.  Bodies live in the backend TUs (symmetric_avx2.c / *
- *  symmetric_avx512.c) which are compiled only in the avx2/avx512 builds.
- * *
+ *  Lengths are SHARED across lanes; pointer arrays are PER-LANE.         *
+ *                                                                        *
+ *  Squeeze contract:                                                     *
+ *   - NGCC_MODE (SM3 Hash_DRBG): each squeeze runs one DRBG Generate and *
+ *     state update per call, matching scalar sm3xof_squeeze for any      *
+ *     out_len, and returns 0.                                            *
+ *   - SHA3_MODE (4-lane / 8-lane SHAKE): the context does NOT buffer     *
+ *     leftover sub-block bytes.  Squeezes whose out_len is a multiple    *
+ *     of the rate (SHAKE128_RATE=168 or SHAKE256_RATE=136) leave the     *
+ *     context open for further squeezes.  A squeeze with                 *
+ *     out_len % rate != 0 discards the unconsumed tail of that final     *
+ *     rate block and FINALIZES the context (ctx->finalized = 1).         *
+ *     Any subsequent squeeze on a finalized context wipes the Keccak     *
+ *     state, fills every output lane with SHUTTLE_XOF_FINALIZED_POISON,  *
+ *     sets ctx->finalized = 2, and returns -1 (valid calls return 0).    *
  * ===================================================================== */
+#define SHUTTLE_XOF_FINALIZED_POISON 0xA5u
+
 #if defined(SHUTTLE_XOF_DECLARE_AVX2)
 #    if defined(SHA3_MODE)
 #        include "fips202x4.h"
-typedef keccakx4_state xof_ctx_avx2; /* 4-lane (Keccak) */
+typedef struct {
+    keccakx4_state st;
+    unsigned int finalized;
+} xof_ctx_avx2; /* 4-lane (Keccak; partial-rate squeeze finalizes) */
 #    else
 #        include "drng_avx2.h"
 typedef sm3xof_ctx_avx2 xof_ctx_avx2;     /* 8-lane (SM3) */
@@ -167,23 +180,26 @@ typedef sm3xof_ctx_avx2 xof_ctx_avx2;     /* 8-lane (SM3) */
 void xof256_avx2_init(xof_ctx_avx2 *ctx,
                       const uint8_t *const seed[XOF_LANES_AVX2],
                       size_t seed_len);
-void xof256_avx2_squeeze(xof_ctx_avx2 *ctx,
-                         uint8_t *const out[XOF_LANES_AVX2],
-                         size_t out_len);
+int xof256_avx2_squeeze(xof_ctx_avx2 *ctx,
+                        uint8_t *const out[XOF_LANES_AVX2],
+                        size_t out_len);
 /* xof128_avx2_* alias xof256_avx2_* under NGCC_MODE; distinct under
  * SHA3_MODE */
 void xof128_avx2_init(xof_ctx_avx2 *ctx,
                       const uint8_t *const seed[XOF_LANES_AVX2],
                       size_t seed_len);
-void xof128_avx2_squeeze(xof_ctx_avx2 *ctx,
-                         uint8_t *const out[XOF_LANES_AVX2],
-                         size_t out_len);
+int xof128_avx2_squeeze(xof_ctx_avx2 *ctx,
+                        uint8_t *const out[XOF_LANES_AVX2],
+                        size_t out_len);
 #endif /* SHUTTLE_XOF_DECLARE_AVX2 */
 
 #if defined(SHUTTLE_XOF_DECLARE_AVX512)
 #    if defined(SHA3_MODE)
 #        include "fips202x8.h"
-typedef keccakx8_state xof_ctx_avx512; /* 8-lane (Keccak) */
+typedef struct {
+    keccakx8_state st;
+    unsigned int finalized;
+} xof_ctx_avx512; /* 8-lane (Keccak; partial-rate squeeze finalizes) */
 #    else
 #        include "drng_avx512.h"
 typedef sm3xof_ctx_avx512 xof_ctx_avx512; /* 16-lane (SM3) */
@@ -192,15 +208,15 @@ typedef sm3xof_ctx_avx512 xof_ctx_avx512; /* 16-lane (SM3) */
 void xof256_avx512_init(xof_ctx_avx512 *ctx,
                         const uint8_t *const seed[XOF_LANES_AVX512],
                         size_t seed_len);
-void xof256_avx512_squeeze(xof_ctx_avx512 *ctx,
-                           uint8_t *const out[XOF_LANES_AVX512],
-                           size_t out_len);
+int xof256_avx512_squeeze(xof_ctx_avx512 *ctx,
+                          uint8_t *const out[XOF_LANES_AVX512],
+                          size_t out_len);
 void xof128_avx512_init(xof_ctx_avx512 *ctx,
                         const uint8_t *const seed[XOF_LANES_AVX512],
                         size_t seed_len);
-void xof128_avx512_squeeze(xof_ctx_avx512 *ctx,
-                           uint8_t *const out[XOF_LANES_AVX512],
-                           size_t out_len);
+int xof128_avx512_squeeze(xof_ctx_avx512 *ctx,
+                          uint8_t *const out[XOF_LANES_AVX512],
+                          size_t out_len);
 #endif /* SHUTTLE_XOF_DECLARE_AVX512 */
 
 #endif /* SHUTTLE_SYMMETRIC_H */

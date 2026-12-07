@@ -336,6 +336,190 @@ int main(void)
 
         hexpfx("xof128[0..15] =", w_128, 16);
         hexpfx("xof256[0..15] =", w_256, 16);
+
+#    if defined(USE_AVX2_XOF_NWAY)
+        /* AVX2 4-way SHAKE partial-block finalization contract:
+         *  - rate-multiple squeeze leaves ctx open (rc==0, finalized==0);
+         *  - partial-block tail squeeze chains accurately and finalizes
+         *    (rc==0, finalized==1);
+         *  - any further squeeze on the finalized ctx returns -1, sets
+         *    finalized==2, and poisons every output byte;
+         *  - re-init clears finalized and restores normal squeezing. */
+        {
+            xof_ctx_avx2 c4;
+            uint8_t s4[XOF_LANES_AVX2][40];
+            uint8_t got128[XOF_LANES_AVX2][SHAKE128_RATE + 64];
+            uint8_t got256[XOF_LANES_AVX2][SHAKE256_RATE + 64];
+            uint8_t extra[XOF_LANES_AVX2][48];
+            uint8_t ref128[SHAKE128_RATE + 64];
+            uint8_t ref256[SHAKE256_RATE + 64];
+            const uint8_t *inp[XOF_LANES_AVX2];
+            uint8_t *outp[XOF_LANES_AVX2];
+            unsigned k;
+            size_t j;
+            int ok = 1;
+
+            for (k = 0; k < XOF_LANES_AVX2; k++) {
+                memcpy(s4[k], seed, sizeof(seed));
+                s4[k][0] = (uint8_t)(seed[0] ^ (k * 13u));
+                inp[k] = s4[k];
+            }
+
+            /* xof128_avx2 */
+            xof128_avx2_init(&c4, inp, sizeof(s4[0]));
+            if (c4.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = got128[k];
+            if (xof128_avx2_squeeze(&c4, outp, SHAKE128_RATE) != 0 ||
+                c4.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = got128[k] + SHAKE128_RATE;
+            if (xof128_avx2_squeeze(&c4, outp, 64) != 0 ||
+                c4.finalized != 1u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++) {
+                shake128(ref128, sizeof(ref128), s4[k], sizeof(s4[k]));
+                if (memcmp(got128[k], ref128, sizeof(ref128)) != 0)
+                    ok = 0;
+            }
+            memset(extra, 0, sizeof(extra));
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = extra[k];
+            if (xof128_avx2_squeeze(&c4, outp, sizeof(extra[0])) != -1 ||
+                c4.finalized != 2u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                for (j = 0; j < sizeof(extra[0]); j++)
+                    if (extra[k][j] != SHUTTLE_XOF_FINALIZED_POISON)
+                        ok = 0;
+
+            /* Re-init resets finalized; exercise xof256_avx2 too. */
+            xof256_avx2_init(&c4, inp, sizeof(s4[0]));
+            if (c4.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = got256[k];
+            if (xof256_avx2_squeeze(&c4, outp, SHAKE256_RATE) != 0 ||
+                c4.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = got256[k] + SHAKE256_RATE;
+            if (xof256_avx2_squeeze(&c4, outp, 64) != 0 ||
+                c4.finalized != 1u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++) {
+                shake256(ref256, sizeof(ref256), s4[k], sizeof(s4[k]));
+                if (memcmp(got256[k], ref256, sizeof(ref256)) != 0)
+                    ok = 0;
+            }
+            memset(extra, 0, sizeof(extra));
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                outp[k] = extra[k];
+            if (xof256_avx2_squeeze(&c4, outp, sizeof(extra[0])) != -1 ||
+                c4.finalized != 2u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX2; k++)
+                for (j = 0; j < sizeof(extra[0]); j++)
+                    if (extra[k][j] != SHUTTLE_XOF_FINALIZED_POISON)
+                        ok = 0;
+
+            report(
+                "xof{128,256}_avx2_squeeze rate-aligned chain + "
+                "partial-tail finalization poison",
+                ok);
+        }
+#    endif
+
+#    if defined(USE_AVX512_XOF_NWAY)
+        /* AVX-512 8-way SHAKE partial-block finalization contract. */
+        {
+            xof_ctx_avx512 c8;
+            uint8_t s8[XOF_LANES_AVX512][40];
+            uint8_t got128[XOF_LANES_AVX512][SHAKE128_RATE + 64];
+            uint8_t got256[XOF_LANES_AVX512][SHAKE256_RATE + 64];
+            uint8_t extra[XOF_LANES_AVX512][48];
+            uint8_t ref128[SHAKE128_RATE + 64];
+            uint8_t ref256[SHAKE256_RATE + 64];
+            const uint8_t *inp[XOF_LANES_AVX512];
+            uint8_t *outp[XOF_LANES_AVX512];
+            unsigned k;
+            size_t j;
+            int ok = 1;
+
+            for (k = 0; k < XOF_LANES_AVX512; k++) {
+                memcpy(s8[k], seed, sizeof(seed));
+                s8[k][0] = (uint8_t)(seed[0] ^ (k * 13u));
+                inp[k] = s8[k];
+            }
+
+            /* xof128_avx512 */
+            xof128_avx512_init(&c8, inp, sizeof(s8[0]));
+            if (c8.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = got128[k];
+            if (xof128_avx512_squeeze(&c8, outp, SHAKE128_RATE) != 0 ||
+                c8.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = got128[k] + SHAKE128_RATE;
+            if (xof128_avx512_squeeze(&c8, outp, 64) != 0 ||
+                c8.finalized != 1u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++) {
+                shake128(ref128, sizeof(ref128), s8[k], sizeof(s8[k]));
+                if (memcmp(got128[k], ref128, sizeof(ref128)) != 0)
+                    ok = 0;
+            }
+            memset(extra, 0, sizeof(extra));
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = extra[k];
+            if (xof128_avx512_squeeze(&c8, outp, sizeof(extra[0])) != -1 ||
+                c8.finalized != 2u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                for (j = 0; j < sizeof(extra[0]); j++)
+                    if (extra[k][j] != SHUTTLE_XOF_FINALIZED_POISON)
+                        ok = 0;
+
+            /* Re-init resets finalized; exercise xof256_avx512 too. */
+            xof256_avx512_init(&c8, inp, sizeof(s8[0]));
+            if (c8.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = got256[k];
+            if (xof256_avx512_squeeze(&c8, outp, SHAKE256_RATE) != 0 ||
+                c8.finalized != 0u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = got256[k] + SHAKE256_RATE;
+            if (xof256_avx512_squeeze(&c8, outp, 64) != 0 ||
+                c8.finalized != 1u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++) {
+                shake256(ref256, sizeof(ref256), s8[k], sizeof(s8[k]));
+                if (memcmp(got256[k], ref256, sizeof(ref256)) != 0)
+                    ok = 0;
+            }
+            memset(extra, 0, sizeof(extra));
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                outp[k] = extra[k];
+            if (xof256_avx512_squeeze(&c8, outp, sizeof(extra[0])) != -1 ||
+                c8.finalized != 2u)
+                ok = 0;
+            for (k = 0; k < XOF_LANES_AVX512; k++)
+                for (j = 0; j < sizeof(extra[0]); j++)
+                    if (extra[k][j] != SHUTTLE_XOF_FINALIZED_POISON)
+                        ok = 0;
+
+            report(
+                "xof{128,256}_avx512_squeeze rate-aligned chain + "
+                "partial-tail finalization poison",
+                ok);
+        }
+#    endif
     }
 #endif
 

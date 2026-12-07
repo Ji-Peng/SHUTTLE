@@ -1325,9 +1325,15 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__)
 _Static_assert(SAMPLE_Y_LANES == XOF_LANES_AVX512,
                "SampleY lane count matches XOF_LANES_AVX512");
+#    if defined(SHA3_MODE)
+_Static_assert(sizeof(keccakx8_state) <=
+                   sizeof(((sample_y_stream *)0)->nway_opaque),
+               "sample_y_stream nway_opaque fits keccakx8_state");
+#    else
 _Static_assert(sizeof(xof_ctx_avx512) <=
                    sizeof(((sample_y_stream *)0)->nway_opaque),
                "sample_y_stream nway_opaque fits xof_ctx_avx512");
+#    endif
 #endif
 
 #if defined(USE_AVX512_XOF_NWAY) && defined(__AVX512F__) && \

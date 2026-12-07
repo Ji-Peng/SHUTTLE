@@ -1079,9 +1079,16 @@ void sample_c(poly *c, const uint8_t seedC[CHALLENGESEEDBYTES])
         (SAMPLE_Y_HALF_LANES * SAMPLE_Y_LANE_UNIT_BYTES)
 _Static_assert(SAMPLE_Y_HALF_LANES == XOF_LANES_AVX2,
                "SampleY half-unit lane count matches XOF_LANES_AVX2");
+#    if defined(SHA3_MODE)
+_Static_assert(
+    2 * sizeof(keccakx4_state) <=
+        sizeof(((sample_y_stream *)0)->nway_opaque),
+    "sample_y_stream nway_opaque fits two keccakx4_state states");
+#    else
 _Static_assert(2 * sizeof(xof_ctx_avx2) <=
                    sizeof(((sample_y_stream *)0)->nway_opaque),
                "sample_y_stream nway_opaque fits two xof_ctx_avx2 states");
+#    endif
 
 #    if defined(SHA3_MODE)
 static inline void shakex4_extract_sample_y_rate(uint8_t *dst,
