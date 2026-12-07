@@ -18,7 +18,12 @@
 
 #include <stdint.h>
 #include <string.h>
-#if defined(__AVX2__)
+#if defined(USE_AVX2_NTT) || defined(USE_AVX2_SAMPLER) || \
+    defined(USE_AVX512_NTT) || defined(USE_AVX512_SAMPLER)
+#    define RANS_SIMD_BACKEND 1
+#endif
+#if defined(RANS_SIMD_BACKEND) && \
+    (defined(__AVX2__) || defined(__AVX512F__))
 #    include <immintrin.h>
 #endif
 
@@ -710,7 +715,7 @@ static inline int enc_put_safe(uint32_t *xp, uint8_t *out, size_t *posp,
 }
 
 #if RANS_INTERLEAVED_STREAMS == 2
-#    if defined(__x86_64__) && \
+#    if defined(RANS_SIMD_BACKEND) && defined(__x86_64__) && \
         (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
 #        define RANS_ENC_OFFS 1
 /* Convert src[0..cnt-1] to byte offsets (s + tbl_off) << 4 into
@@ -826,7 +831,11 @@ static inline uint8_t *enc_pair_loop_off_sr(
         "sub $4, %[sp]\n\t"
         "cmp %[end], %[sp]\n\t"
         "jne 1b\n\t"
+#        ifdef __ELF__
         ".subsection 1\n\t"
+#        else
+        "jmp 7f\n\t"
+#        endif
         "3:\n\t"
         "shr $8, %k[q1]\n\t"
         "cmp %k[q1], %k[t0]\n\t"
@@ -845,7 +854,11 @@ static inline uint8_t *enc_pair_loop_off_sr(
         "mov %b[t0], -2(%[op])\n\t"
         "inc %k[t2]\n\t"
         "jmp 6b\n\t"
+#        ifdef __ELF__
         ".previous\n\t"
+#        else
+        "7:\n\t"
+#        endif
         : [x0] "+Q"(x0), [x1] "+Q"(x1), [q0] "+r"(q0), [q1] "+r"(q1),
           [op] "+r"(op), [sp] "+r"(sp), [t0] "=&Q"(t0), [t1] "=&r"(t1),
           [t2] "=&Q"(t2), [e] "=&r"(e)
