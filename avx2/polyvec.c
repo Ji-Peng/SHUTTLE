@@ -438,6 +438,100 @@ static size_t uniform_reject_block_avx2(uint16_t *dst, size_t *cnt,
     }
     return in;
 }
+
+/* Left-pack shuffle table for eight uint16 lanes: entry m is the pshufb
+ * control that moves the lanes selected by the 8-bit mask m, in ascending
+ * order, to the front and zeroes the rest.  Built by the preprocessor from
+ * its definition: byte b of entry m selects byte (b & 1) of lane p, where
+ * p is the (b >> 1)-th set bit of m, i.e. the number of prefixes m[0..k]
+ * that hold at most b >> 1 set bits; 0x80 (zero) once m has no such bit.
+ */
+#    define RJ_BIT(m, k) (((m) >> (k)) & 1)
+#    define RJ_PC0(m) RJ_BIT(m, 0)
+#    define RJ_PC1(m) (RJ_PC0(m) + RJ_BIT(m, 1))
+#    define RJ_PC2(m) (RJ_PC1(m) + RJ_BIT(m, 2))
+#    define RJ_PC3(m) (RJ_PC2(m) + RJ_BIT(m, 3))
+#    define RJ_PC4(m) (RJ_PC3(m) + RJ_BIT(m, 4))
+#    define RJ_PC5(m) (RJ_PC4(m) + RJ_BIT(m, 5))
+#    define RJ_PC6(m) (RJ_PC5(m) + RJ_BIT(m, 6))
+#    define RJ_PC7(m) (RJ_PC6(m) + RJ_BIT(m, 7))
+#    define RJ_POS(m, i)                                                \
+        ((RJ_PC0(m) <= (i)) + (RJ_PC1(m) <= (i)) + (RJ_PC2(m) <= (i)) + \
+         (RJ_PC3(m) <= (i)) + (RJ_PC4(m) <= (i)) + (RJ_PC5(m) <= (i)) + \
+         (RJ_PC6(m) <= (i)) + (RJ_PC7(m) <= (i)))
+#    define RJ_BYTE(m, b)                                  \
+        ((uint8_t)((RJ_PC7(m) > ((b) >> 1))                \
+                       ? 2 * RJ_POS(m, (b) >> 1) + ((b)&1) \
+                       : 0x80))
+#    define RJ_ENTRY(m)                                                 \
+        {                                                               \
+            RJ_BYTE(m, 0), RJ_BYTE(m, 1), RJ_BYTE(m, 2), RJ_BYTE(m, 3), \
+                RJ_BYTE(m, 4), RJ_BYTE(m, 5), RJ_BYTE(m, 6),            \
+                RJ_BYTE(m, 7), RJ_BYTE(m, 8), RJ_BYTE(m, 9),            \
+                RJ_BYTE(m, 10), RJ_BYTE(m, 11), RJ_BYTE(m, 12),         \
+                RJ_BYTE(m, 13), RJ_BYTE(m, 14), RJ_BYTE(m, 15)          \
+        }
+#    define RJ_ENTRY4(m)                                   \
+        RJ_ENTRY(m), RJ_ENTRY((m) + 1), RJ_ENTRY((m) + 2), \
+            RJ_ENTRY((m) + 3)
+#    define RJ_ENTRY16(m)                                     \
+        RJ_ENTRY4(m), RJ_ENTRY4((m) + 4), RJ_ENTRY4((m) + 8), \
+            RJ_ENTRY4((m) + 12)
+#    define RJ_ENTRY64(m)                                          \
+        RJ_ENTRY16(m), RJ_ENTRY16((m) + 16), RJ_ENTRY16((m) + 32), \
+            RJ_ENTRY16((m) + 48)
+static const uint8_t rej_pack_u16[256][16] __attribute__((aligned(16))) = {
+    RJ_ENTRY64(0), RJ_ENTRY64(64), RJ_ENTRY64(128), RJ_ENTRY64(192)};
+
+/* uniform_reject_lane_avx2 -- accept the first `want` uniform coeffs of
+ * one ExpandA lane from its resident first slice `src` (`incap` whole
+ * candidates), 16 candidates per step, into dst[0..).
+ *
+ * A lane's outputs are its a_gen chunk followed by its A-hat chunk, so the
+ * lane is one run of `want` accepted candidates.  Only that prefix of the
+ * accepted stream is used: a step that overshoots `want` writes at most 15
+ * extra coeffs into the caller's slack (dst holds want + 16) and the
+ * stream is not read again.  The scan stops at the first step that
+ * reaches `want` or when fewer than 16 candidates remain; in the latter
+ * case every accepted coeff so far is part of the prefix and *consumed
+ * (a multiple of 16) is the exact cursor for the scalar continuation.
+ * Returns the number of coeffs written (>= want unless the slice ran
+ * short).  ExpandA output is public, so the accept masks may steer the
+ * store offsets. */
+static size_t uniform_reject_lane_avx2(uint16_t *dst, size_t want,
+                                       const uint8_t *src, size_t incap,
+                                       size_t *consumed)
+{
+    const uint32_t qmask = (1u << DQ_BITS) - 1u;
+    const __m256i maskv = _mm256_set1_epi16((short)qmask);
+    const __m256i qm1 = _mm256_set1_epi16((short)((uint16_t)Q - 1u));
+    size_t in = 0, cnt = 0;
+    while (cnt < want && in + 16 <= incap) {
+        __m256i f = _mm256_and_si256(
+            _mm256_loadu_si256((const __m256i *)(src + 2 * in)), maskv);
+        __m256i acc = _mm256_cmpeq_epi16(_mm256_min_epu16(f, qm1), f);
+        /* one accept bit per candidate: pack the 16-bit masks to bytes */
+        uint32_t good = (uint32_t)_mm_movemask_epi8(
+            _mm_packs_epi16(_mm256_castsi256_si128(acc),
+                            _mm256_extracti128_si256(acc, 1)));
+        uint32_t m0 = good & 0xFFu, m1 = good >> 8;
+        _mm_storeu_si128(
+            (__m128i *)(dst + cnt),
+            _mm_shuffle_epi8(
+                _mm256_castsi256_si128(f),
+                _mm_load_si128((const __m128i *)rej_pack_u16[m0])));
+        cnt += (size_t)_mm_popcnt_u32(m0);
+        _mm_storeu_si128(
+            (__m128i *)(dst + cnt),
+            _mm_shuffle_epi8(
+                _mm256_extracti128_si256(f, 1),
+                _mm_load_si128((const __m128i *)rej_pack_u16[m1])));
+        cnt += (size_t)_mm_popcnt_u32(m1);
+        in += 16;
+    }
+    *consumed = in;
+    return cnt;
+}
 #endif /* USE_AVX2_SAMPLER && __AVX2__ */
 
 /* Sample `count` uniform coeffs in [0,q) (ascending index) into `dst`.
@@ -548,8 +642,34 @@ void expand_a(poly16 agen[EM], poly16 hAgen[EM * ELL],
                 us[t].avail = EXPAND_A_FIRST_DRAW;
                 us[t].drawn = EXPAND_A_FIRST_DRAW;
                 us[t].ctx_ready = 0;
+#    if defined(USE_AVX2_SAMPLER) && defined(__AVX2__)
+                {
+                    /* One accepted run per lane (a_gen chunk, then A-hat
+                     * chunk), 16 slack slots for the last step. */
+                    uint16_t lane[UNIFORM_LANE_COEFFS + 16];
+                    size_t used, got;
+                    _Static_assert(
+                        (size_t)EM * N / XOF_STREAMS +
+                                (size_t)EM * ELL * N / XOF_STREAMS ==
+                            UNIFORM_LANE_COEFFS,
+                        "lane run = a_gen chunk + A-hat chunk");
+                    got = uniform_reject_lane_avx2(
+                        lane, UNIFORM_LANE_COEFFS, us[t].buf,
+                        EXPAND_A_FIRST_DRAW / (size_t)BQ, &used);
+                    if (got < UNIFORM_LANE_COEFFS) {
+                        us[t].pos = used * (size_t)BQ;
+                        uniform_reject_chunk(&us[t], lane + got,
+                                             UNIFORM_LANE_COEFFS - got);
+                    }
+                    memcpy(abar + (size_t)t * wa, lane,
+                           wa * sizeof(uint16_t));
+                    memcpy(hbar + (size_t)t * wh, lane + wa,
+                           wh * sizeof(uint16_t));
+                }
+#    else
                 uniform_reject_chunk(&us[t], abar + (size_t)t * wa, wa);
                 uniform_reject_chunk(&us[t], hbar + (size_t)t * wh, wh);
+#    endif
             }
             free(us);
             return;

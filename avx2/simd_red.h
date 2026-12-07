@@ -289,6 +289,46 @@ static inline void simd_commit_split_poly(int32_t *comY_0, int32_t *comY_h,
     }
 }
 
+/* Input ranges of the fused signer hint below.  comY is the lift output
+ * in [0,2q).  z2 is the e-part of the compressed IRS response: every IRS
+ * transition moves a coefficient of y by at most SIGN_SK_MAX, so
+ * |z2| <= SIGN_Z_MAX < q and comY - 2*z2 lies in (-2q, 4q).  The UseHint
+ * numerator (comY_h*alpha_h + bit - wt) >> 1 lies in [-q, q) because
+ * H_h*alpha_h == 2(q-1).  On these ranges the mod-2q and the centered
+ * mod-q reductions are exact with conditional adds and subtracts. */
+#define SIGN_SK_MAX_SE                                            \
+    ((ALPHA_S * BS_ENC) > (ALPHA_E * BE_ENC) ? (ALPHA_S * BS_ENC) \
+                                             : (ALPHA_E * BE_ENC))
+#define SIGN_SK_MAX (ALPHA_1 > SIGN_SK_MAX_SE ? ALPHA_1 : SIGN_SK_MAX_SE)
+#define SIGN_Z_MAX \
+    (WIDE_K * WIDE_RCDT_LEN + WIDE_K - 1 + TAU * SIGN_SK_MAX)
+_Static_assert(SIGN_Z_MAX < Q, "|z2| < q");
+_Static_assert((int64_t)HH *ALPHA_H == 2 * ((int64_t)Q - 1),
+               "H_h * alpha_h == 2(q-1)");
+
+/* x in (-2q, 4q) -> x mod 2q in [0, 2q). */
+static inline __m256i simd_mod_2q_narrow(__m256i x)
+{
+    const __m256i vdq = _mm256_set1_epi32((int)DQ);
+    const __m256i vdqm1 = _mm256_set1_epi32((int)DQ - 1);
+    x = _mm256_add_epi32(x,
+                         _mm256_and_si256(_mm256_srai_epi32(x, 31), vdq));
+    return _mm256_sub_epi32(
+        x, _mm256_and_si256(_mm256_cmpgt_epi32(x, vdqm1), vdq));
+}
+
+/* x in [-q, q) -> centered residue mod q in [-(q-1)/2, (q-1)/2]. */
+static inline __m256i simd_pm_q_narrow(__m256i x)
+{
+    const __m256i vq = _mm256_set1_epi32((int)Q);
+    const __m256i hi = _mm256_set1_epi32((int)((Q - 1) / 2));
+    const __m256i nhi = _mm256_set1_epi32(-(int)((Q - 1) / 2));
+    x = _mm256_sub_epi32(x,
+                         _mm256_and_si256(_mm256_cmpgt_epi32(x, hi), vq));
+    return _mm256_add_epi32(
+        x, _mm256_and_si256(_mm256_cmpgt_epi32(nhi, x), vq));
+}
+
 /* Fused signer MakeHint + UseHint + z2p squared-norm accumulation for one
  * commitment polynomial slot (p0 != 0 for slot 0 where c0 = LSB(z0 - c)).
  */
@@ -306,9 +346,9 @@ static inline int64_t simd_sign_hint_z2p_poly(
         __m256i w1 = _mm256_loadu_si256((const __m256i *)&comY[k + 8]);
         __m256i z2_0 = _mm256_loadu_si256((const __m256i *)&z2[k]);
         __m256i z2_1 = _mm256_loadu_si256((const __m256i *)&z2[k + 8]);
-        __m256i wt0 = simd_reduce_mod_2q(
+        __m256i wt0 = simd_mod_2q_narrow(
             _mm256_sub_epi32(w0, _mm256_slli_epi32(z2_0, 1)));
-        __m256i wt1 = simd_reduce_mod_2q(
+        __m256i wt1 = simd_mod_2q_narrow(
             _mm256_sub_epi32(w1, _mm256_slli_epi32(z2_1, 1)));
         __m256i hbw0 = _mm256_loadu_si256((const __m256i *)&comY_h[k]);
         __m256i hbw1 = _mm256_loadu_si256((const __m256i *)&comY_h[k + 8]);
@@ -333,9 +373,9 @@ static inline int64_t simd_sign_hint_z2p_poly(
             app0 = _mm256_add_epi32(app0, _mm256_and_si256(d0, vone));
             app1 = _mm256_add_epi32(app1, _mm256_and_si256(d1, vone));
         }
-        __m256i r0 = simd_bmodpm_q(
+        __m256i r0 = simd_pm_q_narrow(
             _mm256_srai_epi32(_mm256_sub_epi32(app0, wt0), 1));
-        __m256i r1 = simd_bmodpm_q(
+        __m256i r1 = simd_pm_q_narrow(
             _mm256_srai_epi32(_mm256_sub_epi32(app1, wt1), 1));
         if (z2p != NULL) {
             _mm256_storeu_si256((__m256i *)&z2p[k], r0);

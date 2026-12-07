@@ -531,6 +531,40 @@ static void compute_t_prof(poly *t, const poly16 *bh_i,
 #endif
 }
 
+#ifdef SHUTTLE_ROUNDING_SIMD
+/* The signer's mask y' = CompressY(y) is small: SampleY outputs
+ * y = +-(WIDE_K*x + lo) with the CDT index x <= WIDE_RCDT_LEN and
+ * 0 <= lo < WIDE_K, and CompressY divides by an alpha >= 1 with rounding,
+ * so |y'| <= YP_MAX < q.  For such inputs freeze(v) is one conditional add
+ * of q, and freeze(t + v) for t in [0,q) is one conditional add and one
+ * conditional subtract of q.  mat_mul_2q_native (and mat_mul_2q) is only
+ * called by Sign on y'. */
+#    define YP_MAX (WIDE_K * WIDE_RCDT_LEN + WIDE_K - 1)
+_Static_assert(YP_MAX < Q, "|y'| < q");
+_Static_assert(ALPHA_1 >= 1 && ALPHA_S >= 1 && ALPHA_E >= 1,
+               "CompressY never grows a coefficient");
+
+/* poly_small_to_ntt_dom: poly_to_ntt_dom for |coeff| < q. */
+static void poly_small_to_ntt_dom(poly16 *out, const poly *in)
+{
+    const __m256i vq = _mm256_set1_epi32((int)Q);
+    unsigned k;
+    for (k = 0; k < N; k += 16) {
+        __m256i a = _mm256_loadu_si256((const __m256i *)&in->coeffs[k]);
+        __m256i b =
+            _mm256_loadu_si256((const __m256i *)&in->coeffs[k + 8]);
+        a = _mm256_add_epi32(
+            a, _mm256_and_si256(_mm256_srai_epi32(a, 31), vq));
+        b = _mm256_add_epi32(
+            b, _mm256_and_si256(_mm256_srai_epi32(b, 31), vq));
+        _mm256_storeu_si256(
+            (__m256i *)&out->coeffs[k],
+            _mm256_permute4x64_epi64(_mm256_packus_epi32(a, b), 0xD8));
+    }
+    poly_ntt_simd(out);
+}
+#endif
+
 void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
                        const poly16 bhat[EM],
                        const poly16 Ahat_native[EM * ELL])
@@ -546,9 +580,15 @@ void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
 
     {
         PROF_START(t_fwd);
+#ifdef SHUTTLE_ROUNDING_SIMD
+        poly_small_to_ntt_dom(&sec.x0h, &yp[0]);
+        for (j = 0; j < ELL; ++j)
+            poly_small_to_ntt_dom(&sec.xsh[j], &yp[1 + j]);
+#else
         poly_to_ntt_dom(&sec.x0h, &yp[0]);
         for (j = 0; j < ELL; ++j)
             poly_to_ntt_dom(&sec.xsh[j], &yp[1 + j]);
+#endif
         PROF_STOP(PT_NTT_FWD, t_fwd);
     }
 
@@ -559,12 +599,16 @@ void mat_mul_2q_native(poly comY[EM], const poly yp[KVEC],
         {
             const simdv vone = simdv_set1(1);
             const simdv vq = simdv_set1((int)Q);
+            const simdv vqm1 = simdv_set1((int)Q - 1);
             const simdv vdq = simdv_set1((int)DQ);
             for (k = 0; k < N; k += SIMD_W) {
+                /* t in [0,q) and |y'| < q: t + y' in (-q, 2q) */
                 simdv tv =
                     simdv_add(simdv_load(&sec.t.coeffs[k]),
                               simdv_load(&yp[1 + ELL + i].coeffs[k]));
-                tv = simd_freeze(tv);
+                tv = simdv_add(tv, simdv_and(simdv_srai(tv, 31), vq));
+                tv = simdv_sub(
+                    tv, simdv_and(_mm256_cmpgt_epi32(tv, vqm1), vq));
                 simdv v = simdv_add(tv, tv);
                 if (i == 0) {
                     simdv par =
