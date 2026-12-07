@@ -1024,6 +1024,8 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         uint64_t xq[16];
         int64_t frac[16];
         uint32_t a[16];
+        sampler_u_res ell;
+        uint32_t s32;
     } __attribute__((aligned(64))) tmp;
     unsigned int base;
 
@@ -1034,10 +1036,9 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         int k;
 
         for (i = 0; i < take; ++i) {
-            uint32_t s32;
             irs_unpack_coin(coins + (size_t)(base + i) * IRS_BLOCK_BYTES,
-                            &tmp.a[i], &s32, &tmp.xq[i]);
-            tmp.sel[i] = s32;
+                            &tmp.a[i], &tmp.s32, &tmp.xq[i]);
+            tmp.sel[i] = tmp.s32;
         }
         for (; i < 16u; ++i) {
             tmp.a[i] = 1u;
@@ -1070,10 +1071,9 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         _mm512_store_si512((void *)&tmp.frac[8], acc1);
 
         for (i = 0; i < take; ++i) {
-            sampler_u_res ell;
-            ell.frac_q62 = tmp.frac[i];
-            ell.a = tmp.a[i];
-            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(ell));
+            tmp.ell.frac_q62 = tmp.frac[i];
+            tmp.ell.a = tmp.a[i];
+            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(tmp.ell));
         }
     }
 
@@ -1187,6 +1187,7 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
     struct {
         int64_t frac[16];
         uint32_t a[16];
+        sampler_u_res ell;
     } __attribute__((aligned(32))) tmp;
     unsigned int base;
 
@@ -1269,10 +1270,9 @@ static void irs_decode_u_ceil_batch(int64_t *u_ceil, const uint8_t *coins,
         }
 
         for (i = 0; i < take; ++i) {
-            sampler_u_res ell;
-            ell.frac_q62 = tmp.frac[i];
-            ell.a = tmp.a[i];
-            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(ell));
+            tmp.ell.frac_q62 = tmp.frac[i];
+            tmp.ell.a = tmp.a[i];
+            u_ceil[base + i] = u_q44_to_ceil(sampler_u_to_u_q44(tmp.ell));
         }
     }
 
@@ -1484,28 +1484,33 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
                    const poly y[KVEC], const poly *c,
                    const poly sk_tilde[KVEC])
 {
-    int64_t V;
     unsigned cnt = 0, s;
-    irs_state st;
     /* Support of the public challenge c in ascending order. */
     unsigned short jl[N + IRS_JL_SLACK];
 #if defined(SHUTTLE_IRS_SIMD)
-    int64_t u_ceil[TAU];
-    irs_bdry_ctx bdry;
-    /* Window offsets (N - j) and signs of the previous and the current
-     * block; the first pass reads no previous block. */
+    struct {
+        irs_state st;
+        irs_bdry_ctx bdry;
+        int64_t u_ceil[TAU];
+        int64_t dot[IRS_BLK];
+        int64_t cross;
+        int64_t V;
+        int32_t ev[IRS_BLK];
+    } __attribute__((aligned(64))) ws;
+    /* Window offsets (N - j) of the previous and the current block; the
+     * first pass reads no previous block. */
     unsigned op[IRS_BLK] = {N, N}, on[IRS_BLK];
-    int32_t ev[IRS_BLK] = {1, 1};
-    int64_t dot[IRS_BLK], cross;
 
     cnt = irs_collect_jl(jl, c);
     if (cnt == 0u) {
         memmove(z, y, KVEC * sizeof(poly));
         return;
     }
-    irs_decode_u_ceil_batch(u_ceil, coins, cnt);
-    V = irs_state_load_norm2(&st, y, sk_tilde);
-    irs_bdry_init(&bdry, V);
+    ws.ev[0] = 1;
+    ws.ev[1] = 1;
+    irs_decode_u_ceil_batch(ws.u_ceil, coins, cnt);
+    ws.V = irs_state_load_norm2(&ws.st, y, sk_tilde);
+    irs_bdry_init(&ws.bdry, ws.V);
     for (s = 0; s < cnt; s += IRS_BLK) {
         unsigned m;
         int64_t t1;
@@ -1513,35 +1518,41 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
         for (m = 0; m < IRS_BLK; ++m)
             on[m] = (s + m < cnt) ? N - jl[s + m] : N;
         if (s == 0)
-            irs_block_pass(&st, NULL, 0, 0, op, ev, 1, on, dot, &cross);
+            irs_block_pass(&ws.st, NULL, 0, 0, op, ws.ev, 1, on, ws.dot,
+                           &ws.cross);
         else
-            irs_block_pass(&st, NULL, 0, 2, op, ev, 1, on, dot, &cross);
-        ev[0] = R_decide_u_ceil(dot[0], &bdry, u_ceil[s]);
-        t1 = dot[1] - (int64_t)ev[0] * cross;
-        ev[1] =
-            (s + 1 < cnt) ? R_decide_u_ceil(t1, &bdry, u_ceil[s + 1]) : 1;
+            irs_block_pass(&ws.st, NULL, 0, 2, op, ws.ev, 1, on, ws.dot,
+                           &ws.cross);
+        ws.ev[0] = R_decide_u_ceil(ws.dot[0], &ws.bdry, ws.u_ceil[s]);
+        t1 = ws.dot[1] - (int64_t)ws.ev[0] * ws.cross;
+        ws.ev[1] = (s + 1 < cnt)
+                       ? R_decide_u_ceil(t1, &ws.bdry, ws.u_ceil[s + 1])
+                       : 1;
         for (m = 0; m < IRS_BLK; ++m)
             op[m] = on[m];
     }
     /* cnt is public: an odd count leaves one step in the last block. */
     if (cnt & 1u)
-        irs_block_pass(&st, z, 0, 1, op, ev, 0, on, dot, &cross);
+        irs_block_pass(&ws.st, z, 0, 1, op, ws.ev, 0, on, ws.dot,
+                       &ws.cross);
     else
-        irs_block_pass(&st, z, 0, 2, op, ev, 0, on, dot, &cross);
-    shuttle_zeroize(&st, sizeof(st));
-    shuttle_zeroize(u_ceil, (size_t)cnt * sizeof(u_ceil[0]));
-    shuttle_zeroize(&bdry, sizeof(bdry));
-    shuttle_zeroize(ev, sizeof(ev));
-    shuttle_zeroize(dot, sizeof(dot));
-    shuttle_zeroize(&cross, sizeof(cross));
+        irs_block_pass(&ws.st, z, 0, 2, op, ws.ev, 0, on, ws.dot,
+                       &ws.cross);
+    shuttle_zeroize(&ws, sizeof(ws));
 #else
-    int64_t t;
+    struct {
+        irs_state st;
+        int64_t V;
+        int64_t t;
+        sampler_u_res ell;
+        int32_t e;
+    } ws;
     unsigned j;
     /* Byte cursor into coins; advances by 18 per transition. */
     size_t cur = 0;
 
     /* V = <sk_tilde, sk_tilde>, computed ONCE (isometry). */
-    V = sk_tilde_norm2(sk_tilde);
+    ws.V = sk_tilde_norm2(sk_tilde);
 
     /*
      * Strict ascending traversal of the indices j with c[j] == 1.  c is
@@ -1551,17 +1562,17 @@ void reject_sample(const uint8_t coins[IRS_COIN_BYTES], poly z[KVEC],
     for (j = 0; j < N; ++j)
         if (c->coeffs[j] == 1)
             jl[cnt++] = (unsigned short)j;
-    irs_state_load(&st, y, sk_tilde);
-    t = (cnt > 0) ? irs_dot(&st, jl[0]) : 0;
+    irs_state_load(&ws.st, y, sk_tilde);
+    ws.t = (cnt > 0) ? irs_dot(&ws.st, jl[0]) : 0;
     for (s = 0; s < cnt; ++s) {
-        sampler_u_res ell =
-            sampler_u_decode(coins + cur, coins + cur + 10);
-        int32_t e = R_decide(t, V, ell);
+        ws.ell = sampler_u_decode(coins + cur, coins + cur + 10);
+        ws.e = R_decide(ws.t, ws.V, ws.ell);
         cur += IRS_BLOCK_BYTES;
-        t = irs_update_dot(&st, jl[s], e, (s + 1 < cnt) ? jl[s + 1] : N);
+        ws.t = irs_update_dot(&ws.st, jl[s], ws.e,
+                              (s + 1 < cnt) ? jl[s + 1] : N);
     }
-    irs_state_store(z, &st);
-    shuttle_zeroize(&st, sizeof(st));
+    irs_state_store(z, &ws.st);
+    shuttle_zeroize(&ws, sizeof(ws));
 #endif
 }
 
@@ -1579,15 +1590,18 @@ void reject_sample_sign_blk(const uint8_t coins[IRS_COIN_BYTES],
                             poly z[KVEC], const poly y[KVEC],
                             const poly *c, const poly sk_full[KVEC])
 {
-    int64_t V = (int64_t)ALPHA_1 * ALPHA_1;
+    struct {
+        irs_state st;
+        irs_bdry_ctx bdry;
+        int64_t u_ceil[TAU];
+        int64_t dot[IRS_BLK];
+        int64_t cross;
+        int64_t V;
+        int32_t ev[IRS_BLK];
+    } __attribute__((aligned(64))) ws;
     unsigned cnt = 0, s, comp, k;
-    irs_state st;
     unsigned short jl[N + IRS_JL_SLACK];
-    int64_t u_ceil[TAU];
-    irs_bdry_ctx bdry;
     unsigned op[IRS_BLK] = {N, N}, on[IRS_BLK];
-    int32_t ev[IRS_BLK] = {1, 1};
-    int64_t dot[IRS_BLK], cross;
     const __m256i vz = _mm256_setzero_si256();
 
     memmove(&z[0], &y[0], sizeof(poly));
@@ -1596,7 +1610,10 @@ void reject_sample_sign_blk(const uint8_t coins[IRS_COIN_BYTES],
         memmove(&z[1], &y[1], (KVEC - 1) * sizeof(poly));
         return;
     }
-    irs_decode_u_ceil_batch(u_ceil, coins, cnt);
+    ws.V = (int64_t)ALPHA_1 * ALPHA_1;
+    ws.ev[0] = 1;
+    ws.ev[1] = 1;
+    irs_decode_u_ceil_batch(ws.u_ceil, coins, cnt);
 
     {
         __m256i vacc = vz;
@@ -1619,9 +1636,9 @@ void reject_sample_sign_blk(const uint8_t coins[IRS_COIN_BYTES],
                         _mm256_loadu_si256(
                             (const __m256i *)&y[comp].coeffs[k + 24])),
                     0xD8);
-                _mm256_store_si256((__m256i *)(st.row[comp].z + k), y0);
+                _mm256_store_si256((__m256i *)(ws.st.row[comp].z + k), y0);
                 _mm256_store_si256(
-                    (__m256i *)(st.row[comp].z + k + IRS_VEC), y1);
+                    (__m256i *)(ws.st.row[comp].z + k + IRS_VEC), y1);
 
                 __m256i s0 = _mm256_mullo_epi16(
                     _mm256_permute4x64_epi64(
@@ -1644,60 +1661,61 @@ void reject_sample_sign_blk(const uint8_t coins[IRS_COIN_BYTES],
                                     .coeffs[k + 24])),
                         0xD8),
                     valpha);
-                _mm256_store_si256((__m256i *)(st.row[comp].ext + N + k),
-                                   s0);
                 _mm256_store_si256(
-                    (__m256i *)(st.row[comp].ext + N + k + IRS_VEC), s1);
-                _mm256_store_si256((__m256i *)(st.row[comp].ext + k),
+                    (__m256i *)(ws.st.row[comp].ext + N + k), s0);
+                _mm256_store_si256(
+                    (__m256i *)(ws.st.row[comp].ext + N + k + IRS_VEC),
+                    s1);
+                _mm256_store_si256((__m256i *)(ws.st.row[comp].ext + k),
                                    _mm256_sub_epi16(vz, s0));
                 _mm256_store_si256(
-                    (__m256i *)(st.row[comp].ext + k + IRS_VEC),
+                    (__m256i *)(ws.st.row[comp].ext + k + IRS_VEC),
                     _mm256_sub_epi16(vz, s1));
                 vacc = irs_dot_acc(vacc, s0, s0);
                 vacc = irs_dot_acc(vacc, s1, s1);
             }
         }
-        V += irs_hsum64(vacc);
+        ws.V += irs_hsum64(vacc);
     }
 
-    irs_bdry_init(&bdry, V);
+    irs_bdry_init(&ws.bdry, ws.V);
     for (s = 0; s < cnt; s += IRS_BLK) {
         unsigned m;
         int64_t t1;
         for (m = 0; m < IRS_BLK; ++m)
             on[m] = (s + m < cnt) ? N - jl[s + m] : N;
         if (s == 0)
-            irs_block_pass(&st, NULL, 1, 0, op, ev, 1, on, dot, &cross);
+            irs_block_pass(&ws.st, NULL, 1, 0, op, ws.ev, 1, on, ws.dot,
+                           &ws.cross);
         else
-            irs_block_pass(&st, NULL, 1, 2, op, ev, 1, on, dot, &cross);
-        dot[0] += (int64_t)ALPHA_1 * (int64_t)z[0].coeffs[jl[s]];
+            irs_block_pass(&ws.st, NULL, 1, 2, op, ws.ev, 1, on, ws.dot,
+                           &ws.cross);
+        ws.dot[0] += (int64_t)ALPHA_1 * (int64_t)z[0].coeffs[jl[s]];
         if (s + 1 < cnt)
-            dot[1] += (int64_t)ALPHA_1 * (int64_t)z[0].coeffs[jl[s + 1]];
-        ev[0] = R_decide_u_ceil(dot[0], &bdry, u_ceil[s]);
+            ws.dot[1] +=
+                (int64_t)ALPHA_1 * (int64_t)z[0].coeffs[jl[s + 1]];
+        ws.ev[0] = R_decide_u_ceil(ws.dot[0], &ws.bdry, ws.u_ceil[s]);
         z[0].coeffs[jl[s]] -=
-            (int32_t)ALPHA_1 * (int32_t)ct_barrier_u32((uint32_t)ev[0]);
-        t1 = dot[1] - (int64_t)ev[0] * cross;
+            (int32_t)ALPHA_1 * (int32_t)ct_barrier_u32((uint32_t)ws.ev[0]);
+        t1 = ws.dot[1] - (int64_t)ws.ev[0] * ws.cross;
         if (s + 1 < cnt) {
-            ev[1] = R_decide_u_ceil(t1, &bdry, u_ceil[s + 1]);
+            ws.ev[1] = R_decide_u_ceil(t1, &ws.bdry, ws.u_ceil[s + 1]);
             z[0].coeffs[jl[s + 1]] -=
                 (int32_t)ALPHA_1 *
-                (int32_t)ct_barrier_u32((uint32_t)ev[1]);
+                (int32_t)ct_barrier_u32((uint32_t)ws.ev[1]);
         } else {
-            ev[1] = 1;
+            ws.ev[1] = 1;
         }
         for (m = 0; m < IRS_BLK; ++m)
             op[m] = on[m];
     }
     if (cnt & 1u)
-        irs_block_pass(&st, z, 1, 1, op, ev, 0, on, dot, &cross);
+        irs_block_pass(&ws.st, z, 1, 1, op, ws.ev, 0, on, ws.dot,
+                       &ws.cross);
     else
-        irs_block_pass(&st, z, 1, 2, op, ev, 0, on, dot, &cross);
-    shuttle_zeroize(&st.row[1], (KVEC - 1) * sizeof(st.row[0]));
-    shuttle_zeroize(u_ceil, (size_t)cnt * sizeof(u_ceil[0]));
-    shuttle_zeroize(&bdry, sizeof(bdry));
-    shuttle_zeroize(ev, sizeof(ev));
-    shuttle_zeroize(dot, sizeof(dot));
-    shuttle_zeroize(&cross, sizeof(cross));
+        irs_block_pass(&ws.st, z, 1, 2, op, ws.ev, 0, on, ws.dot,
+                       &ws.cross);
+    shuttle_zeroize(&ws.st.row[1], sizeof(ws) - sizeof(ws.st.row[0]));
 }
 #    else
 /*
@@ -1757,6 +1775,7 @@ unsigned int reject_sample_sign_ev(const uint8_t coins[IRS_COIN_BYTES],
         int64_t D[128];
         int64_t u_ceil[128];
         int32_t delta[128];
+        int32_t hs[12];
         irs_bdry_ctx bdry;
     } __attribute__((aligned(32))) ws;
     unsigned cnt, s, comp, k;
@@ -1847,7 +1866,6 @@ unsigned int reject_sample_sign_ev(const uint8_t coins[IRS_COIN_BYTES],
                 ws.ext16 + ((s + 11u < cnt) ? (N - jl_out[s + 11u]) : N);
             __m256i a0 = vz, a1 = vz, a2 = vz, a3 = vz, a4 = vz, a5 = vz;
             __m256i a6 = vz, a7 = vz, a8 = vz, a9 = vz, a10 = vz, a11 = vz;
-            int32_t hs[12];
             unsigned m;
 
             for (k = 0; k < N; k += 16) {
@@ -1886,10 +1904,10 @@ unsigned int reject_sample_sign_ev(const uint8_t coins[IRS_COIN_BYTES],
                         : "+x"(a6), "+x"(a7), "+x"(a8), "+x"(a9),
                           "+x"(a10), "+x"(a11));
             }
-            irs_hsum32_x12(hs, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10,
-                           a11);
+            irs_hsum32_x12(ws.hs, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9,
+                           a10, a11);
             for (m = 0; m < 12u && s + m < cnt; ++m)
-                ws.D[s + m] += alpha * (int64_t)hs[m];
+                ws.D[s + m] += alpha * (int64_t)ws.hs[m];
         }
     }
 
