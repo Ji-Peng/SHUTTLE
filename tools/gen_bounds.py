@@ -85,6 +85,10 @@ BOUNDS = {
     512: (Decimal("293.30"), Decimal("290"), Decimal("22939.62")),
 }
 
+# Prime modulus q per mode (verbatim from ref/params.h).  The sUF argument
+# needs the MSIS difference bound 2*B_v below q (main() asserts it).
+Q_MOD = {128: 15361, 256: 61441, 512: 59393}
+
 # Masking distribution parameters (verbatim from ref/params.h):
 # (n, ell, em, (ry0, alpha_1), (rys, alpha_s), (rye, alpha_e)) with
 # y_{b,i} ~ D_{Z, ry_b}^n (ry_0 = ry_s = ry_e = RY = 825 in all modes).
@@ -320,6 +324,8 @@ def main():
     for mode in (128, 256, 512):
         bk, bkp, bv = BOUNDS[mode]
         bk2, bkp2, bv2 = bk * bk, bkp * bkp, bv * bv
+        assert 2 * bv < Q_MOD[mode], (
+            f"SHUTTLE-{mode}: 2*B_v = {2 * bv} must stay below q = {Q_MOD[mode]}")
         bk_sq = floor_dec(bk2)   # ||.|| <= B_k    -> norm_sq <= bk_sq
         bkl_sq = ceil_dec(bkp2)  # ||.|| >= B_k'   -> norm_sq >= bkl_sq
         bv_sq = floor_dec(bv2)   # ||.|| <= B_v    -> norm_sq <= bv_sq
